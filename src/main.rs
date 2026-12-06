@@ -8,12 +8,12 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    warmup_substeps, Campaign, SupplyStatus, ARMY_COST, CITY_COST, FLEET_COST, MAX_ARMIES, MAX_FLEETS, PORT_COST,
-    THEATERS, WARMUP_DT, WARMUP_SUBSTEPS,
+    warmup_substeps, Campaign, SupplyStatus, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, MAX_ARMIES,
+    MAX_FLEETS, PORT_COST, THEATERS, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
-    great_circle_km, latlon_to_unit, ContinuumWorld, Era, WATER_COASTAL, WATER_LAKE, WATER_LAND, WATER_OPEN_OCEAN,
-    WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
+    great_circle_km, latlon_to_unit, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
+    WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
 use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams};
@@ -75,6 +75,33 @@ enum Selection {
     Fleet(u32),
     City(u32),
     Port(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UnitBadge {
+    selection: Selection,
+    owner: usize,
+    is_army: bool,
+    id: u32,
+    anchor: Pos2,
+    pos: Pos2,
+    fanned: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SiteAttackStatus {
+    Calm,
+    Contested {
+        attackers: usize,
+        defenders: usize,
+        lead_attacker: usize,
+    },
+    UnderSiege {
+        attacker: usize,
+        attackers: usize,
+        progress: f32,
+        rate: f32,
+    },
 }
 
 struct Gpu {
@@ -480,29 +507,251 @@ impl App {
         self.camera.project_to_screen(self.surface_point(lat, lon, 0.004), rect)
     }
 
-    fn pick(&self, pos: Pos2, rect: Rect) -> Selection {
-        let mut best = (PICK_PX, Selection::None);
-        let mut consider = |p: Option<Pos2>, s: Selection, bias: f32| {
-            if let Some(p) = p {
-                let d = p.distance(pos) - bias;
-                if d < best.0 {
-                    best = (d, s);
-                }
-            }
-        };
+    fn site_attack_status(
+        &self,
+        owner: usize,
+        lat: f32,
+        lon: f32,
+        siege: f32,
+        siege_by: Option<usize>,
+    ) -> SiteAttackStatus {
+        let mut attackers: Vec<(usize, f32)> = self
+            .campaign
+            .armies
+            .iter()
+            .filter(|a| !a.embarked && a.owner != owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .map(|a| (a.owner, a.strength))
+            .collect();
+        let defenders = self
+            .campaign
+            .armies
+            .iter()
+            .filter(|a| !a.embarked && a.owner == owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .count();
+
+        if !attackers.is_empty() && defenders > 0 {
+            attackers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return SiteAttackStatus::Contested {
+                attackers: attackers.len(),
+                defenders,
+                lead_attacker: attackers[0].0,
+            };
+        }
+        if !attackers.is_empty() || siege > 0.05 {
+            attackers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let attacker = siege_by.or_else(|| attackers.first().map(|a| a.0)).unwrap_or(0);
+            let field = self.snapshot.sample_land(lat, lon);
+            let rate = if attackers.is_empty() {
+                0.0
+            } else if field[attacker.min(MAX_POLITIES - 1)] > field[owner.min(MAX_POLITIES - 1)] {
+                3.0
+            } else {
+                1.0
+            };
+            return SiteAttackStatus::UnderSiege {
+                attacker,
+                attackers: attackers.len(),
+                progress: siege,
+                rate,
+            };
+        }
+        SiteAttackStatus::Calm
+    }
+
+    /// Deterministically fan out clustered armies/fleets (and nudge units sitting
+    /// directly over cities/ports) so grouped badges never overlap and cities
+    /// stay visible and clickable underneath.
+    fn layout_units(&self, rect: Rect) -> Vec<UnitBadge> {
+        let me = self.player();
+        let mut badges: Vec<UnitBadge> = Vec::new();
         for a in &self.campaign.armies {
-            consider(self.screen(a.lat, a.lon, rect), Selection::Army(a.id), 4.0);
+            if let Some(sp) = self.screen(a.lat, a.lon, rect) {
+                badges.push(UnitBadge {
+                    selection: Selection::Army(a.id),
+                    owner: a.owner,
+                    is_army: true,
+                    id: a.id,
+                    anchor: sp,
+                    pos: sp,
+                    fanned: false,
+                });
+            }
         }
         for f in &self.campaign.fleets {
-            consider(self.screen(f.lat, f.lon, rect), Selection::Fleet(f.id), 4.0);
+            if let Some(sp) = self.screen(f.lat, f.lon, rect) {
+                badges.push(UnitBadge {
+                    selection: Selection::Fleet(f.id),
+                    owner: f.owner,
+                    is_army: false,
+                    id: f.id,
+                    anchor: sp,
+                    pos: sp,
+                    fanned: false,
+                });
+            }
         }
-        for c in &self.campaign.cities {
-            consider(self.screen(c.lat, c.lon, rect), Selection::City(c.id), 0.0);
+        badges.sort_by_key(|b| (b.owner != me, b.owner, !b.is_army, b.id));
+
+        let mut sites: Vec<Pos2> = Vec::new();
+        for ci in &self.campaign.cities {
+            if let Some(sp) = self.screen(ci.lat, ci.lon, rect) {
+                sites.push(sp);
+            }
         }
         for p in &self.campaign.ports {
-            consider(self.screen(p.land_lat, p.land_lon, rect), Selection::Port(p.id), 0.0);
+            if let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) {
+                sites.push(sp);
+            }
         }
-        best.1
+
+        // Single-linkage clustering in screen space so grouped units fan cleanly.
+        let n = badges.len();
+        let mut visited = vec![false; n];
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            let mut cluster = vec![i];
+            visited[i] = true;
+            let mut head = 0;
+            while head < cluster.len() {
+                let u = cluster[head];
+                head += 1;
+                for j in 0..n {
+                    if !visited[j] && badges[u].anchor.distance(badges[j].anchor) < 28.0 {
+                        visited[j] = true;
+                        cluster.push(j);
+                    }
+                }
+            }
+            if cluster.len() == 1 {
+                let b = &mut badges[cluster[0]];
+                if let Some(site) = sites.iter().copied().find(|s| s.distance(b.anchor) < 15.0) {
+                    let dir = b.anchor - site;
+                    let off = if dir.length_sq() > 9.0 {
+                        dir.normalized() * 24.0
+                    } else {
+                        egui::vec2(23.0, -10.0)
+                    };
+                    b.pos = site + off;
+                    b.fanned = true;
+                }
+                continue;
+            }
+
+            cluster.sort_unstable();
+            let mut sum = Vec2::ZERO;
+            for &idx in &cluster {
+                sum += badges[idx].anchor.to_vec2();
+            }
+            let centroid = (sum / cluster.len() as f32).to_pos2();
+            let near_site = sites
+                .iter()
+                .copied()
+                .min_by(|a, b| a.distance(centroid).total_cmp(&b.distance(centroid)))
+                .filter(|s| s.distance(centroid) < 24.0);
+
+            let k = cluster.len();
+            if let Some(site) = near_site {
+                // Fan cleanly in a ring around the city/port so the site dot & siege ring stay wide open.
+                let radius = (28.0 + (k.saturating_sub(4) as f32) * 4.5).min(46.0);
+                for (slot, &idx) in cluster.iter().enumerate() {
+                    let angle = -std::f32::consts::FRAC_PI_4 + (slot as f32 / k as f32) * std::f32::consts::TAU;
+                    badges[idx].pos = site + egui::vec2(angle.cos() * radius, angle.sin() * radius);
+                    badges[idx].fanned = true;
+                }
+            } else {
+                // Tidy compact horizontal strip / 2-row grid with zero overlap.
+                let cols = k.min(3);
+                let rows = (k + cols - 1) / cols;
+                let step_x = 30.0;
+                let step_y = 25.0;
+                for (slot, &idx) in cluster.iter().enumerate() {
+                    let row = slot / cols;
+                    let col = slot % cols;
+                    let row_len = if row + 1 == rows && k % cols != 0 { k % cols } else { cols };
+                    let x = (col as f32 - (row_len as f32 - 1.0) * 0.5) * step_x;
+                    let y = (row as f32 - (rows as f32 - 1.0) * 0.5) * step_y;
+                    badges[idx].pos = centroid + egui::vec2(x, y);
+                    badges[idx].fanned = true;
+                }
+            }
+        }
+
+        // Final pairwise separation so adjacent clusters (e.g., an army at a coastal
+        // city next to fleets fighting outside its harbor) never overlap each other.
+        let min_x = 30.0_f32;
+        let min_y = 23.0_f32;
+        for _ in 0..6 {
+            let mut moved = false;
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let delta = badges[j].pos - badges[i].pos;
+                    let ox = min_x - delta.x.abs();
+                    let oy = min_y - delta.y.abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        let push = if ox < oy {
+                            let s = if delta.x >= 0.0 { 1.0 } else { -1.0 };
+                            egui::vec2(s * (ox * 0.5 + 0.5), 0.0)
+                        } else {
+                            let s = if delta.y >= 0.0 { 1.0 } else { -1.0 };
+                            egui::vec2(0.0, s * (oy * 0.5 + 0.5))
+                        };
+                        badges[i].pos -= push;
+                        badges[j].pos += push;
+                        badges[i].fanned = true;
+                        badges[j].fanned = true;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        badges
+    }
+
+    fn hits_at(&self, pos: Pos2, rect: Rect, badges: &[UnitBadge]) -> Vec<(f32, Selection)> {
+        let mut hits: Vec<(f32, Selection)> = Vec::new();
+        for b in badges {
+            let d = b.pos.distance(pos);
+            if d <= PICK_PX {
+                hits.push((d, b.selection));
+            }
+        }
+        for c in &self.campaign.cities {
+            if let Some(sp) = self.screen(c.lat, c.lon, rect) {
+                let d = sp.distance(pos);
+                if d <= PICK_PX {
+                    hits.push((d, Selection::City(c.id)));
+                }
+            }
+        }
+        for p in &self.campaign.ports {
+            if let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) {
+                let d = sp.distance(pos);
+                if d <= PICK_PX {
+                    hits.push((d, Selection::Port(p.id)));
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        hits
+    }
+
+    fn pick(&self, pos: Pos2, rect: Rect) -> Selection {
+        let badges = self.layout_units(rect);
+        let hits = self.hits_at(pos, rect, &badges);
+        if hits.is_empty() {
+            return Selection::None;
+        }
+        if hits.len() > 1 {
+            if let Some(cur) = hits.iter().position(|&(_, s)| s == self.selection) {
+                return hits[(cur + 1) % hits.len()].1;
+            }
+        }
+        hits[0].1
     }
 
     fn primary_click(&mut self, pos: Pos2, rect: Rect) {
@@ -822,10 +1071,8 @@ impl App {
                     ))
                     .small(),
                 );
-                if ci.siege > 0.0 {
-                    let by = ci.siege_by.map_or("?", |s| c.polity_name(s));
-                    ui.label(RichText::new(format!("UNDER SIEGE by {by} ({:.1}/4 days)", ci.siege)).small().color(BAD));
-                }
+                let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
+                render_site_attack_panel(ui, c, atk);
             }
             Selection::Port(id) => {
                 let Some(p) = c.ports.iter().find(|x| x.id == id) else { return };
@@ -834,14 +1081,71 @@ impl App {
                     RichText::new(format!("Lane feed {:.2}  •  Blockade {:.0}%", p.incoming_lane_feed, p.blockade * 100.0))
                         .small(),
                 );
-                if p.siege > 0.0 {
-                    ui.label(RichText::new(format!("UNDER SIEGE ({:.1}/4 days)", p.siege)).small().color(BAD));
-                }
+                let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
+                render_site_attack_panel(ui, c, atk);
             }
             Selection::None => {
                 ui.label(RichText::new("Nothing selected. Click a unit, city or port.").small().color(TEXT_DIM));
             }
         }
+        self.nearby_stack_chips(ui);
+    }
+
+    fn nearby_stack_chips(&mut self, ui: &mut egui::Ui) {
+        let origin = match self.selection {
+            Selection::Army(id) => self.campaign.army(id).map(|a| (a.lat, a.lon)),
+            Selection::Fleet(id) => self.campaign.fleet(id).map(|f| (f.lat, f.lon)),
+            Selection::City(id) => self.campaign.cities.iter().find(|c| c.id == id).map(|c| (c.lat, c.lon)),
+            Selection::Port(id) => self.campaign.ports.iter().find(|p| p.id == id).map(|p| (p.land_lat, p.land_lon)),
+            Selection::None => None,
+        };
+        let Some((lat, lon)) = origin else { return };
+        let radius_km = 145.0;
+        let mut items: Vec<(Selection, String, [f32; 3])> = Vec::new();
+        for ci in &self.campaign.cities {
+            if great_circle_km(lat, lon, ci.lat, ci.lon) <= radius_km {
+                let tag = if ci.is_capital { format!("★ {}", ci.name) } else { ci.name.clone() };
+                items.push((Selection::City(ci.id), tag, self.campaign.polities[ci.owner].color));
+            }
+        }
+        for p in &self.campaign.ports {
+            if great_circle_km(lat, lon, p.land_lat, p.land_lon) <= radius_km {
+                items.push((Selection::Port(p.id), format!("◆ {}", p.name), self.campaign.polities[p.owner].color));
+            }
+        }
+        for a in &self.campaign.armies {
+            if great_circle_km(lat, lon, a.lat, a.lon) <= radius_km {
+                items.push((
+                    Selection::Army(a.id),
+                    format!("{} ({:.0})", a.name, a.strength),
+                    self.campaign.polities[a.owner].color,
+                ));
+            }
+        }
+        for f in &self.campaign.fleets {
+            if great_circle_km(lat, lon, f.lat, f.lon) <= radius_km {
+                items.push((
+                    Selection::Fleet(f.id),
+                    format!("{} ({:.0})", f.name, f.strength),
+                    self.campaign.polities[f.owner].color,
+                ));
+            }
+        }
+        if items.len() <= 1 {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("AT THIS SITE").small().strong().color(TEXT_DIM));
+        ui.horizontal_wrapped(|ui| {
+            for (sel, label, col) in items {
+                let active = self.selection == sel;
+                let text = RichText::new(label).small().color(if active { Color32::WHITE } else { c32(lighten(col, 0.38), 1.0) });
+                if ui.selectable_label(active, text).clicked() {
+                    self.selection = sel;
+                    self.ribbons_dirty = true;
+                }
+            }
+        });
     }
 
     fn lanes_section(&mut self, ui: &mut egui::Ui) {
@@ -977,16 +1281,18 @@ impl App {
                 });
 
                 let painter = ui.painter_at(rect);
-                self.paint_markers(&painter, rect);
-                self.paint_overlays(&painter, rect, response.hover_pos());
+                let badges = self.layout_units(rect);
+                self.paint_markers(&painter, rect, &badges);
+                self.paint_overlays(&painter, rect, response.hover_pos(), &badges);
             });
     }
 
-    fn paint_markers(&self, painter: &egui::Painter, rect: Rect) {
+    fn paint_markers(&self, painter: &egui::Painter, rect: Rect, badges: &[UnitBadge]) {
         let c = &self.campaign;
         let zoomed = self.camera.distance < 1.9;
         let t_anim = self.start.elapsed().as_secs_f32();
         let label_font = FontId::proportional(11.0);
+        let port_font = FontId::proportional(10.0);
 
         if self.overlays.ref_cities {
             for city in &self.world.overlays.cities {
@@ -1003,7 +1309,7 @@ impl App {
             }
         }
 
-        // Battle pulses (under the units).
+        // Pass 1: Battle pulses (under sites and units).
         for b in &c.pulses {
             if let Some(sp) = self.screen(b.lat, b.lon, rect) {
                 let t = b.progress();
@@ -1013,7 +1319,8 @@ impl App {
             }
         }
 
-        // Ports: diamond + blockade warning ring.
+        // Pass 2: Port and City markers (without text labels yet — labels go in Pass 5 with collision avoidance).
+        let mut active_sites: Vec<(Pos2, SiteAttackStatus)> = Vec::new();
         for p in &c.ports {
             let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
             let col = c32(lighten(c.polities[p.owner].color, 0.15), 1.0);
@@ -1030,24 +1337,15 @@ impl App {
                 let a = (120.0 + 120.0 * p.blockade) as u8;
                 painter.circle_stroke(sp, 9.0 + 2.0 * pulse, Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 70, 50, a)));
             }
-            if p.siege > 0.0 {
-                siege_ring(painter, sp, 12.0, p.siege / 4.0);
-            }
-            if zoomed {
-                painter.text(
-                    sp + egui::vec2(7.0, 6.0),
-                    Align2::LEFT_TOP,
-                    &p.name,
-                    FontId::proportional(10.0),
-                    Color32::from_rgba_unmultiplied(200, 225, 255, 210),
-                );
+            let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
+            if !matches!(atk, SiteAttackStatus::Calm) {
+                active_sites.push((sp, atk));
             }
             if self.selection == Selection::Port(p.id) {
-                painter.circle_stroke(sp, 10.0, Stroke::new(2.0, Color32::WHITE));
+                painter.circle_stroke(sp, 10.5, Stroke::new(2.0, Color32::WHITE));
             }
         }
 
-        // Cities: star for capitals, dot sized by population otherwise.
         for ci in &c.cities {
             let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
             let col = c32(lighten(c.polities[ci.owner].color, 0.1), 1.0);
@@ -1060,81 +1358,294 @@ impl App {
                 }
                 painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2, Color32::WHITE)));
             } else {
-                painter.circle(sp, 3.0 + 1.6 * ci.size, col, Stroke::new(1.2, Color32::WHITE));
+                painter.circle(sp, 3.2 + 1.6 * ci.size, col, Stroke::new(1.2, Color32::WHITE));
             }
-            if ci.siege > 0.0 {
-                siege_ring(painter, sp, 11.0, ci.siege / 4.0);
-            }
-            if zoomed || ci.is_capital {
-                let pos = sp + egui::vec2(8.0, -6.0);
-                painter.text(pos + egui::vec2(1.0, 1.0), Align2::LEFT_BOTTOM, &ci.name, label_font.clone(), Color32::from_black_alpha(200));
-                painter.text(pos, Align2::LEFT_BOTTOM, &ci.name, label_font.clone(), Color32::from_rgb(246, 240, 226));
+            let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
+            if !matches!(atk, SiteAttackStatus::Calm) {
+                active_sites.push((sp, atk));
             }
             if self.selection == Selection::City(ci.id) {
-                painter.circle_stroke(sp, 11.0, Stroke::new(2.0, Color32::WHITE));
+                painter.circle_stroke(sp, 11.5, Stroke::new(2.0, Color32::WHITE));
             }
         }
 
-        // Fleets: hull badge, outline = supply.
-        for f in &c.fleets {
-            let Some(sp) = self.screen(f.lat, f.lon, rect) else { continue };
-            let col = c32(c.polities[f.owner].color, 1.0);
-            let hull = vec![
-                sp + egui::vec2(-13.0, -5.0),
-                sp + egui::vec2(13.0, -5.0),
-                sp + egui::vec2(8.0, 6.0),
-                sp + egui::vec2(-8.0, 6.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(hull, col, Stroke::new(1.6, c32(f.supply.color(), 1.0))));
-            painter.line_segment(
-                [sp + egui::vec2(0.0, -5.0), sp + egui::vec2(0.0, -12.0)],
-                Stroke::new(1.4, Color32::WHITE),
+        // Pass 3: Fanned unit badges (leader lines first, then non-selected units, then selected unit on top).
+        let mut occupied: Vec<Rect> = Vec::new();
+        for b in badges {
+            if b.fanned {
+                painter.line_segment(
+                    [b.anchor, b.pos],
+                    Stroke::new(1.1, Color32::from_rgba_unmultiplied(230, 236, 248, 125)),
+                );
+                painter.circle_filled(b.anchor, 2.2, Color32::from_rgba_unmultiplied(245, 248, 255, 190));
+            }
+            occupied.push(Rect::from_center_size(b.pos, egui::vec2(28.0, 22.0)));
+        }
+
+        for selected_pass in [false, true] {
+            for b in badges {
+                let is_sel = self.selection == b.selection;
+                if is_sel != selected_pass {
+                    continue;
+                }
+                let sp = b.pos;
+                if b.is_army {
+                    let Some(a) = c.army(b.id) else { continue };
+                    let col = c32(c.polities[a.owner].color, 1.0);
+                    let w = 12.0;
+                    let shield = vec![
+                        sp + egui::vec2(-w, -9.0),
+                        sp + egui::vec2(w, -9.0),
+                        sp + egui::vec2(w, 2.0),
+                        sp + egui::vec2(0.0, 10.0),
+                        sp + egui::vec2(-w, 2.0),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(shield, col, Stroke::new(1.8, c32(a.supply.color(), 1.0))));
+                    painter.text(
+                        sp + egui::vec2(0.0, -2.0),
+                        Align2::CENTER_CENTER,
+                        format!("{:.0}", a.strength),
+                        FontId::proportional(10.0),
+                        Color32::WHITE,
+                    );
+                    if a.embarked {
+                        let hull = vec![
+                            sp + egui::vec2(-14.0, 11.0),
+                            sp + egui::vec2(14.0, 11.0),
+                            sp + egui::vec2(9.0, 17.0),
+                            sp + egui::vec2(-9.0, 17.0),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            hull,
+                            Color32::from_rgb(70, 120, 190),
+                            Stroke::new(1.0, Color32::WHITE),
+                        ));
+                    }
+                    if a.in_combat {
+                        painter.circle_stroke(
+                            sp,
+                            15.0 + 2.0 * (t_anim * 8.0).sin(),
+                            Stroke::new(1.6, Color32::from_rgb(255, 150, 60)),
+                        );
+                    }
+                    if a.landing_penalty_days > 0.0 {
+                        painter.circle_stroke(
+                            sp,
+                            14.0,
+                            Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 210, 120, 200)),
+                        );
+                    }
+                    if is_sel {
+                        painter.circle_stroke(sp, 17.0, Stroke::new(2.2, Color32::WHITE));
+                    }
+                } else {
+                    let Some(f) = c.fleet(b.id) else { continue };
+                    let col = c32(c.polities[f.owner].color, 1.0);
+                    let hull = vec![
+                        sp + egui::vec2(-13.0, -5.0),
+                        sp + egui::vec2(13.0, -5.0),
+                        sp + egui::vec2(8.0, 6.0),
+                        sp + egui::vec2(-8.0, 6.0),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(hull, col, Stroke::new(1.6, c32(f.supply.color(), 1.0))));
+                    painter.line_segment(
+                        [sp + egui::vec2(0.0, -5.0), sp + egui::vec2(0.0, -12.0)],
+                        Stroke::new(1.4, Color32::WHITE),
+                    );
+                    painter.text(
+                        sp + egui::vec2(0.0, 0.5),
+                        Align2::CENTER_CENTER,
+                        format!("{:.0}", f.strength),
+                        FontId::proportional(9.5),
+                        Color32::WHITE,
+                    );
+                    if f.in_combat {
+                        painter.circle_stroke(
+                            sp,
+                            16.0 + 2.0 * (t_anim * 8.0).sin(),
+                            Stroke::new(1.5, Color32::from_rgb(120, 220, 255)),
+                        );
+                    }
+                    if is_sel {
+                        painter.circle_stroke(sp, 18.0, Stroke::new(2.2, Color32::WHITE));
+                    }
+                }
+            }
+        }
+
+        // Pass 4: High-visibility siege / contested overlays on top of units so nothing hides attack status.
+        for (sp, atk) in active_sites {
+            match atk {
+                SiteAttackStatus::UnderSiege {
+                    attacker,
+                    progress,
+                    rate,
+                    ..
+                } => {
+                    let frac = (progress / CAPTURE_DAYS).clamp(0.0, 1.0);
+                    let att_col = c32(lighten(c.polities[attacker].color, 0.35), 1.0);
+                    let pulse = 0.5 + 0.5 * (t_anim * 6.0).sin();
+                    painter.circle_stroke(sp, 13.5, Stroke::new(4.0, Color32::from_rgba_unmultiplied(10, 12, 18, 210)));
+                    siege_ring_colored(painter, sp, 13.5, frac.max(0.06), att_col);
+                    painter.circle_stroke(
+                        sp,
+                        16.5 + 2.0 * pulse,
+                        Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 130, 70, 180)),
+                    );
+
+                    // Compact siege pill directly above the site.
+                    let tag = if rate > 1.5 {
+                        format!("SIEGE {:.0}% ×3", frac * 100.0)
+                    } else {
+                        format!("SIEGE {:.0}%", frac * 100.0)
+                    };
+                    let galley = painter.layout_no_wrap(tag, FontId::proportional(10.0), Color32::WHITE);
+                    let pill_w = galley.size().x.max(52.0) + 10.0;
+                    let pill_h = galley.size().y + 7.0;
+                    let pill = Rect::from_center_size(sp + egui::vec2(0.0, -24.0), egui::vec2(pill_w, pill_h));
+                    painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(14, 14, 22, 230));
+                    painter.rect_stroke(pill, 4.0, Stroke::new(1.0, att_col));
+                    painter.galley(
+                        egui::pos2(pill.center().x - galley.size().x * 0.5, pill.top() + 2.0),
+                        galley,
+                        Color32::WHITE,
+                    );
+                    let bar = Rect::from_min_max(
+                        egui::pos2(pill.left() + 4.0, pill.bottom() - 4.0),
+                        egui::pos2(pill.right() - 4.0, pill.bottom() - 1.5),
+                    );
+                    painter.rect_filled(bar, 1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45));
+                    let fill = Rect::from_min_max(
+                        bar.min,
+                        egui::pos2(bar.left() + bar.width() * frac, bar.bottom()),
+                    );
+                    painter.rect_filled(fill, 1.0, att_col);
+                    occupied.push(pill.expand(2.0));
+                }
+                SiteAttackStatus::Contested {
+                    attackers,
+                    defenders,
+                    ..
+                } => {
+                    let pulse = 0.5 + 0.5 * (t_anim * 7.0).sin();
+                    painter.circle_stroke(
+                        sp,
+                        13.5 + 1.8 * pulse,
+                        Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 200, 75, 220)),
+                    );
+                    let tag = format!("CONTESTED {attackers}v{defenders}");
+                    let galley = painter.layout_no_wrap(tag, FontId::proportional(9.5), WARN);
+                    let pill = Rect::from_center_size(
+                        sp + egui::vec2(0.0, -23.0),
+                        galley.size() + egui::vec2(8.0, 4.0),
+                    );
+                    painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(16, 14, 20, 220));
+                    painter.rect_stroke(pill, 4.0, Stroke::new(1.0, WARN));
+                    painter.galley(pill.min + egui::vec2(4.0, 2.0), galley, WARN);
+                    occupied.push(pill.expand(2.0));
+                }
+                SiteAttackStatus::Calm => {}
+            }
+        }
+
+        // Pass 5: Priority-ordered, collision-avoiding city and port labels.
+        struct PendingLabel<'a> {
+            priority: u8,
+            anchor: Pos2,
+            text: &'a str,
+            font: FontId,
+            color: Color32,
+            must_draw: bool,
+        }
+        let mut labels: Vec<PendingLabel<'_>> = Vec::new();
+        for ci in &c.cities {
+            let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
+            let under_atk = !matches!(
+                self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by),
+                SiteAttackStatus::Calm
             );
-            painter.text(sp + egui::vec2(0.0, 0.5), Align2::CENTER_CENTER, format!("{:.0}", f.strength), FontId::proportional(9.5), Color32::WHITE);
-            if f.in_combat {
-                painter.circle_stroke(sp, 16.0 + 2.0 * (t_anim * 8.0).sin(), Stroke::new(1.5, Color32::from_rgb(120, 220, 255)));
+            let sel = self.selection == Selection::City(ci.id);
+            if !(zoomed || ci.is_capital || sel || under_atk) {
+                continue;
             }
-            if self.selection == Selection::Fleet(f.id) {
-                painter.circle_stroke(sp, 18.0, Stroke::new(2.2, Color32::WHITE));
-            }
+            let priority = if sel || under_atk {
+                0
+            } else if ci.is_capital {
+                1
+            } else {
+                2
+            };
+            labels.push(PendingLabel {
+                priority,
+                anchor: sp,
+                text: &ci.name,
+                font: label_font.clone(),
+                color: Color32::from_rgb(246, 240, 226),
+                must_draw: priority <= 1,
+            });
         }
+        for p in &c.ports {
+            let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
+            let under_atk = !matches!(
+                self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by),
+                SiteAttackStatus::Calm
+            );
+            let sel = self.selection == Selection::Port(p.id);
+            if !(zoomed || sel || under_atk) {
+                continue;
+            }
+            let priority = if sel || under_atk { 0 } else { 3 };
+            labels.push(PendingLabel {
+                priority,
+                anchor: sp,
+                text: &p.name,
+                font: port_font.clone(),
+                color: Color32::from_rgba_unmultiplied(200, 225, 255, 220),
+                must_draw: priority == 0,
+            });
+        }
+        labels.sort_by_key(|l| l.priority);
 
-        // Armies: shield badge, outline = supply, transport hull when embarked.
-        for a in &c.armies {
-            let Some(sp) = self.screen(a.lat, a.lon, rect) else { continue };
-            let col = c32(c.polities[a.owner].color, 1.0);
-            let w = 12.0;
-            let shield = vec![
-                sp + egui::vec2(-w, -9.0),
-                sp + egui::vec2(w, -9.0),
-                sp + egui::vec2(w, 2.0),
-                sp + egui::vec2(0.0, 10.0),
-                sp + egui::vec2(-w, 2.0),
+        for lbl in labels {
+            let galley = painter.layout_no_wrap(lbl.text.to_string(), lbl.font.clone(), lbl.color);
+            let sz = galley.size();
+            let candidates = [
+                egui::pos2(lbl.anchor.x + 10.0, lbl.anchor.y - sz.y - 4.0), // NE
+                egui::pos2(lbl.anchor.x + 10.0, lbl.anchor.y + 6.0),        // SE
+                egui::pos2(lbl.anchor.x - sz.x - 10.0, lbl.anchor.y - sz.y - 4.0), // NW
+                egui::pos2(lbl.anchor.x - sz.x - 10.0, lbl.anchor.y + 6.0), // SW
             ];
-            painter.add(egui::Shape::convex_polygon(shield, col, Stroke::new(1.8, c32(a.supply.color(), 1.0))));
-            painter.text(sp + egui::vec2(0.0, -2.0), Align2::CENTER_CENTER, format!("{:.0}", a.strength), FontId::proportional(10.0), Color32::WHITE);
-            if a.embarked {
-                let hull = vec![
-                    sp + egui::vec2(-14.0, 11.0),
-                    sp + egui::vec2(14.0, 11.0),
-                    sp + egui::vec2(9.0, 17.0),
-                    sp + egui::vec2(-9.0, 17.0),
-                ];
-                painter.add(egui::Shape::convex_polygon(hull, Color32::from_rgb(70, 120, 190), Stroke::new(1.0, Color32::WHITE)));
+            let mut chosen: Option<Rect> = None;
+            let mut best_fallback: Option<(f32, Rect)> = None;
+            for min in candidates {
+                let r = Rect::from_min_size(min, sz).expand(1.5);
+                let overlap: f32 = occupied
+                    .iter()
+                    .map(|o| {
+                        let ix = r.intersect(*o);
+                        if ix.is_positive() { ix.width() * ix.height() } else { 0.0 }
+                    })
+                    .sum();
+                if overlap == 0.0 {
+                    chosen = Some(r);
+                    break;
+                }
+                if best_fallback.map_or(true, |(best, _)| overlap < best) {
+                    best_fallback = Some((overlap, r));
+                }
             }
-            if a.in_combat {
-                painter.circle_stroke(sp, 15.0 + 2.0 * (t_anim * 8.0).sin(), Stroke::new(1.6, Color32::from_rgb(255, 150, 60)));
-            }
-            if a.landing_penalty_days > 0.0 {
-                painter.circle_stroke(sp, 14.0, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 210, 120, 200)));
-            }
-            if self.selection == Selection::Army(a.id) {
-                painter.circle_stroke(sp, 17.0, Stroke::new(2.2, Color32::WHITE));
+            let final_rect = chosen.or_else(|| if lbl.must_draw { best_fallback.map(|(_, r)| r) } else { None });
+            if let Some(r) = final_rect {
+                let pos = r.min + egui::vec2(1.5, 1.5);
+                let shadow = painter.layout_no_wrap(lbl.text.to_string(), lbl.font, Color32::from_black_alpha(205));
+                painter.galley(pos + egui::vec2(1.0, 1.0), shadow, Color32::BLACK);
+                painter.galley(pos, galley, Color32::WHITE);
+                occupied.push(r);
             }
         }
     }
 
-    fn paint_overlays(&self, painter: &egui::Painter, rect: Rect, hover_pos: Option<Pos2>) {
+    fn paint_overlays(&self, painter: &egui::Painter, rect: Rect, hover_pos: Option<Pos2>, badges: &[UnitBadge]) {
         // Toast.
         if let Some((msg, ok, t)) = &self.toast {
             if t.elapsed().as_secs_f32() < 4.0 {
@@ -1171,6 +1682,153 @@ impl App {
         // Hover tooltip.
         let (Some(pos), Some((lat, lon))) = (hover_pos, self.hover) else { return };
         let w = &self.world;
+        let c = &self.campaign;
+        let pct = |v: f32| (v / 1.25 * 100.0).clamp(0.0, 100.0);
+        let mut lines: Vec<(String, Color32)> = Vec::new();
+
+        // Show hovered entities (cities, ports, armies, fleets) right at the top of the tooltip!
+        let hits = self.hits_at(pos, rect, badges);
+        for &(_, sel) in hits.iter().take(4) {
+            match sel {
+                Selection::City(id) => {
+                    if let Some(ci) = c.cities.iter().find(|x| x.id == id) {
+                        let cap = if ci.is_capital { "★ " } else { "" };
+                        let col = c32(lighten(c.polities[ci.owner].color, 0.35), 1.0);
+                        lines.push((
+                            format!(
+                                "{cap}{} ({})  •  Size {:.1}  •  Hold {:.0}%",
+                                ci.name,
+                                c.polity_name(ci.owner),
+                                ci.size,
+                                pct(ci.local_influence)
+                            ),
+                            col,
+                        ));
+                        match self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by) {
+                            SiteAttackStatus::UnderSiege {
+                                attacker,
+                                progress,
+                                rate,
+                                ..
+                            } => {
+                                let eta = if rate > 0.0 {
+                                    format!(" ({:.1} d left)", ((CAPTURE_DAYS - progress).max(0.0)) / rate)
+                                } else {
+                                    String::new()
+                                };
+                                lines.push((
+                                    format!(
+                                        "  UNDER SIEGE by {} — {:.0}%{eta}",
+                                        c.polity_name(attacker),
+                                        (progress / CAPTURE_DAYS * 100.0).clamp(0.0, 100.0)
+                                    ),
+                                    BAD,
+                                ));
+                            }
+                            SiteAttackStatus::Contested {
+                                attackers,
+                                defenders,
+                                lead_attacker,
+                            } => {
+                                lines.push((
+                                    format!(
+                                        "  CONTESTED ({} {attackers} vs {defenders} defending)",
+                                        c.polity_name(lead_attacker)
+                                    ),
+                                    WARN,
+                                ));
+                            }
+                            SiteAttackStatus::Calm => {}
+                        }
+                    }
+                }
+                Selection::Port(id) => {
+                    if let Some(p) = c.ports.iter().find(|x| x.id == id) {
+                        let col = c32(lighten(c.polities[p.owner].color, 0.35), 1.0);
+                        lines.push((
+                            format!(
+                                "◆ Port of {} ({})  •  Blockade {:.0}%",
+                                p.name,
+                                c.polity_name(p.owner),
+                                p.blockade * 100.0
+                            ),
+                            col,
+                        ));
+                        match self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by) {
+                            SiteAttackStatus::UnderSiege {
+                                attacker,
+                                progress,
+                                rate,
+                                ..
+                            } => {
+                                let eta = if rate > 0.0 {
+                                    format!(" ({:.1} d left)", ((CAPTURE_DAYS - progress).max(0.0)) / rate)
+                                } else {
+                                    String::new()
+                                };
+                                lines.push((
+                                    format!(
+                                        "  UNDER SIEGE by {} — {:.0}%{eta}",
+                                        c.polity_name(attacker),
+                                        (progress / CAPTURE_DAYS * 100.0).clamp(0.0, 100.0)
+                                    ),
+                                    BAD,
+                                ));
+                            }
+                            SiteAttackStatus::Contested {
+                                attackers,
+                                defenders,
+                                lead_attacker,
+                            } => {
+                                lines.push((
+                                    format!(
+                                        "  CONTESTED ({} {attackers} vs {defenders} defending)",
+                                        c.polity_name(lead_attacker)
+                                    ),
+                                    WARN,
+                                ));
+                            }
+                            SiteAttackStatus::Calm => {}
+                        }
+                    }
+                }
+                Selection::Army(id) => {
+                    if let Some(a) = c.army(id) {
+                        let col = c32(lighten(c.polities[a.owner].color, 0.35), 1.0);
+                        lines.push((
+                            format!(
+                                "{} ({})  •  Str {:.0}  •  {}",
+                                a.name,
+                                c.polity_name(a.owner),
+                                a.strength,
+                                a.supply.label()
+                            ),
+                            col,
+                        ));
+                    }
+                }
+                Selection::Fleet(id) => {
+                    if let Some(f) = c.fleet(id) {
+                        let col = c32(lighten(c.polities[f.owner].color, 0.35), 1.0);
+                        lines.push((
+                            format!(
+                                "{} ({})  •  Str {:.0}  •  {}",
+                                f.name,
+                                c.polity_name(f.owner),
+                                f.strength,
+                                f.supply.label()
+                            ),
+                            col,
+                        ));
+                    }
+                }
+                Selection::None => {}
+            }
+        }
+        if hits.len() > 1 {
+            lines.push((format!("Click to cycle ({} items here)", hits.len()), TEXT_DIM));
+        }
+
         let wc = w.water_class_at(lat, lon);
         let terrain = match wc {
             WATER_LAND if w.ruggedness_at(lat, lon) > 0.45 || w.elev_at(lat, lon) > 2000.0 => "Mountains",
@@ -1185,26 +1843,28 @@ impl App {
             WATER_PANAMA => "Panama isthmus / canal",
             _ => "?",
         };
-        let mut lines = vec![format!("{terrain}  {}", fmt_latlon(lat, lon, 2))];
+        let header_col = if lines.is_empty() { TEXT_HEAD } else { Color32::from_rgb(190, 200, 218) };
+        lines.push((format!("{terrain}  {}", fmt_latlon(lat, lon, 2)), header_col));
         if wc == WATER_LAND {
-            lines.push(format!(
-                "Elevation {:.0} m  •  Arability {:.0}%",
-                w.elev_at(lat, lon),
-                w.arability_at(lat, lon) * 100.0
+            lines.push((
+                format!(
+                    "Elevation {:.0} m  •  Arability {:.0}%",
+                    w.elev_at(lat, lon),
+                    w.arability_at(lat, lon) * 100.0
+                ),
+                Color32::from_rgb(205, 214, 230),
             ));
         }
-        let c = &self.campaign;
-        let pct = |v: f32| (v / 1.25 * 100.0).clamp(0.0, 100.0);
         if wc == WATER_LAND {
             if let Some((pid, v, r)) = self.snapshot.dominant_land(lat, lon) {
                 let mut s = format!("Land: {} {:.0}%", c.polity_name(pid), pct(v));
                 if r > 0.05 {
                     s.push_str(&format!("  (contested, rival {:.0}%)", pct(r)));
                 }
-                lines.push(s);
+                lines.push((s, Color32::from_rgb(205, 214, 230)));
             }
         } else if let Some((pid, v, _)) = self.snapshot.dominant_sea(lat, lon) {
-            lines.push(format!("Sea control: {} {:.0}%", c.polity_name(pid), pct(v)));
+            lines.push((format!("Sea control: {} {:.0}%", c.polity_name(pid), pct(v)), Color32::from_rgb(205, 214, 230)));
         }
         let me = self.player();
         let hint: Option<(String, bool)> = if c.awaiting_capital {
@@ -1233,8 +1893,7 @@ impl App {
         };
         let font = FontId::proportional(12.0);
         let mut rows = Vec::new();
-        for (i, l) in lines.into_iter().enumerate() {
-            let col = if i == 0 { TEXT_HEAD } else { Color32::from_rgb(205, 214, 230) };
+        for (l, col) in lines {
             rows.push(painter.layout_no_wrap(l, font.clone(), col));
         }
         if let Some((h, ok)) = hint {
@@ -1274,9 +1933,9 @@ fn star(c: Pos2, r_out: f32, r_in: f32) -> Vec<Pos2> {
         .collect()
 }
 
-fn siege_ring(painter: &egui::Painter, c: Pos2, r: f32, frac: f32) {
-    let n = 32;
-    let end = (frac.clamp(0.0, 1.0) * n as f32) as usize;
+fn siege_ring_colored(painter: &egui::Painter, c: Pos2, r: f32, frac: f32, col: Color32) {
+    let n = 36;
+    let end = (frac.clamp(0.0, 1.0) * n as f32).round() as usize;
     let pts: Vec<Pos2> = (0..=end)
         .map(|k| {
             let a = -std::f32::consts::FRAC_PI_2 + k as f32 / n as f32 * std::f32::consts::TAU;
@@ -1284,7 +1943,57 @@ fn siege_ring(painter: &egui::Painter, c: Pos2, r: f32, frac: f32) {
         })
         .collect();
     if pts.len() >= 2 {
-        painter.add(egui::Shape::line(pts, Stroke::new(2.5, Color32::from_rgb(255, 120, 60))));
+        painter.add(egui::Shape::line(pts, Stroke::new(3.0, col)));
+    }
+}
+
+fn render_site_attack_panel(ui: &mut egui::Ui, c: &Campaign, atk: SiteAttackStatus) {
+    match atk {
+        SiteAttackStatus::UnderSiege {
+            attacker,
+            attackers,
+            progress,
+            rate,
+        } => {
+            let frac = (progress / CAPTURE_DAYS).clamp(0.0, 1.0);
+            let att_name = c.polity_name(attacker);
+            let att_col = c32(lighten(c.polities[attacker].color, 0.25), 1.0);
+            let eta = if rate > 0.0 {
+                format!("{:.1} d left", ((CAPTURE_DAYS - progress).max(0.0)) / rate)
+            } else {
+                "recovering".into()
+            };
+            ui.add_space(2.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(260.0)
+                    .fill(att_col.gamma_multiply(0.85))
+                    .text(format!("Siege by {att_name}: {:.0}% ({eta})", frac * 100.0)),
+            );
+            let speed_note = if rate > 1.5 {
+                format!("{attackers} attacking  •  3× speed (influence majority)")
+            } else if rate > 0.0 {
+                format!("{attackers} attacking  •  1× speed (defender holds influence)")
+            } else {
+                "Besiegers withdrawn — siege decaying".into()
+            };
+            ui.label(RichText::new(speed_note).small().color(BAD));
+        }
+        SiteAttackStatus::Contested {
+            attackers,
+            defenders,
+            lead_attacker,
+        } => {
+            ui.label(
+                RichText::new(format!(
+                    "CONTESTED by {} ({attackers} attacking vs {defenders} defending — clear defenders to besiege)",
+                    c.polity_name(lead_attacker)
+                ))
+                .small()
+                .color(WARN),
+            );
+        }
+        SiteAttackStatus::Calm => {}
     }
 }
 

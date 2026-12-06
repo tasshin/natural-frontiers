@@ -1,6 +1,12 @@
+#[allow(dead_code)]
+mod continuum;
+#[allow(dead_code)]
+mod continuum_globe;
 mod friction;
 mod game;
 mod globe;
+#[allow(dead_code)]
+mod gpu_sim;
 mod world;
 
 use eframe::egui;

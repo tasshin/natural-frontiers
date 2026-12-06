@@ -1,0 +1,813 @@
+//! Continuous 0.25 deg Earth raster (`data/continuum.bin`) plus vector overlays
+//! (`data/overlays.bin`), with spherical math and era-aware sampling helpers.
+//!
+//! Raster convention (matches `scripts/bake_continuum.py`):
+//! pixel `(x, y)` centre is `lon = -180 + (x + 0.5) * 360 / W`,
+//! `lat = 90 - (y + 0.5) * 180 / H`; row 0 is the north edge, +x east, +y south.
+//! Texture convention: `u = (lon + PI) / TAU`, `v = (PI/2 - lat) / PI`, so
+//! uploading rows in order makes GL texture row 0 (t = 0) the north edge.
+
+use glam::Vec3;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::fs;
+use std::path::Path;
+
+pub const MAX_POLITIES: usize = 8;
+
+pub const WATER_LAND: u8 = 0;
+pub const WATER_LAKE: u8 = 1;
+pub const WATER_COASTAL: u8 = 2;
+pub const WATER_OPEN_OCEAN: u8 = 3;
+pub const WATER_SEA_ICE: u8 = 4;
+pub const WATER_SUEZ: u8 = 5;
+pub const WATER_PANAMA: u8 = 6;
+
+pub const EARTH_RADIUS_KM: f32 = 6371.0;
+
+const CONTINUUM_MAGIC: &[u8; 8] = b"NFRC0001";
+const OVERLAYS_MAGIC: &[u8; 8] = b"NFRO0001";
+
+// ---------------------------------------------------------------------------
+// Eras
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Era {
+    Ancient,
+    Napoleonic,
+    Rail,
+    Modern,
+}
+
+impl Era {
+    pub const ALL: [Era; 4] = [Era::Ancient, Era::Napoleonic, Era::Rail, Era::Modern];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Era::Ancient => "Ancient",
+            Era::Napoleonic => "Napoleonic",
+            Era::Rail => "Railway Age",
+            Era::Modern => "Modern",
+        }
+    }
+
+    pub fn params(self) -> EraParams {
+        EraParams::for_era(self)
+    }
+}
+
+/// Physical knobs for the influence PDE. Rates are "per simulated day"; diffusion
+/// rates are in raster pixels^2 / day (one pixel = 0.25 deg ~ 27.8 km N-S).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EraParams {
+    /// Overland fluid diffusion speed.
+    pub land_diff_rate: f32,
+    /// Elevation-step e-folding scale (m) beyond a 140 m free step.
+    pub mountain_barrier_m: f32,
+    /// Extra conductance along river arteries.
+    pub river_boost: f32,
+    /// Downstream flow bias along `river_flow`.
+    pub river_advect: f32,
+    /// Spill conductance for land influence across shelf / narrow straits.
+    pub coastal_spill: f32,
+    /// Naval sea-control diffusion on coastal shelves (class 2).
+    pub sea_coastal_diff: f32,
+    /// Naval sea-control diffusion on the open ocean (class 3).
+    pub sea_ocean_diff: f32,
+    pub sea_ice_passable: bool,
+    pub suez_open: bool,
+    pub panama_open: bool,
+    pub army_speed_km_per_day: f32,
+    pub fleet_speed_km_per_day: f32,
+    /// Max effective shipping-lane reach before distance attenuation gets steep.
+    pub shipping_max_km: f32,
+    /// Baseline land-influence decay (1/day), modulated by arability & conductance.
+    pub land_decay: f32,
+    /// Land-influence decay on the coastal shelf (1/day): fades within 1-3 px offshore.
+    pub shelf_land_decay: f32,
+    /// Sea-control decay (1/day).
+    pub sea_decay: f32,
+    /// Lotka-Volterra mutual inhibition between rival polities.
+    pub compete: f32,
+}
+
+impl EraParams {
+    pub fn for_era(era: Era) -> Self {
+        match era {
+            Era::Ancient => Self {
+                land_diff_rate: 0.55,
+                mountain_barrier_m: 380.0,
+                river_boost: 3.0,
+                river_advect: 1.6,
+                coastal_spill: 0.22,
+                sea_coastal_diff: 0.9,
+                sea_ocean_diff: 0.12,
+                sea_ice_passable: false,
+                suez_open: false,
+                panama_open: false,
+                army_speed_km_per_day: 18.0,
+                fleet_speed_km_per_day: 80.0,
+                shipping_max_km: 1800.0,
+                land_decay: 0.030,
+                shelf_land_decay: 0.30,
+                sea_decay: 0.045,
+                compete: 0.55,
+            },
+            Era::Napoleonic => Self {
+                land_diff_rate: 0.85,
+                mountain_barrier_m: 460.0,
+                river_boost: 3.2,
+                river_advect: 1.8,
+                coastal_spill: 0.26,
+                sea_coastal_diff: 1.4,
+                sea_ocean_diff: 1.1,
+                sea_ice_passable: false,
+                suez_open: false,
+                panama_open: false,
+                army_speed_km_per_day: 25.0,
+                fleet_speed_km_per_day: 160.0,
+                shipping_max_km: 7000.0,
+                land_decay: 0.026,
+                shelf_land_decay: 0.30,
+                sea_decay: 0.030,
+                compete: 0.60,
+            },
+            Era::Rail => Self {
+                land_diff_rate: 1.8,
+                mountain_barrier_m: 900.0,
+                river_boost: 2.4,
+                river_advect: 1.2,
+                coastal_spill: 0.30,
+                sea_coastal_diff: 2.2,
+                sea_ocean_diff: 2.0,
+                sea_ice_passable: false,
+                suez_open: true,
+                panama_open: false,
+                army_speed_km_per_day: 120.0,
+                fleet_speed_km_per_day: 380.0,
+                shipping_max_km: 14000.0,
+                land_decay: 0.020,
+                shelf_land_decay: 0.28,
+                sea_decay: 0.022,
+                compete: 0.65,
+            },
+            Era::Modern => Self {
+                land_diff_rate: 2.6,
+                mountain_barrier_m: 1300.0,
+                river_boost: 1.6,
+                river_advect: 0.8,
+                coastal_spill: 0.34,
+                sea_coastal_diff: 3.0,
+                sea_ocean_diff: 2.8,
+                sea_ice_passable: true,
+                suez_open: true,
+                panama_open: true,
+                army_speed_km_per_day: 300.0,
+                fleet_speed_km_per_day: 650.0,
+                shipping_max_km: 20000.0,
+                land_decay: 0.016,
+                shelf_land_decay: 0.26,
+                sea_decay: 0.018,
+                compete: 0.70,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlays (NFRO0001)
+// ---------------------------------------------------------------------------
+
+pub struct OverlayPolyline {
+    pub rank: u8,
+    /// `(lat_rad, lon_rad)`
+    pub points: Vec<(f32, f32)>,
+}
+
+pub struct OverlayCity {
+    pub name: String,
+    pub lat_rad: f32,
+    pub lon_rad: f32,
+    pub pop_rank: u8,
+}
+
+pub struct Overlays {
+    pub coastlines: Vec<OverlayPolyline>,
+    pub rivers: Vec<OverlayPolyline>,
+    pub borders: Vec<OverlayPolyline>,
+    pub cities: Vec<OverlayCity>,
+}
+
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    what: &'static str,
+}
+
+impl<'a> ByteReader<'a> {
+    fn new(data: &'a [u8], what: &'static str) -> Self {
+        Self { data, pos: 0, what }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.data.len() {
+            return Err(format!("Unexpected EOF in {}", self.what));
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+}
+
+impl Overlays {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let mut r = ByteReader::new(&data, "overlays.bin");
+        if r.take(8)? != OVERLAYS_MAGIC {
+            return Err("Invalid magic in overlays.bin".into());
+        }
+        let coast_n = r.u32()? as usize;
+        let river_n = r.u32()? as usize;
+        let border_n = r.u32()? as usize;
+        let city_n = r.u32()? as usize;
+
+        fn read_group(r: &mut ByteReader, count: usize) -> Result<Vec<OverlayPolyline>, String> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let hdr = r.take(3)?;
+                let rank = hdr[0];
+                let pts_n = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+                let mut points = Vec::with_capacity(pts_n);
+                for _ in 0..pts_n {
+                    let lat = r.f32()?;
+                    let lon = r.f32()?;
+                    points.push((lat, lon));
+                }
+                out.push(OverlayPolyline { rank, points });
+            }
+            Ok(out)
+        }
+
+        let coastlines = read_group(&mut r, coast_n)?;
+        let rivers = read_group(&mut r, river_n)?;
+        let borders = read_group(&mut r, border_n)?;
+
+        let mut cities = Vec::with_capacity(city_n);
+        for _ in 0..city_n {
+            let lat_rad = r.f32()?;
+            let lon_rad = r.f32()?;
+            let meta = r.take(2)?;
+            let pop_rank = meta[0];
+            let name_len = meta[1] as usize;
+            let name = String::from_utf8_lossy(r.take(name_len)?).into_owned();
+            cities.push(OverlayCity {
+                name,
+                lat_rad,
+                lon_rad,
+                pop_rank,
+            });
+        }
+
+        Ok(Self {
+            coastlines,
+            rivers,
+            borders,
+            cities,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spherical math (free functions)
+// ---------------------------------------------------------------------------
+
+/// Right-handed unit sphere: Y = North Pole, Z = Prime Meridian, X = 90 deg E.
+#[inline]
+pub fn latlon_to_unit(lat_rad: f32, lon_rad: f32) -> Vec3 {
+    let cl = lat_rad.cos();
+    Vec3::new(cl * lon_rad.sin(), lat_rad.sin(), cl * lon_rad.cos())
+}
+
+/// Inverse of [`latlon_to_unit`]; `p` need not be normalized.
+#[inline]
+pub fn unit_to_latlon(p: Vec3) -> (f32, f32) {
+    let n = p.normalize_or_zero();
+    let lat = n.y.clamp(-1.0, 1.0).asin();
+    let lon = n.x.atan2(n.z);
+    (lat, lon)
+}
+
+/// `u = (lon + PI) / TAU` wrapped to `[0, 1)`, `v = (PI/2 - lat) / PI` clamped to `[0, 1]`.
+#[inline]
+pub fn latlon_to_uv(lat_rad: f32, lon_rad: f32) -> (f32, f32) {
+    let mut u = ((lon_rad + PI) / TAU).rem_euclid(1.0);
+    if u >= 1.0 {
+        u = 0.0;
+    }
+    let v = ((FRAC_PI_2 - lat_rad) / PI).clamp(0.0, 1.0);
+    (u, v)
+}
+
+/// Inverse of [`latlon_to_uv`]; returns `(lat_rad, lon_rad)` with lon in `[-PI, PI)`.
+#[inline]
+pub fn uv_to_latlon(u: f32, v: f32) -> (f32, f32) {
+    let lat = FRAC_PI_2 - v.clamp(0.0, 1.0) * PI;
+    let lon = u.rem_euclid(1.0) * TAU - PI;
+    (lat, lon)
+}
+
+/// Great-circle distance in km (haversine, stable for tiny and antipodal spans).
+pub fn great_circle_km(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
+    let dlat = (lat2 - lat1) as f64;
+    let dlon = (lon2 - lon1) as f64;
+    let a = (dlat * 0.5).sin().powi(2)
+        + (lat1 as f64).cos() * (lat2 as f64).cos() * (dlon * 0.5).sin().powi(2);
+    let c = 2.0 * a.sqrt().min(1.0).asin();
+    (c * EARTH_RADIUS_KM as f64) as f32
+}
+
+// ---------------------------------------------------------------------------
+// ContinuumWorld
+// ---------------------------------------------------------------------------
+
+pub struct ContinuumWorld {
+    pub width: usize,
+    pub height: usize,
+    pub elev_m: Vec<f32>,
+    pub ruggedness: Vec<u8>,
+    pub arability: Vec<u8>,
+    pub land_cond: Vec<u8>,
+    pub water_class: Vec<u8>,
+    /// Downstream unit tangent * 127 in raster space (+x east, +y south).
+    pub river_flow: Vec<[i8; 2]>,
+    pub river_rank: Vec<u8>,
+    pub albedo_rgb: Vec<[u8; 3]>,
+    pub overlays: Overlays,
+}
+
+impl ContinuumWorld {
+    pub fn load(continuum_path: &Path, overlays_path: &Path) -> Result<Self, String> {
+        let data = fs::read(continuum_path)
+            .map_err(|e| format!("Failed reading {}: {e}", continuum_path.display()))?;
+        let mut r = ByteReader::new(&data, "continuum.bin");
+        if r.take(8)? != CONTINUUM_MAGIC {
+            return Err("Invalid magic in continuum.bin".into());
+        }
+        let width = r.u32()? as usize;
+        let height = r.u32()? as usize;
+        let n = width
+            .checked_mul(height)
+            .filter(|&n| n > 0)
+            .ok_or("continuum.bin has invalid dimensions")?;
+        let expected = 16 + n * 14;
+        if data.len() != expected {
+            return Err(format!(
+                "continuum.bin size {} != expected {} for {width}x{height}",
+                data.len(),
+                expected
+            ));
+        }
+
+        let elev_m: Vec<f32> = r
+            .take(n * 4)?
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let ruggedness = r.take(n)?.to_vec();
+        let arability = r.take(n)?.to_vec();
+        let land_cond = r.take(n)?.to_vec();
+        let water_class = r.take(n)?.to_vec();
+        let river_flow: Vec<[i8; 2]> = r
+            .take(n * 2)?
+            .chunks_exact(2)
+            .map(|b| [b[0] as i8, b[1] as i8])
+            .collect();
+        let river_rank = r.take(n)?.to_vec();
+        let albedo_rgb: Vec<[u8; 3]> = r
+            .take(n * 3)?
+            .chunks_exact(3)
+            .map(|b| [b[0], b[1], b[2]])
+            .collect();
+
+        let overlays = Overlays::load(overlays_path)?;
+
+        Ok(Self {
+            width,
+            height,
+            elev_m,
+            ruggedness,
+            arability,
+            land_cond,
+            water_class,
+            river_flow,
+            river_rank,
+            albedo_rgb,
+            overlays,
+        })
+    }
+
+    /// Load `data/continuum.bin` + `data/overlays.bin` relative to `data_dir`.
+    pub fn load_dir(data_dir: &Path) -> Result<Self, String> {
+        Self::load(&data_dir.join("continuum.bin"), &data_dir.join("overlays.bin"))
+    }
+
+    #[inline]
+    pub fn idx(&self, x: usize, y: usize) -> usize {
+        y * self.width + x
+    }
+
+    /// Wrap x around the antimeridian and clamp y at the poles.
+    #[inline]
+    pub fn wrap_px(&self, x: i32, y: i32) -> (usize, usize) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        (x.rem_euclid(w) as usize, y.clamp(0, h - 1) as usize)
+    }
+
+    #[inline]
+    pub fn latlon_to_px(&self, lat_rad: f32, lon_rad: f32) -> (usize, usize) {
+        let (u, v) = latlon_to_uv(lat_rad, lon_rad);
+        let x = ((u * self.width as f32).floor() as i32).rem_euclid(self.width as i32) as usize;
+        let y = ((v * self.height as f32).floor() as i32).clamp(0, self.height as i32 - 1) as usize;
+        (x, y)
+    }
+
+    /// Pixel centre `(lat_rad, lon_rad)`.
+    #[inline]
+    pub fn px_to_latlon(&self, x: usize, y: usize) -> (f32, f32) {
+        let u = (x as f32 + 0.5) / self.width as f32;
+        let v = (y as f32 + 0.5) / self.height as f32;
+        uv_to_latlon(u, v)
+    }
+
+    #[inline]
+    fn at(&self, lat_rad: f32, lon_rad: f32) -> usize {
+        let (x, y) = self.latlon_to_px(lat_rad, lon_rad);
+        self.idx(x, y)
+    }
+
+    #[inline]
+    pub fn elev_at(&self, lat_rad: f32, lon_rad: f32) -> f32 {
+        self.elev_m[self.at(lat_rad, lon_rad)]
+    }
+
+    /// Bilinear elevation in texture space (identical to GL_LINEAR sampling with
+    /// REPEAT in u and CLAMP_TO_EDGE in v).
+    pub fn elev_bilinear_uv(&self, u: f32, v: f32) -> f32 {
+        let fx = u * self.width as f32 - 0.5;
+        let fy = (v * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let x0 = fx.floor();
+        let y0 = fy.floor();
+        let tx = fx - x0;
+        let ty = fy - y0;
+        let (xa, ya) = self.wrap_px(x0 as i32, y0 as i32);
+        let (xb, yb) = self.wrap_px(x0 as i32 + 1, y0 as i32 + 1);
+        let e = |x: usize, y: usize| self.elev_m[self.idx(x, y)];
+        let top = e(xa, ya) * (1.0 - tx) + e(xb, ya) * tx;
+        let bot = e(xa, yb) * (1.0 - tx) + e(xb, yb) * tx;
+        top * (1.0 - ty) + bot * ty
+    }
+
+    /// Arability in `[0, 1]`.
+    #[inline]
+    pub fn arability_at(&self, lat_rad: f32, lon_rad: f32) -> f32 {
+        self.arability[self.at(lat_rad, lon_rad)] as f32 / 255.0
+    }
+
+    /// Overland conductance in `[0, 1]` (0 on water).
+    #[inline]
+    pub fn land_cond_at(&self, lat_rad: f32, lon_rad: f32) -> f32 {
+        self.land_cond[self.at(lat_rad, lon_rad)] as f32 / 255.0
+    }
+
+    /// Ruggedness in `[0, 1]` (5x5 sub-block elevation std / 600 m).
+    #[inline]
+    pub fn ruggedness_at(&self, lat_rad: f32, lon_rad: f32) -> f32 {
+        self.ruggedness[self.at(lat_rad, lon_rad)] as f32 / 255.0
+    }
+
+    #[inline]
+    pub fn water_class_at(&self, lat_rad: f32, lon_rad: f32) -> u8 {
+        self.water_class[self.at(lat_rad, lon_rad)]
+    }
+
+    #[inline]
+    pub fn river_rank_at(&self, lat_rad: f32, lon_rad: f32) -> u8 {
+        self.river_rank[self.at(lat_rad, lon_rad)]
+    }
+
+    /// Land for armies: class 0, plus a canal that is not yet open in `era`.
+    #[inline]
+    pub fn is_land_px(&self, x: usize, y: usize, era: Era) -> bool {
+        let p = era.params();
+        match self.water_class[self.idx(x, y)] {
+            WATER_LAND => true,
+            WATER_SUEZ => !p.suez_open,
+            WATER_PANAMA => !p.panama_open,
+            _ => false,
+        }
+    }
+
+    /// Navigable by fleets in `era` (lakes are excluded: they are inland water).
+    #[inline]
+    pub fn is_navigable_water_px(&self, x: usize, y: usize, era: Era) -> bool {
+        let p = era.params();
+        match self.water_class[self.idx(x, y)] {
+            WATER_COASTAL | WATER_OPEN_OCEAN => true,
+            WATER_SUEZ => p.suez_open,
+            WATER_PANAMA => p.panama_open,
+            WATER_SEA_ICE => p.sea_ice_passable,
+            _ => false,
+        }
+    }
+
+    pub fn is_land(&self, lat_rad: f32, lon_rad: f32, era: Era) -> bool {
+        let (x, y) = self.latlon_to_px(lat_rad, lon_rad);
+        self.is_land_px(x, y, era)
+    }
+
+    pub fn is_navigable_water(&self, lat_rad: f32, lon_rad: f32, era: Era) -> bool {
+        let (x, y) = self.latlon_to_px(lat_rad, lon_rad);
+        self.is_navigable_water_px(x, y, era)
+    }
+
+    /// Search outward (true km distance, longitude-wrapped, pole-clamped) for the
+    /// nearest pixel satisfying `pred`; returns its centre `(lat_rad, lon_rad)`.
+    fn nearest_px_where(
+        &self,
+        lat_rad: f32,
+        lon_rad: f32,
+        max_px_radius: i32,
+        pred: impl Fn(usize, usize) -> bool,
+    ) -> Option<(f32, f32)> {
+        let (cx, cy) = self.latlon_to_px(lat_rad, lon_rad);
+        if pred(cx, cy) {
+            return Some(self.px_to_latlon(cx, cy));
+        }
+        let r = max_px_radius.max(0);
+        let mut best: Option<(f32, f32, f32)> = None;
+        for dy in -r..=r {
+            let y = cy as i32 + dy;
+            if y < 0 || y >= self.height as i32 {
+                continue;
+            }
+            for dx in -r..=r {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let (x, y) = self.wrap_px(cx as i32 + dx, y);
+                if !pred(x, y) {
+                    continue;
+                }
+                let (plat, plon) = self.px_to_latlon(x, y);
+                let d = great_circle_km(lat_rad, lon_rad, plat, plon);
+                if best.map_or(true, |(bd, _, _)| d < bd) {
+                    best = Some((d, plat, plon));
+                }
+            }
+        }
+        best.map(|(_, la, lo)| (la, lo))
+    }
+
+    /// Nearest navigable water pixel centre (port placement / launch point).
+    pub fn nearest_water_near(
+        &self,
+        lat_rad: f32,
+        lon_rad: f32,
+        era: Era,
+        max_px_radius: i32,
+    ) -> Option<(f32, f32)> {
+        self.nearest_px_where(lat_rad, lon_rad, max_px_radius, |x, y| {
+            self.is_navigable_water_px(x, y, era)
+        })
+    }
+
+    /// Nearest land pixel centre (landing point).
+    pub fn nearest_land_near(
+        &self,
+        lat_rad: f32,
+        lon_rad: f32,
+        era: Era,
+        max_px_radius: i32,
+    ) -> Option<(f32, f32)> {
+        self.nearest_px_where(lat_rad, lon_rad, max_px_radius, |x, y| {
+            self.is_land_px(x, y, era)
+        })
+    }
+
+    pub fn nearest_city(&self, lat_rad: f32, lon_rad: f32, max_km: f32) -> Option<(&OverlayCity, f32)> {
+        let mut best: Option<(&OverlayCity, f32)> = None;
+        for city in &self.overlays.cities {
+            let d = great_circle_km(lat_rad, lon_rad, city.lat_rad, city.lon_rad);
+            if d <= max_km && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((city, d));
+            }
+        }
+        best
+    }
+
+    pub fn find_city(&self, name: &str) -> Option<&OverlayCity> {
+        self.overlays
+            .cities
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn world() -> &'static ContinuumWorld {
+        static W: OnceLock<ContinuumWorld> = OnceLock::new();
+        W.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+            ContinuumWorld::load_dir(&dir).expect("load continuum + overlays")
+        })
+    }
+
+    fn ll(lat_deg: f32, lon_deg: f32) -> (f32, f32) {
+        (lat_deg.to_radians(), lon_deg.to_radians())
+    }
+
+    #[test]
+    fn loads_continuum_and_overlays() {
+        let w = world();
+        assert_eq!((w.width, w.height), (1440, 720));
+        let n = w.width * w.height;
+        assert_eq!(w.elev_m.len(), n);
+        assert_eq!(w.river_flow.len(), n);
+        assert_eq!(w.albedo_rgb.len(), n);
+        assert!(w.water_class.iter().all(|&c| c <= WATER_PANAMA));
+        assert!(w.water_class.iter().any(|&c| c == WATER_SUEZ));
+        assert!(w.water_class.iter().any(|&c| c == WATER_PANAMA));
+        assert!(!w.overlays.coastlines.is_empty());
+        assert!(!w.overlays.rivers.is_empty());
+        assert!(!w.overlays.cities.is_empty());
+        let (lat, lon) = ll(48.86, 2.35);
+        let (c, d) = w.nearest_city(lat, lon, 200.0).expect("a city near Paris");
+        assert!(d < 200.0, "{} at {d} km", c.name);
+    }
+
+    #[test]
+    fn unit_and_uv_round_trip() {
+        for lat_deg in (-85..=85).step_by(17) {
+            for lon_deg in (-175..=175).step_by(25) {
+                let (lat, lon) = ll(lat_deg as f32, lon_deg as f32);
+                let p = latlon_to_unit(lat, lon);
+                assert!((p.length() - 1.0).abs() < 1e-5);
+                let (la, lo) = unit_to_latlon(p * 3.7);
+                assert!((la - lat).abs() < 1e-4, "lat {lat} vs {la}");
+                assert!((lo - lon).abs() < 1e-4, "lon {lon} vs {lo}");
+
+                let (u, v) = latlon_to_uv(lat, lon);
+                assert!((0.0..1.0).contains(&u) && (0.0..=1.0).contains(&v));
+                let (la, lo) = uv_to_latlon(u, v);
+                assert!((la - lat).abs() < 1e-5);
+                assert!((lo - lon).abs() < 1e-5);
+            }
+        }
+        // Convention checks: prime meridian -> +Z, 90E -> +X, north pole -> +Y.
+        assert!((latlon_to_unit(0.0, 0.0) - Vec3::Z).length() < 1e-6);
+        assert!((latlon_to_unit(0.0, FRAC_PI_2) - Vec3::X).length() < 1e-6);
+        assert!((latlon_to_unit(FRAC_PI_2, 0.0) - Vec3::Y).length() < 1e-6);
+        // Antimeridian wraps into [0, 1).
+        let (u, _) = latlon_to_uv(0.0, PI);
+        assert!(u.abs() < 1e-6);
+    }
+
+    #[test]
+    fn pixel_mapping_matches_baker() {
+        let w = world();
+        // baker: x = floor((lon + 180) / 0.25), y = floor((90 - lat) / 0.25)
+        let (x, y) = w.latlon_to_px(48.86_f32.to_radians(), 2.35_f32.to_radians());
+        assert_eq!((x, y), (729, 164));
+        for &(x, y) in &[(0usize, 0usize), (729, 164), (1439, 719), (720, 360)] {
+            let (lat, lon) = w.px_to_latlon(x, y);
+            assert_eq!(w.latlon_to_px(lat, lon), (x, y));
+        }
+    }
+
+    #[test]
+    fn great_circle_sanity() {
+        let (a, b) = ll(48.8566, 2.3522); // Paris
+        let (c, d) = ll(51.5074, -0.1278); // London
+        let km = great_circle_km(a, b, c, d);
+        assert!((km - 344.0).abs() < 6.0, "Paris-London {km} km");
+        assert!(great_circle_km(0.0, 0.0, 0.0, PI) > 20_000.0);
+    }
+
+    #[test]
+    fn fertile_capitals_are_conductive_land() {
+        let w = world();
+        for &(name, lat, lon) in &[
+            ("Paris", 48.86, 2.35),
+            ("Vienna", 48.21, 16.37),
+            ("Istanbul", 41.02, 28.95),
+            ("Cairo", 30.04, 31.24),
+            ("New Orleans", 29.95, -90.07),
+        ] {
+            let (la, lo) = ll(lat, lon);
+            // Allow a 1 px nudge: cities sit on coasts/rivers at 0.25 deg.
+            let (la, lo) = w.nearest_land_near(la, lo, Era::Napoleonic, 1).unwrap_or((la, lo));
+            assert!(w.is_land(la, lo, Era::Napoleonic), "{name} not land");
+            let ar = w.arability_at(la, lo);
+            let cond = w.land_cond_at(la, lo);
+            assert!(ar > 0.30, "{name} arability {ar}");
+            assert!(cond > 0.45, "{name} land_cond {cond}");
+        }
+    }
+
+    #[test]
+    fn mountains_are_low_conductance_land() {
+        let w = world();
+        for &(name, lat, lon) in &[
+            ("Alps (Jungfrau)", 46.54, 7.96),
+            ("Himalaya (Everest)", 27.99, 86.93),
+            ("Himalaya (Annapurna)", 28.60, 83.82),
+        ] {
+            let (la, lo) = ll(lat, lon);
+            assert!(w.is_land(la, lo, Era::Napoleonic), "{name} not land");
+            let cond = w.land_cond_at(la, lo);
+            assert!(cond < 0.30, "{name} land_cond {cond}");
+            assert!(w.elev_at(la, lo) > 1500.0, "{name} elev {}", w.elev_at(la, lo));
+        }
+    }
+
+    #[test]
+    fn seas_are_navigable() {
+        let w = world();
+        for &(name, lat, lon) in &[
+            ("Mid-Atlantic", 30.0, -40.0),
+            ("Bay of Biscay", 45.5, -5.0),
+            ("Western Med", 39.0, 5.0),
+            ("Eastern Med", 34.0, 25.0),
+        ] {
+            let (la, lo) = ll(lat, lon);
+            for era in Era::ALL {
+                assert!(w.is_navigable_water(la, lo, era), "{name} not navigable in {era:?}");
+                assert!(!w.is_land(la, lo, era), "{name} is land in {era:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn suez_opens_in_rail_era() {
+        let w = world();
+        let idx = w
+            .water_class
+            .iter()
+            .position(|&c| c == WATER_SUEZ)
+            .expect("suez pixels");
+        let (x, y) = (idx % w.width, idx / w.width);
+        let (lat, lon) = w.px_to_latlon(x, y);
+        assert!((lat.to_degrees() - 30.6).abs() < 1.5 && (lon.to_degrees() - 32.4).abs() < 1.5);
+        assert!(w.is_land_px(x, y, Era::Napoleonic));
+        assert!(!w.is_navigable_water_px(x, y, Era::Napoleonic));
+        assert!(!w.is_land_px(x, y, Era::Rail));
+        assert!(w.is_navigable_water_px(x, y, Era::Rail));
+        // Panama only in the modern era.
+        let idx = w.water_class.iter().position(|&c| c == WATER_PANAMA).unwrap();
+        let (x, y) = (idx % w.width, idx / w.width);
+        assert!(w.is_land_px(x, y, Era::Rail));
+        assert!(w.is_navigable_water_px(x, y, Era::Modern));
+    }
+
+    #[test]
+    fn nearest_water_finds_coasts_not_inland() {
+        let w = world();
+        for &(name, lat, lon) in &[
+            ("Marseille", 43.30, 5.37),
+            ("London", 51.51, -0.13),
+            ("Istanbul", 41.02, 28.95),
+        ] {
+            let (la, lo) = ll(lat, lon);
+            let (wl, wo) = w
+                .nearest_water_near(la, lo, Era::Napoleonic, 6)
+                .unwrap_or_else(|| panic!("no water near {name}"));
+            assert!(w.is_navigable_water(wl, wo, Era::Napoleonic));
+            let d = great_circle_km(la, lo, wl, wo);
+            assert!(d < 150.0, "{name} water {d} km away");
+            let c = w.water_class_at(wl, wo);
+            assert!(c == WATER_COASTAL || c == WATER_OPEN_OCEAN, "{name} class {c}");
+        }
+        for &(name, lat, lon) in &[("Moscow", 55.76, 37.62), ("Denver", 39.74, -104.99)] {
+            let (la, lo) = ll(lat, lon);
+            assert!(
+                w.nearest_water_near(la, lo, Era::Napoleonic, 6).is_none(),
+                "unexpected water near {name}"
+            );
+            assert!(w.nearest_land_near(la, lo, Era::Napoleonic, 2).is_some());
+        }
+    }
+}

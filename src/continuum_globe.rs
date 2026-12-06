@@ -1,0 +1,1014 @@
+//! Smooth displaced-relief globe that renders the continuum textures and the
+//! live GPU influence fields (sampled straight from [`GpuFieldSim`]'s
+//! ping-pong textures, zero CPU copies), plus vector overlays and animated
+//! shipping-lane / unit-path ribbons.
+
+use crate::continuum::{latlon_to_unit, latlon_to_uv, unit_to_latlon, ContinuumWorld, OverlayPolyline, MAX_POLITIES};
+use crate::gpu_sim::{bind_tex, compile_program, set_f32, set_i32, GpuFieldSim};
+use bytemuck::{Pod, Zeroable};
+use eframe::glow::{self, HasContext};
+use glam::{Mat4, Vec3, Vec4};
+
+/// Sphere tessellation (quads in longitude x latitude).
+pub const MESH_LON_SEGS: usize = 288;
+pub const MESH_LAT_SEGS: usize = 144;
+/// Radial lift of the highest land (6500 m) above the unit sphere.
+pub const RELIEF_LIFT: f32 = 0.025;
+const RELIEF_TOP_M: f32 = 6500.0;
+
+// ---------------------------------------------------------------------------
+// Camera (orbit / zoom / raycast / project)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub lat: f32,      // radians, [-1.48, 1.48]
+    pub lon: f32,      // radians
+    pub distance: f32, // distance from globe centre
+    pub fov_y: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            lat: 38.0_f32.to_radians(),
+            lon: 18.0_f32.to_radians(),
+            distance: 2.05,
+            fov_y: 42.0_f32.to_radians(),
+        }
+    }
+}
+
+impl Camera {
+    pub fn eye(&self) -> Vec3 {
+        latlon_to_unit(self.lat, self.lon) * self.distance
+    }
+
+    pub fn view_matrix(&self) -> Mat4 {
+        Mat4::look_at_rh(self.eye(), Vec3::ZERO, Vec3::Y)
+    }
+
+    pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
+        Mat4::perspective_rh_gl(self.fov_y, aspect.max(0.1), 0.02, 20.0)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        self.proj_matrix(aspect) * self.view_matrix()
+    }
+
+    pub fn orbit_drag(&mut self, dx_px: f32, dy_px: f32, viewport_h: f32) {
+        let alt = (self.distance - 1.0).max(0.08);
+        let sens = (alt * 2.1) / viewport_h.max(200.0);
+        self.lon -= dx_px * sens;
+        self.lat = (self.lat + dy_px * sens).clamp(-1.48, 1.48);
+        if self.lon > std::f32::consts::PI {
+            self.lon -= std::f32::consts::TAU;
+        } else if self.lon < -std::f32::consts::PI {
+            self.lon += std::f32::consts::TAU;
+        }
+    }
+
+    pub fn zoom(&mut self, scroll_delta: f32) {
+        let alt = (self.distance - 1.0).max(0.05);
+        let factor = (-scroll_delta * 0.0022).exp();
+        let next_alt = (alt * factor).clamp(0.12, 2.8);
+        self.distance = 1.0 + next_alt;
+    }
+
+    /// Raycast screen NDC `(-1..1, -1..1)` onto the globe; returns `(lat_rad, lon_rad)`.
+    pub fn pick_sphere(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<(f32, f32)> {
+        let inv_vp = self.view_proj(aspect).inverse();
+        let near4 = inv_vp * Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
+        let far4 = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = near4.truncate() / near4.w;
+        let far = far4.truncate() / far4.w;
+        let dir = (far - near).normalize();
+        let orig = self.eye();
+
+        let r = 1.004_f32;
+        let b = orig.dot(dir);
+        let c = orig.dot(orig) - r * r;
+        let disc = b * b - c;
+        if disc < 0.0 {
+            return None;
+        }
+        let t = -b - disc.sqrt();
+        if t < 0.0 {
+            return None;
+        }
+        Some(unit_to_latlon(orig + dir * t))
+    }
+
+    /// Project a 3D point into screen coordinates if it faces the camera.
+    pub fn project_to_screen(&self, pos: Vec3, rect: eframe::egui::Rect) -> Option<eframe::egui::Pos2> {
+        let eye = self.eye();
+        let to_eye = (eye - pos).normalize();
+        if pos.normalize().dot(to_eye) < 0.12 {
+            return None;
+        }
+        let aspect = rect.width() / rect.height().max(1.0);
+        let clip = self.view_proj(aspect) * Vec4::new(pos.x, pos.y, pos.z, 1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(-1.05..=1.05).contains(&ndc.x) || !(-1.05..=1.05).contains(&ndc.y) {
+            return None;
+        }
+        let sx = rect.left() + (ndc.x * 0.5 + 0.5) * rect.width();
+        let sy = rect.top() + (0.5 - ndc.y * 0.5) * rect.height();
+        Some(eframe::egui::pos2(sx, sy))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vertex formats
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineVertex {
+    pos: [f32; 3],
+    color: [f32; 4],
+}
+
+/// Camera-scaled ribbon vertex (core profile forbids wide `GL_LINES`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RibbonVertex {
+    pos: [f32; 3],
+    /// Unit side vector (tangent x up); the shader offsets along it.
+    side: [f32; 3],
+    color: [f32; 4],
+    /// `[distance_along_km / 1000, throughput 0..1, edge -1|+1]`
+    attr: [f32; 3],
+}
+
+/// One lane or path for the dynamic ribbon layers.
+#[derive(Clone, Debug)]
+pub struct RibbonPath {
+    /// Points on (or near) the unit sphere; only their direction is used.
+    pub points: Vec<Vec3>,
+    pub color: [f32; 4],
+    /// 0 = blockaded / starved (amber-red flicker), 1 = healthy (smooth pulse).
+    pub throughput: f32,
+    /// Sea path: hugs the water surface instead of the terrain.
+    pub at_sea: bool,
+}
+
+/// Per-frame render options.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobePaintOptions {
+    pub show_coasts: bool,
+    pub show_rivers: bool,
+    pub show_borders: bool,
+    /// Opacity of the land-influence wash (0 = physical map only).
+    pub land_alpha: f32,
+    /// Opacity of the maritime-control sheen (0 = hidden).
+    pub sea_overlay_alpha: f32,
+    /// Seconds, for animation.
+    pub time: f32,
+    pub polity_colors: [[f32; 3]; MAX_POLITIES],
+    pub suez_open: bool,
+    pub panama_open: bool,
+}
+
+impl Default for GlobePaintOptions {
+    fn default() -> Self {
+        Self {
+            show_coasts: true,
+            show_rivers: true,
+            show_borders: false,
+            land_alpha: 0.72,
+            sea_overlay_alpha: 0.55,
+            time: 0.0,
+            polity_colors: DEFAULT_POLITY_COLORS,
+            suez_open: false,
+            panama_open: false,
+        }
+    }
+}
+
+pub const DEFAULT_POLITY_COLORS: [[f32; 3]; MAX_POLITIES] = [
+    [0.24, 0.48, 0.92],
+    [0.88, 0.25, 0.27],
+    [0.16, 0.72, 0.58],
+    [0.94, 0.66, 0.18],
+    [0.62, 0.34, 0.86],
+    [0.36, 0.76, 0.30],
+    [0.94, 0.44, 0.20],
+    [0.30, 0.74, 0.92],
+];
+
+struct DynamicRibbons {
+    vbo: glow::Buffer,
+    vao: glow::VertexArray,
+    verts: i32,
+    capacity: usize,
+}
+
+impl DynamicRibbons {
+    unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
+        let vao = gl.create_vertex_array()?;
+        let vbo = gl.create_buffer()?;
+        let capacity = 4096;
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_size(
+            glow::ARRAY_BUFFER,
+            (capacity * std::mem::size_of::<RibbonVertex>()) as i32,
+            glow::DYNAMIC_DRAW,
+        );
+        let stride = std::mem::size_of::<RibbonVertex>() as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 24);
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_f32(3, 3, glow::FLOAT, false, stride, 40);
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        Ok(Self {
+            vbo,
+            vao,
+            verts: 0,
+            capacity,
+        })
+    }
+
+    unsafe fn upload(&mut self, gl: &glow::Context, verts: &[RibbonVertex]) {
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        if verts.len() > self.capacity {
+            self.capacity = verts.len().next_power_of_two();
+            gl.buffer_data_size(
+                glow::ARRAY_BUFFER,
+                (self.capacity * std::mem::size_of::<RibbonVertex>()) as i32,
+                glow::DYNAMIC_DRAW,
+            );
+        }
+        if !verts.is_empty() {
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck::cast_slice(verts));
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        self.verts = verts.len() as i32;
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_buffer(self.vbo);
+        gl.delete_vertex_array(self.vao);
+    }
+}
+
+struct StaticLines {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    verts: i32,
+}
+
+impl StaticLines {
+    unsafe fn new(gl: &glow::Context, data: &[LineVertex]) -> Result<Self, String> {
+        let vao = gl.create_vertex_array()?;
+        let vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(data), glow::STATIC_DRAW);
+        let stride = std::mem::size_of::<LineVertex>() as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, stride, 12);
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        Ok(Self {
+            vao,
+            vbo,
+            verts: data.len() as i32,
+        })
+    }
+
+    unsafe fn draw(&self, gl: &glow::Context) {
+        if self.verts > 0 {
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_arrays(glow::LINES, 0, self.verts);
+        }
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_buffer(self.vbo);
+        gl.delete_vertex_array(self.vao);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Surface radius model (CPU mirror of the vertex shader's displacement)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn relief_radius(elev_m: f32) -> f32 {
+    1.0 + RELIEF_LIFT * (elev_m.clamp(0.0, RELIEF_TOP_M) / RELIEF_TOP_M)
+}
+
+/// Mesh vertex radii on the `(LON_SEGS+1) x (LAT_SEGS+1)` grid; lets overlays
+/// sit exactly on top of the displaced triangles.
+struct RadiusGrid {
+    radii: Vec<f32>,
+}
+
+impl RadiusGrid {
+    fn new(world: &ContinuumWorld) -> Self {
+        let mut radii = Vec::with_capacity((MESH_LON_SEGS + 1) * (MESH_LAT_SEGS + 1));
+        for j in 0..=MESH_LAT_SEGS {
+            let v = j as f32 / MESH_LAT_SEGS as f32;
+            for i in 0..=MESH_LON_SEGS {
+                let u = i as f32 / MESH_LON_SEGS as f32;
+                radii.push(relief_radius(world.elev_bilinear_uv(u, v)));
+            }
+        }
+        Self { radii }
+    }
+
+    /// Upper bound of the mesh surface at a direction (max of the cell corners).
+    fn surface_radius(&self, dir: Vec3) -> f32 {
+        let (lat, lon) = unit_to_latlon(dir);
+        let (u, v) = latlon_to_uv(lat, lon);
+        let fi = (u * MESH_LON_SEGS as f32).floor() as usize;
+        let fj = (v * MESH_LAT_SEGS as f32).floor() as usize;
+        let i0 = fi.min(MESH_LON_SEGS - 1);
+        let j0 = fj.min(MESH_LAT_SEGS - 1);
+        let row = MESH_LON_SEGS + 1;
+        let r = |i: usize, j: usize| self.radii[j * row + i];
+        r(i0, j0).max(r(i0 + 1, j0)).max(r(i0, j0 + 1)).max(r(i0 + 1, j0 + 1))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+
+pub struct ContinuumGlobeRenderer {
+    globe_program: glow::Program,
+    globe_vao: glow::VertexArray,
+    globe_vbo: glow::Buffer,
+    globe_ebo: glow::Buffer,
+    globe_index_count: i32,
+
+    line_program: glow::Program,
+    coasts: StaticLines,
+    rivers: StaticLines,
+    borders: StaticLines,
+
+    ribbon_program: glow::Program,
+    lanes: DynamicRibbons,
+    paths: DynamicRibbons,
+
+    radius_grid: RadiusGrid,
+}
+
+impl ContinuumGlobeRenderer {
+    pub fn new(gl: &glow::Context, world: &ContinuumWorld) -> Result<Self, String> {
+        let globe_program = compile_program(gl, GLOBE_VERT_SHADER, GLOBE_FRAG_SHADER)
+            .map_err(|e| format!("globe program: {e}"))?;
+        let line_program = compile_program(gl, LINE_VERT_SHADER, LINE_FRAG_SHADER)
+            .map_err(|e| format!("line program: {e}"))?;
+        let ribbon_program = compile_program(gl, RIBBON_VERT_SHADER, RIBBON_FRAG_SHADER)
+            .map_err(|e| format!("ribbon program: {e}"))?;
+
+        // UV sphere: seam duplicated at u = 0 and u = 1; vertex = (u, v).
+        let mut uvs: Vec<[f32; 2]> = Vec::with_capacity((MESH_LON_SEGS + 1) * (MESH_LAT_SEGS + 1));
+        for j in 0..=MESH_LAT_SEGS {
+            for i in 0..=MESH_LON_SEGS {
+                uvs.push([i as f32 / MESH_LON_SEGS as f32, j as f32 / MESH_LAT_SEGS as f32]);
+            }
+        }
+        let row = (MESH_LON_SEGS + 1) as u32;
+        let mut indices: Vec<u32> = Vec::with_capacity(MESH_LON_SEGS * MESH_LAT_SEGS * 6);
+        for j in 0..MESH_LAT_SEGS as u32 {
+            for i in 0..MESH_LON_SEGS as u32 {
+                let a = j * row + i; // (u, v)
+                let b = a + row; // one row south
+                let c = a + 1; // one column east
+                let d = b + 1;
+                // south x east = up -> CCW seen from outside.
+                indices.extend_from_slice(&[a, b, c, c, b, d]);
+            }
+        }
+
+        let radius_grid = RadiusGrid::new(world);
+        let coast_data = build_static_lines(&radius_grid, &world.overlays.coastlines, [0.10, 0.14, 0.20, 0.70], 0.0025);
+        let river_data = build_static_lines(&radius_grid, &world.overlays.rivers, [0.34, 0.70, 0.95, 0.55], 0.0030);
+        let border_data = build_static_lines(&radius_grid, &world.overlays.borders, [0.98, 0.80, 0.42, 0.65], 0.0035);
+
+        unsafe {
+            let globe_vao = gl.create_vertex_array()?;
+            gl.bind_vertex_array(Some(globe_vao));
+            let globe_vbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(globe_vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&uvs), glow::STATIC_DRAW);
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            let globe_ebo = gl.create_buffer()?;
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(globe_ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(&indices),
+                glow::STATIC_DRAW,
+            );
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+
+            gl.use_program(Some(globe_program));
+            for (name, unit) in [
+                ("u_terrain", 0),
+                ("u_meta", 1),
+                ("u_albedo", 2),
+                ("u_land03", 3),
+                ("u_land47", 4),
+                ("u_sea03", 5),
+                ("u_sea47", 6),
+            ] {
+                crate::gpu_sim::set_sampler(gl, globe_program, name, unit);
+            }
+            gl.use_program(None);
+
+            Ok(Self {
+                globe_program,
+                globe_vao,
+                globe_vbo,
+                globe_ebo,
+                globe_index_count: indices.len() as i32,
+                line_program,
+                coasts: StaticLines::new(gl, &coast_data)?,
+                rivers: StaticLines::new(gl, &river_data)?,
+                borders: StaticLines::new(gl, &border_data)?,
+                ribbon_program,
+                lanes: DynamicRibbons::new(gl)?,
+                paths: DynamicRibbons::new(gl)?,
+                radius_grid,
+            })
+        }
+    }
+
+    pub fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_program(self.globe_program);
+            gl.delete_program(self.line_program);
+            gl.delete_program(self.ribbon_program);
+            gl.delete_vertex_array(self.globe_vao);
+            gl.delete_buffer(self.globe_vbo);
+            gl.delete_buffer(self.globe_ebo);
+            self.coasts.destroy(gl);
+            self.rivers.destroy(gl);
+            self.borders.destroy(gl);
+            self.lanes.destroy(gl);
+            self.paths.destroy(gl);
+        }
+    }
+
+    /// Height of the rendered terrain at a direction (for markers / labels).
+    pub fn surface_radius(&self, dir: Vec3) -> f32 {
+        self.radius_grid.surface_radius(dir)
+    }
+
+    /// Shipping lanes: `(points, color, throughput)`. Drawn as elevated arcs
+    /// over water with a hub-to-port pulse; low throughput flickers amber/red.
+    pub fn update_shipping_lanes(&mut self, gl: &glow::Context, lanes: &[(Vec<Vec3>, [f32; 4], f32)]) {
+        let mut verts = Vec::new();
+        for (points, color, throughput) in lanes {
+            build_ribbon(&mut verts, points, *color, *throughput, |_dir, s, total| {
+                // Gentle arch proportional to lane length, flat at both ends.
+                let arch = (0.018 * (total / 3000.0)).min(0.022);
+                1.004 + arch * (std::f32::consts::PI * s / total.max(1e-3)).sin()
+            });
+        }
+        unsafe { self.lanes.upload(gl, &verts) };
+    }
+
+    /// Army & fleet movement paths, hugging the displaced terrain.
+    pub fn update_unit_paths(&mut self, gl: &glow::Context, paths: &[RibbonPath]) {
+        let mut verts = Vec::new();
+        let grid = &self.radius_grid;
+        for p in paths {
+            let at_sea = p.at_sea;
+            build_ribbon(&mut verts, &p.points, p.color, p.throughput, |dir, _s, _t| {
+                if at_sea {
+                    1.0035
+                } else {
+                    grid.surface_radius(dir) + 0.0035
+                }
+            });
+        }
+        unsafe { self.paths.upload(gl, &verts) };
+    }
+
+    pub fn paint(&self, gl: &glow::Context, sim: &GpuFieldSim, camera: &Camera, aspect: f32, opts: &GlobePaintOptions) {
+        let vp = camera.view_proj(aspect);
+        let eye = camera.eye();
+        let sun_dir = (eye.normalize() + Vec3::new(0.45, 0.55, 0.25)).normalize();
+
+        unsafe {
+            let saved_active = gl.get_parameter_i32(glow::ACTIVE_TEXTURE);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LEQUAL);
+            gl.depth_mask(true);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.enable(glow::CULL_FACE);
+            gl.cull_face(glow::BACK);
+            gl.front_face(glow::CCW);
+            gl.disable(glow::BLEND);
+
+            // ---- 1. Globe surface ----
+            let p = self.globe_program;
+            gl.use_program(Some(p));
+            if let Some(loc) = gl.get_uniform_location(p, "u_vp") {
+                gl.uniform_matrix_4_f32_slice(Some(&loc), false, vp.as_ref());
+            }
+            if let Some(loc) = gl.get_uniform_location(p, "u_eye") {
+                gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
+            }
+            if let Some(loc) = gl.get_uniform_location(p, "u_sun") {
+                gl.uniform_3_f32(Some(&loc), sun_dir.x, sun_dir.y, sun_dir.z);
+            }
+            if let Some(loc) = gl.get_uniform_location(p, "u_polity_colors") {
+                let flat: Vec<f32> = opts.polity_colors.iter().flatten().copied().collect();
+                gl.uniform_3_f32_slice(Some(&loc), &flat);
+            }
+            set_f32(gl, p, "u_land_alpha", opts.land_alpha.clamp(0.0, 1.0));
+            set_f32(gl, p, "u_sea_overlay_alpha", opts.sea_overlay_alpha.clamp(0.0, 1.0));
+            set_f32(gl, p, "u_time", opts.time);
+            set_f32(gl, p, "u_relief_lift", RELIEF_LIFT);
+            set_i32(gl, p, "u_suez_open", opts.suez_open as i32);
+            set_i32(gl, p, "u_panama_open", opts.panama_open as i32);
+
+            let [l03, l47] = sim.current_land_textures();
+            let [s03, s47] = sim.current_sea_textures();
+            let units = [
+                sim.terrain_tex(),
+                sim.meta_tex(),
+                sim.albedo_tex(),
+                l03,
+                l47,
+                s03,
+                s47,
+            ];
+            for (i, t) in units.iter().enumerate() {
+                bind_tex(gl, i as u32, Some(*t));
+            }
+            gl.bind_vertex_array(Some(self.globe_vao));
+            gl.draw_elements(glow::TRIANGLES, self.globe_index_count, glow::UNSIGNED_INT, 0);
+
+            // ---- 2. Static vector overlays (thin, translucent) ----
+            gl.disable(glow::CULL_FACE);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            let lp = self.line_program;
+            gl.use_program(Some(lp));
+            if let Some(loc) = gl.get_uniform_location(lp, "u_vp") {
+                gl.uniform_matrix_4_f32_slice(Some(&loc), false, vp.as_ref());
+            }
+            if let Some(loc) = gl.get_uniform_location(lp, "u_eye") {
+                gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
+            }
+            if opts.show_rivers {
+                self.rivers.draw(gl);
+            }
+            if opts.show_coasts {
+                self.coasts.draw(gl);
+            }
+            if opts.show_borders {
+                self.borders.draw(gl);
+            }
+
+            // ---- 3. Animated ribbons: shipping lanes, then unit paths ----
+            let rp = self.ribbon_program;
+            gl.use_program(Some(rp));
+            if let Some(loc) = gl.get_uniform_location(rp, "u_vp") {
+                gl.uniform_matrix_4_f32_slice(Some(&loc), false, vp.as_ref());
+            }
+            if let Some(loc) = gl.get_uniform_location(rp, "u_eye") {
+                gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
+            }
+            set_f32(gl, rp, "u_time", opts.time);
+            // Roughly constant on-screen width: scale with altitude.
+            let alt = (camera.distance - 1.0).max(0.05);
+            for (layer, mode, width) in [(&self.lanes, 0, 0.0022), (&self.paths, 1, 0.0030)] {
+                if layer.verts == 0 {
+                    continue;
+                }
+                set_i32(gl, rp, "u_mode", mode);
+                set_f32(gl, rp, "u_half_width", width * alt);
+                gl.bind_vertex_array(Some(layer.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, layer.verts);
+            }
+
+            // ---- Restore clean state for egui ----
+            for i in 0..units.len() as u32 {
+                bind_tex(gl, i, None);
+            }
+            gl.active_texture(saved_active as u32);
+            gl.depth_mask(true);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+        }
+    }
+}
+
+/// Densify on the sphere so no segment exceeds `max_step_rad`.
+fn densify_slerp(points: &[Vec3], max_step_rad: f32) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(points.len() * 2);
+    for (k, w) in points.windows(2).enumerate() {
+        let a = w[0].normalize_or_zero();
+        let b = w[1].normalize_or_zero();
+        if a == Vec3::ZERO || b == Vec3::ZERO {
+            continue;
+        }
+        if k == 0 || out.is_empty() {
+            out.push(a);
+        }
+        let ang = a.dot(b).clamp(-1.0, 1.0).acos();
+        let n = ((ang / max_step_rad).ceil() as usize).clamp(1, 512);
+        let sin_ang = ang.sin();
+        for s in 1..=n {
+            let t = s as f32 / n as f32;
+            let p = if sin_ang < 1e-5 {
+                a.lerp(b, t).normalize()
+            } else {
+                (a * ((1.0 - t) * ang).sin() + b * (t * ang).sin()) / sin_ang
+            };
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        if let Some(p) = points.first() {
+            out.push(p.normalize_or_zero());
+        }
+    }
+    out
+}
+
+/// Build a ribbon (two triangles per segment). `radius(dir, s_km, total_km)`.
+fn build_ribbon(
+    out: &mut Vec<RibbonVertex>,
+    points: &[Vec3],
+    color: [f32; 4],
+    throughput: f32,
+    radius: impl Fn(Vec3, f32, f32) -> f32,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let dense = densify_slerp(points, 0.25_f32.to_radians());
+    if dense.len() < 2 {
+        return;
+    }
+    let mut along = Vec::with_capacity(dense.len());
+    let mut s = 0.0f32;
+    along.push(0.0);
+    for w in dense.windows(2) {
+        s += w[0].dot(w[1]).clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+        along.push(s);
+    }
+    let total = s.max(1e-3);
+    let thr = throughput.clamp(0.0, 1.0);
+    let n = dense.len();
+    let mut pos = Vec::with_capacity(n);
+    let mut side = Vec::with_capacity(n);
+    for i in 0..n {
+        let d = dense[i];
+        let prev = dense[i.saturating_sub(1)];
+        let next = dense[(i + 1).min(n - 1)];
+        let tangent = (next - prev).normalize_or_zero();
+        let sd = tangent.cross(d).normalize_or_zero();
+        side.push(sd);
+        pos.push(d * radius(d, along[i], total));
+    }
+    for i in 0..n - 1 {
+        let v = |k: usize, edge: f32| RibbonVertex {
+            pos: pos[k].to_array(),
+            side: side[k].to_array(),
+            color,
+            attr: [along[k] / 1000.0, thr, edge],
+        };
+        let (a0, a1, b0, b1) = (v(i, -1.0), v(i, 1.0), v(i + 1, -1.0), v(i + 1, 1.0));
+        out.extend_from_slice(&[a0, a1, b0, b0, a1, b1]);
+    }
+}
+
+fn build_static_lines(grid: &RadiusGrid, lines: &[OverlayPolyline], base: [f32; 4], lift: f32) -> Vec<LineVertex> {
+    let mut out = Vec::new();
+    for line in lines {
+        let alpha_scale = (0.55 + 0.10 * line.rank as f32).min(1.0);
+        let col = [base[0], base[1], base[2], base[3] * alpha_scale];
+        let pts: Vec<Vec3> = line
+            .points
+            .iter()
+            .map(|&(lat, lon)| latlon_to_unit(lat, lon))
+            .collect();
+        for w in pts.windows(2) {
+            // Skip antimeridian wrap artifacts.
+            if w[0].distance_squared(w[1]) > 0.05 {
+                continue;
+            }
+            for &d in w {
+                out.push(LineVertex {
+                    pos: (d * (grid.surface_radius(d) + lift)).to_array(),
+                    color: col,
+                });
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+
+const GLOBE_VERT_SHADER: &str = r#"#version 330 core
+layout(location = 0) in vec2 a_uv;
+
+uniform mat4 u_vp;
+uniform sampler2D u_terrain;
+uniform float u_relief_lift;
+
+out vec2 v_uv;
+out vec3 v_unit_pos;
+out vec3 v_world_pos;
+
+const float PI = 3.14159265358979;
+const float TAU = 6.28318530717959;
+
+void main() {
+    float lat = 0.5 * PI - a_uv.y * PI;
+    float lon = a_uv.x * TAU - PI;
+    vec3 unit_pos = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+    float elev = textureLod(u_terrain, a_uv, 0.0).r * 6000.0;
+    float r = 1.0 + u_relief_lift * clamp(elev, 0.0, 6500.0) / 6500.0;
+    vec3 world = unit_pos * r;
+    v_uv = a_uv;
+    v_unit_pos = unit_pos;
+    v_world_pos = world;
+    gl_Position = u_vp * vec4(world, 1.0);
+}
+"#;
+
+const GLOBE_FRAG_SHADER: &str = r#"#version 330 core
+in vec2 v_uv;
+in vec3 v_unit_pos;
+in vec3 v_world_pos;
+
+uniform sampler2D u_terrain;
+uniform sampler2D u_meta;
+uniform sampler2D u_albedo;
+uniform sampler2D u_land03;
+uniform sampler2D u_land47;
+uniform sampler2D u_sea03;
+uniform sampler2D u_sea47;
+
+uniform vec3 u_eye;
+uniform vec3 u_sun;
+uniform vec3 u_polity_colors[8];
+uniform float u_land_alpha;
+uniform float u_sea_overlay_alpha;
+uniform float u_time;
+uniform int u_suez_open;
+uniform int u_panama_open;
+
+out vec4 f_color;
+
+const float PI = 3.14159265358979;
+
+float height_m(vec2 uv) {
+    return max(texture(u_terrain, uv).r * 6000.0, 0.0);
+}
+
+void weighted(vec4 a, vec4 b, out float sum_v, out vec3 col, out float m1, out float m2) {
+    float v[8] = float[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    sum_v = 0.0;
+    col = vec3(0.0);
+    m1 = 0.0;
+    m2 = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        float x = max(v[i], 0.0);
+        sum_v += x;
+        col += u_polity_colors[i] * x;
+        if (x > m1) { m2 = m1; m1 = x; }
+        else if (x > m2) { m2 = x; }
+    }
+    col = sum_v > 1e-5 ? col / sum_v : vec3(0.0);
+}
+
+void main() {
+    vec3 up = normalize(v_unit_pos);
+    vec3 V = normalize(u_eye - v_world_pos);
+    vec3 L = normalize(u_sun);
+
+    // ---- Surface classification (NEAREST meta: no class bleed) ----
+    vec4 meta = texture(u_meta, v_uv);
+    int wc = int(meta.r * 255.0 + 0.5);
+    bool canal_open = (wc == 5 && u_suez_open != 0) || (wc == 6 && u_panama_open != 0);
+    bool water = (wc >= 1 && wc <= 4) || canal_open;
+
+    // ---- Sobel heightfield normal in the local tangent frame ----
+    vec2 ts = 1.0 / vec2(textureSize(u_terrain, 0));
+    float h00 = height_m(v_uv + ts * vec2(-1.0, -1.0));
+    float h10 = height_m(v_uv + ts * vec2( 0.0, -1.0));
+    float h20 = height_m(v_uv + ts * vec2( 1.0, -1.0));
+    float h01 = height_m(v_uv + ts * vec2(-1.0,  0.0));
+    float h21 = height_m(v_uv + ts * vec2( 1.0,  0.0));
+    float h02 = height_m(v_uv + ts * vec2(-1.0,  1.0));
+    float h12 = height_m(v_uv + ts * vec2( 0.0,  1.0));
+    float h22 = height_m(v_uv + ts * vec2( 1.0,  1.0));
+    float dh_du = ((h20 + 2.0 * h21 + h22) - (h00 + 2.0 * h01 + h02)) / 8.0;   // per texel east
+    float dh_dv = ((h02 + 2.0 * h12 + h22) - (h00 + 2.0 * h10 + h20)) / 8.0;   // per texel south
+
+    float lat = 0.5 * PI - v_uv.y * PI;
+    float lon = v_uv.x * 2.0 * PI - PI;
+    vec3 east = vec3(cos(lon), 0.0, -sin(lon));
+    vec3 north = cross(up, east);
+    float texel_m = 6371000.0 * PI / float(textureSize(u_terrain, 0).y);
+    float exag = 28.0;
+    float slope_e = exag * dh_du / (texel_m * max(cos(lat), 0.15));
+    float slope_n = -exag * dh_dv / texel_m;
+    vec3 N = water ? up : normalize(up - slope_e * east - slope_n * north);
+
+    // ---- Physical base: albedo, sun + cartographic NW hillshade ----
+    vec3 albedo = texture(u_albedo, v_uv).rgb;
+    float ndl = max(dot(N, L), 0.0);
+    vec3 nw = normalize(up * 1.1 + north * 0.7 - east * 0.7);
+    float carto = max(dot(N, nw), 0.0) / max(dot(up, nw), 1e-3);
+    float light = 0.26 + 0.50 * ndl + 0.20 * clamp(carto, 0.0, 1.6);
+    vec3 col = albedo * light;
+    if (water) {
+        vec3 H = normalize(L + V);
+        float spec = pow(max(dot(up, H), 0.0), 90.0);
+        col += vec3(0.85, 0.92, 1.0) * spec * 0.35;
+    }
+
+    // ---- Live land influence: soft luminous fluid wash ----
+    float sumL, m1, m2;
+    vec3 pcol;
+    weighted(texture(u_land03, v_uv), texture(u_land47, v_uv), sumL, pcol, m1, m2);
+    if (u_land_alpha > 0.0 && sumL > 1e-3) {
+        float wash = smoothstep(0.02, 0.75, sumL) * u_land_alpha;
+        if (water) wash *= 0.45;   // shelf bridging reads as a faint halo
+        vec3 lit_pol = pcol * (0.50 + 0.55 * light);
+        // Iso-contour ripples on the outer slopes reveal the pressure gradient.
+        float slope_band = smoothstep(0.04, 0.22, m1) * (1.0 - smoothstep(0.55, 1.05, m1));
+        float ripple = 0.5 + 0.5 * sin(m1 * 18.0);
+        lit_pol *= 1.0 + 0.16 * (ripple - 0.5) * slope_band;
+        col = mix(col, mix(col, lit_pol, 0.82), wash);
+        // Core glow.
+        col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * u_land_alpha;
+        // Contested marchland shimmer.
+        float ratio = m2 / max(m1, 1e-4);
+        float contested = smoothstep(0.15, 0.30, m2) * smoothstep(0.45, 0.90, ratio);
+        if (contested > 0.0) {
+            float shimmer = 0.5 + 0.5 * sin(u_time * 2.6 + dot(up, vec3(173.0, 211.0, 197.0)));
+            col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light), contested * (0.22 + 0.18 * shimmer) * u_land_alpha);
+        }
+    }
+
+    // ---- Maritime control sheen ----
+    if (water && u_sea_overlay_alpha > 0.0) {
+        float sumS, s1, s2;
+        vec3 scol;
+        weighted(texture(u_sea03, v_uv), texture(u_sea47, v_uv), sumS, scol, s1, s2);
+        if (sumS > 1e-3) {
+            float a = smoothstep(0.02, 0.6, sumS) * u_sea_overlay_alpha;
+            float flow = 0.5 + 0.5 * sin(u_time * 1.3 + (v_uv.x * 900.0 + v_uv.y * 450.0) + s1 * 4.0);
+            float swell = 0.5 + 0.5 * sin(u_time * 0.7 - dot(up, vec3(61.0, 47.0, 53.0)));
+            vec3 sheen = scol * (0.75 + 0.25 * flow) + vec3(0.10, 0.14, 0.18) * swell * 0.4;
+            col = mix(col, sheen, a * 0.55);
+            col += scol * a * 0.12 * flow;
+        }
+    }
+
+    // ---- Atmospheric Fresnel horizon glow ----
+    float rim = pow(1.0 - max(dot(up, V), 0.0), 3.2);
+    col += vec3(0.30, 0.56, 0.95) * rim * 0.45;
+
+    f_color = vec4(col, 1.0);
+}
+"#;
+
+const LINE_VERT_SHADER: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_color;
+uniform mat4 u_vp;
+uniform vec3 u_eye;
+out vec4 v_color;
+void main() {
+    // Fade lines on the limb so they never shimmer against the horizon.
+    float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
+    v_color = vec4(a_color.rgb, a_color.a * smoothstep(0.0, 0.25, facing));
+    gl_Position = u_vp * vec4(a_pos, 1.0);
+}
+"#;
+
+const LINE_FRAG_SHADER: &str = r#"#version 330 core
+in vec4 v_color;
+out vec4 f_color;
+void main() { f_color = v_color; }
+"#;
+
+const RIBBON_VERT_SHADER: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_side;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in vec3 a_attr;   // along (1000 km), throughput, edge
+
+uniform mat4 u_vp;
+uniform vec3 u_eye;
+uniform float u_half_width;
+
+out vec4 v_color;
+out float v_along;
+out float v_thr;
+out float v_edge;
+
+void main() {
+    vec3 p = a_pos + a_side * a_attr.z * u_half_width;
+    float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
+    v_color = vec4(a_color.rgb, a_color.a * smoothstep(0.0, 0.2, facing));
+    v_along = a_attr.x;
+    v_thr = a_attr.y;
+    v_edge = a_attr.z;
+    gl_Position = u_vp * vec4(p, 1.0);
+}
+"#;
+
+const RIBBON_FRAG_SHADER: &str = r#"#version 330 core
+in vec4 v_color;
+in float v_along;
+in float v_thr;
+in float v_edge;
+
+uniform float u_time;
+uniform int u_mode;   // 0 shipping lane (pulse), 1 unit path (marching dashes)
+
+out vec4 f_color;
+
+void main() {
+    float edge = 1.0 - smoothstep(0.55, 1.0, abs(v_edge));
+    vec3 col = v_color.rgb;
+    float a = v_color.a * edge;
+    if (u_mode == 0) {
+        // Pulses travel hub -> port; spacing ~400 km.
+        float ph = fract(v_along * 2.5 - u_time * 0.6);
+        float pulse = smoothstep(0.0, 0.12, ph) * (1.0 - smoothstep(0.18, 0.55, ph));
+        float healthy = smoothstep(0.15, 0.6, v_thr);
+        float flicker = 0.55 + 0.45 * sin(u_time * 9.0 + v_along * 30.0);
+        vec3 warn = mix(vec3(1.0, 0.22, 0.12), vec3(1.0, 0.68, 0.18), v_thr / 0.6);
+        col = mix(warn, col, healthy);
+        float bright = mix(0.35 + 0.45 * flicker, 0.45 + 0.75 * pulse, healthy);
+        col *= bright + 0.25;
+        a *= mix(0.55, 0.65 + 0.35 * pulse, healthy);
+    } else {
+        float dash = step(0.42, fract(v_along * 8.0 - u_time * 1.2));
+        a *= 0.45 + 0.55 * dash;
+        col *= 0.85 + 0.3 * dash;
+    }
+    f_color = vec4(col, a);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn densify_keeps_endpoints_and_step() {
+        let a = latlon_to_unit(0.0, 0.0);
+        let b = latlon_to_unit(0.0, 10.0_f32.to_radians());
+        let d = densify_slerp(&[a, b], 1.0_f32.to_radians());
+        assert_eq!(d.len(), 11);
+        assert!((d[0] - a).length() < 1e-5 && (d[10] - b).length() < 1e-5);
+        for w in d.windows(2) {
+            assert!(w[0].dot(w[1]).acos() <= 1.0_f32.to_radians() + 1e-4);
+        }
+    }
+
+    #[test]
+    fn ribbon_builds_two_triangles_per_segment() {
+        let pts = vec![latlon_to_unit(0.0, 0.0), latlon_to_unit(0.0, 1.0_f32.to_radians())];
+        let mut out = Vec::new();
+        build_ribbon(&mut out, &pts, [1.0; 4], 0.8, |_, _, _| 1.01);
+        assert_eq!(out.len(), 4 * 6); // 1 deg -> 4 segments of 0.25 deg
+        let last = out.last().unwrap();
+        assert!((last.attr[0] * 1000.0 - 111.2).abs() < 1.0);
+        assert!((Vec3::from_array(last.pos).length() - 1.01).abs() < 1e-5);
+    }
+
+    #[test]
+    fn relief_radius_bounds() {
+        assert_eq!(relief_radius(-4000.0), 1.0);
+        assert!((relief_radius(6500.0) - (1.0 + RELIEF_LIFT)).abs() < 1e-6);
+        assert!((relief_radius(9000.0) - (1.0 + RELIEF_LIFT)).abs() < 1e-6);
+    }
+}

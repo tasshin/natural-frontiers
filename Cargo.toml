@@ -1,0 +1,18 @@
+[package]
+name = "natural-frontiers"
+version = "0.1.0"
+edition = "2021"
+description = "Earth Friction Map & Natural Frontiers — strategic geography simulator"
+
+[dependencies]
+bytemuck = { version = "1.16", features = ["derive"] }
+eframe = { version = "0.28", default-features = false, features = ["default_fonts", "glow"] }
+glam = "0.28"
+h3o = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2

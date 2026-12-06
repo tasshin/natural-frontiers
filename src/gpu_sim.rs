@@ -15,12 +15,14 @@
 //! additively-blended quads, so the PDE pass costs four texel fetches for all
 //! sources regardless of their count.
 //!
-//! Stability: diffusion is explicit but CFL-clamped per pixel
-//! (`eff_dt = min(dt, 0.82 / sum_k)`), which makes every update a convex
-//! combination of the 3x3 neighbourhood (positivity + max principle). Sources,
-//! decay and rival competition are integrated semi-implicitly
-//! (`L' = (L + dt*S*T) / (1 + dt*(S + decay + compete*others))`), which is
-//! unconditionally stable and bounded for any `dt`.
+//! Stability: every term is integrated in one semi-implicit (Jacobi-style)
+//! update, `L' = (L + dt*(D*sum_k*L_k + S*T)) / (1 + dt*(D*sum_k + S + decay +
+//! compete*others))`. For small `dt` this equals forward Euler; for large `dt`
+//! it becomes a Jacobi relaxation sweep toward the exact steady state. Every
+//! update is a convex combination of the old value, the 3x3 neighbourhood and
+//! the source target, so it is positive, bounded and stable for any `dt`, and
+//! (unlike a CFL clamp on the diffusion term alone) never shrinks territories
+//! when the substep is coarse.
 
 use crate::continuum::{ContinuumWorld, Era, MAX_POLITIES};
 use eframe::glow::{self, HasContext};
@@ -81,6 +83,12 @@ pub struct GpuSimParams {
 }
 
 impl GpuSimParams {
+    /// Largest substep (days) that keeps the semi-implicit diffusion in its
+    /// accurate regime (`dt * D * sum_k <~ 1.5` on open plains), capped at 0.25.
+    pub fn max_substep_days(era: Era) -> f32 {
+        (1.5 / (11.0 * era.params().land_diff_rate.max(0.05))).clamp(0.03, 0.25)
+    }
+
     pub fn from_era(era: Era, dt_days: f32) -> Self {
         let p = era.params();
         Self {
@@ -523,8 +531,14 @@ impl GpuFieldSim {
             let f16 = |label: &str| {
                 MrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA16F, glow::HALF_FLOAT, glow::LINEAR, label)
             };
+            // The fields themselves are fp32: in the far tail of a bloom the
+            // per-substep increments (~1e-4) are below half an fp16 ulp, which
+            // would freeze the fluid edge long before it reaches steady state.
+            let f32_target = |label: &str| {
+                MrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA32F, glow::FLOAT, glow::LINEAR, label)
+            };
             let src_field = f16("source field")?;
-            let fields = [f16("field ping")?, f16("field pong")?];
+            let fields = [f32_target("field ping")?, f32_target("field pong")?];
             let readback = MrtTarget::new(
                 gl,
                 SNAP_W,
@@ -836,6 +850,44 @@ impl GpuFieldSim {
             saved.restore(gl);
         }
     }
+
+    /// Read the current fields back at full 1440x720 resolution (slow: for
+    /// calibration and tests, not per frame).
+    pub fn readback_full(&self, gl: &glow::Context) -> FieldSnapshot {
+        let n = SIM_W * SIM_H;
+        let mut out = FieldSnapshot {
+            width: SIM_W,
+            height: SIM_H,
+            land: vec![[0.0; MAX_POLITIES]; n],
+            sea: vec![[0.0; MAX_POLITIES]; n],
+            sim_days: self.sim_days,
+        };
+        let mut buf = vec![0.0f32; n * 4];
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fields[self.cur].fbo));
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            for (att, &attachment) in DRAW_BUFFERS.iter().enumerate() {
+                gl.read_buffer(attachment);
+                gl.read_pixels(
+                    0,
+                    0,
+                    SIM_W as i32,
+                    SIM_H as i32,
+                    glow::RGBA,
+                    glow::FLOAT,
+                    glow::PixelPackData::Slice(bytemuck::cast_slice_mut(&mut buf)),
+                );
+                let dst = if att < 2 { &mut out.land } else { &mut out.sea };
+                let off = (att % 2) * 4;
+                for (px, rgba) in dst.iter_mut().zip(buf.chunks_exact(4)) {
+                    px[off..off + 4].copy_from_slice(rgba);
+                }
+            }
+            saved.restore(gl);
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +1061,8 @@ Px fetch_px(ivec2 c) {
 }
 
 bool land_like(int cls) { return cls == 0; }
+// 1 on desert / tundra, 0 on farmland.
+float barren(float arab) { return 1.0 - smoothstep(0.02, 0.35, arab); }
 bool shelf_like(int cls) { return cls == 2 || cls == 5; }
 
 // Land-influence conductance from centre c to neighbour n (offset `off` in px,
@@ -1017,11 +1071,19 @@ float land_k(Px c, Px n, vec2 off) {
     if (land_like(c.cls) && land_like(n.cls)) {
         float step_m = abs(n.elev - c.elev);
         float k = min(c.cond, n.cond) * exp(-max(step_m - 140.0, 0.0) / u_barrier);
-        if (c.rank > 0.08 && n.rank > 0.08) {
-            k += u_river_boost * min(c.rank, n.rank);
+        // Only real arteries (rank >~ 0.45) act as highways; gorges still slow them.
+        float rc = smoothstep(0.42, 0.95, c.rank);
+        float rn = smoothstep(0.42, 0.95, n.rank);
+        // A river oasis leaks little authority into the barren land beside it
+        // (the Nile is a corridor, not a lamp in the Sahara).
+        k *= 1.0 - 0.7 * abs(rc - rn) * barren(min(c.arab, n.arab));
+        float rw = min(rc, rn);
+        if (rw > 0.0) {
+            float gorge = exp(-max(step_m - 140.0, 0.0) / (2.0 * u_barrier));
+            k += u_river_boost * rw * gorge;
             // Upstream neighbour whose current points at us pours in faster.
             float along = dot(normalize(-off), n.flow);
-            k += u_river_advect * n.rank * max(along, 0.0);
+            k += u_river_advect * smoothstep(0.42, 0.95, n.rank) * max(along, 0.0) * gorge;
         }
         return k;
     }
@@ -1062,7 +1124,8 @@ void main() {
 
     float sea_c = sea_d(C.cls);
 
-    vec4 accLA = vec4(0.0), accLB = vec4(0.0), accSA = vec4(0.0), accSB = vec4(0.0);
+    // Weighted neighbour sums (sum_j k_j * L_j) and total conductance.
+    vec4 nbLA = vec4(0.0), nbLB = vec4(0.0), nbSA = vec4(0.0), nbSB = vec4(0.0);
     float sum_l = 0.0, sum_s = 0.0;
 
     for (int i = 0; i < 8; ++i) {
@@ -1084,28 +1147,19 @@ void main() {
 
         float kl = wg * land_k(C, N, vec2(o));
         if (kl > 0.0) {
-            accLA += kl * (texelFetch(u_land03, q, 0) - LA);
-            accLB += kl * (texelFetch(u_land47, q, 0) - LB);
+            nbLA += kl * texelFetch(u_land03, q, 0);
+            nbLB += kl * texelFetch(u_land47, q, 0);
             sum_l += kl;
         }
         float ks = (sea_c > 0.0) ? wg * sqrt(sea_c * sea_d(N.cls)) : 0.0;
         if (ks > 0.0) {
-            accSA += ks * (texelFetch(u_sea03, q, 0) - SA);
-            accSB += ks * (texelFetch(u_sea47, q, 0) - SB);
+            nbSA += ks * texelFetch(u_sea03, q, 0);
+            nbSB += ks * texelFetch(u_sea47, q, 0);
             sum_s += ks;
         }
     }
 
-    // ---- Explicit diffusion with a per-pixel CFL clamp (convex update). ----
-    float rate_l = u_land_diff * sum_l;
-    float eff_l = min(u_dt, 0.82 / max(rate_l, 1e-4));
-    LA += eff_l * u_land_diff * accLA;
-    LB += eff_l * u_land_diff * accLB;
-    float eff_s = min(u_dt, 0.82 / max(sum_s, 1e-4));
-    SA += eff_s * accSA;
-    SB += eff_s * accSB;
-
-    // ---- Land: sources, decay, rival competition (semi-implicit). ----
+    // ---- Land: diffusion + sources + decay + rivals, one semi-implicit update. ----
     bool is_land = land_like(C.cls);
     bool is_shelf = shelf_like(C.cls);
     if (is_land || is_shelf) {
@@ -1114,15 +1168,19 @@ void main() {
         if (is_land) {
             srcA = texelFetch(u_srcL03, c, 0);
             srcB = texelFetch(u_srcL47, c, 0);
-            decay = u_land_decay * (1.35 - 0.65 * C.arab) * (1.45 - 0.6 * C.cond);
+            // Barren, rough ground cannot sustain authority; fertile plains and
+            // great rivers can.
+            decay = u_land_decay * (0.45 + 2.4 * barren(C.arab)) * (1.45 - 0.6 * C.cond);
+            decay *= 1.0 - 0.6 * smoothstep(0.42, 0.95, C.rank);
         } else {
             decay = u_shelf_decay;   // fades within 1-3 px offshore
         }
+        float dl = u_land_diff * sum_l;
         float total = dot(LA, vec4(1.0)) + dot(LB, vec4(1.0));
-        vec4 denA = 1.0 + u_dt * (srcA + decay + u_compete * (vec4(total) - LA));
-        vec4 denB = 1.0 + u_dt * (srcB + decay + u_compete * (vec4(total) - LB));
-        LA = (LA + u_dt * srcA * u_src_target) / denA;
-        LB = (LB + u_dt * srcB * u_src_target) / denB;
+        vec4 denA = 1.0 + u_dt * (dl + srcA + decay + u_compete * (vec4(total) - LA));
+        vec4 denB = 1.0 + u_dt * (dl + srcB + decay + u_compete * (vec4(total) - LB));
+        LA = (LA + u_dt * (u_land_diff * nbLA + srcA * u_src_target)) / denA;
+        LB = (LB + u_dt * (u_land_diff * nbLB + srcB * u_src_target)) / denB;
         LA = clamp(LA, 0.0, FIELD_MAX);
         LB = clamp(LB, 0.0, FIELD_MAX);
     } else {
@@ -1136,10 +1194,10 @@ void main() {
         vec4 srcB = texelFetch(u_srcS47, c, 0);
         float decay = u_sea_decay * (C.cls == 3 ? 1.25 : 1.0);
         float total = dot(SA, vec4(1.0)) + dot(SB, vec4(1.0));
-        vec4 denA = 1.0 + u_dt * (srcA + decay + u_sea_compete * (vec4(total) - SA));
-        vec4 denB = 1.0 + u_dt * (srcB + decay + u_sea_compete * (vec4(total) - SB));
-        SA = clamp((SA + u_dt * srcA * u_src_target) / denA, 0.0, FIELD_MAX);
-        SB = clamp((SB + u_dt * srcB * u_src_target) / denB, 0.0, FIELD_MAX);
+        vec4 denA = 1.0 + u_dt * (sum_s + srcA + decay + u_sea_compete * (vec4(total) - SA));
+        vec4 denB = 1.0 + u_dt * (sum_s + srcB + decay + u_sea_compete * (vec4(total) - SB));
+        SA = clamp((SA + u_dt * (nbSA + srcA * u_src_target)) / denA, 0.0, FIELD_MAX);
+        SB = clamp((SB + u_dt * (nbSB + srcB * u_src_target)) / denB, 0.0, FIELD_MAX);
     } else {
         SA = vec4(0.0);
         SB = vec4(0.0);

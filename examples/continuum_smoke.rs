@@ -1,27 +1,32 @@
 //! Real-GPU smoke test for the continuum modules: compiles every shader, runs
-//! the influence PDE on a Napoleonic-era scenario, reads the fields back,
-//! checks geographic sanity, times the substeps, screenshots the globe and exits.
+//! the influence PDE, reads the fields back, checks geographic sanity and the
+//! tuned spread lengths, times the substeps, screenshots the globe and exits.
 //!
 //!     cargo run --release --example continuum_smoke [-- out.ppm]
+//!
+//! Phase A: isolated calibration sources measure how far influence reaches on
+//! open plains, down great rivers, into deserts and against mountains.
+//! Phase B: the real "Europe & Med" campaign sources (cities, ports with live
+//! shipping lanes, armies, fleets) after 200 simulated days.
 
-#[allow(dead_code)]
-#[path = "../src/continuum.rs"]
-mod continuum;
-#[allow(dead_code)]
-#[path = "../src/continuum_globe.rs"]
-mod continuum_globe;
-#[allow(dead_code)]
-#[path = "../src/gpu_sim.rs"]
-mod gpu_sim;
-
-use continuum::{latlon_to_unit, ContinuumWorld, Era};
-use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath};
+use natural_frontiers::{campaign, continuum, continuum_globe, gpu_sim};
+use campaign::{Campaign, City};
+use continuum::{great_circle_km, latlon_to_unit, ContinuumWorld, Era};
+use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
-use gpu_sim::{FieldSnapshot, FieldSource, GpuFieldSim, GpuSimParams};
+use gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+const ERA: Era = Era::Napoleonic;
+/// Napoleonic runtime substep (see `GpuSimParams::max_substep_days`).
+const DT: f32 = 0.125;
+const DAYS: f32 = 200.0;
+
+/// `(width, height, rgba)` of a captured frame.
+type Shot = Option<(usize, usize, Vec<u8>)>;
 
 struct Gpu {
     sim: GpuFieldSim,
@@ -30,22 +35,68 @@ struct Gpu {
 
 struct Smoke {
     world: ContinuumWorld,
+    campaign: Campaign,
     gpu: Option<Arc<Mutex<Gpu>>>,
     frame: u32,
     start: Instant,
-    shot: Arc<Mutex<Option<(usize, usize, Vec<u8>)>>>,
+    shot: Arc<Mutex<Shot>>,
     out_path: String,
     failures: u32,
 }
 
-fn src(lat: f32, lon: f32, radius_deg: f32, strength: f32, polity: u8) -> FieldSource {
-    FieldSource {
-        lat_rad: lat.to_radians(),
-        lon_rad: lon.to_radians(),
-        radius_rad: radius_deg.to_radians(),
-        strength,
-        polity,
+fn rad(lat: f32, lon: f32) -> (f32, f32) {
+    (lat.to_radians(), lon.to_radians())
+}
+
+fn calib_city(owner: usize, lat: f32, lon: f32, world: &ContinuumWorld) -> City {
+    let (la, lo) = world.nearest_land_near(lat.to_radians(), lon.to_radians(), ERA, 2).unwrap();
+    City {
+        id: 0,
+        owner,
+        name: String::new(),
+        lat: la,
+        lon: lo,
+        is_capital: true,
+        arability: world.arability_at(la, lo).max(0.15),
+        size: 1.7,
+        local_influence: 0.0,
+        siege: 0.0,
+        siege_by: None,
     }
+}
+
+/// Walk from `from` along `bearing_deg` until polity `pid`'s land field drops
+/// below `thr`; returns the distance in km.
+fn reach_km(snap: &FieldSnapshot, from: (f32, f32), bearing_deg: f32, pid: usize, thr: f32) -> f32 {
+    let mut km = 0.0;
+    while km < 2500.0 {
+        let (la, lo) = campaign::destination(from.0, from.1, bearing_deg.to_radians(), km + 10.0);
+        if snap.sample_land(la, lo)[pid] < thr {
+            break;
+        }
+        km += 10.0;
+    }
+    km
+}
+
+/// Walk a list of `(lat, lon)` checkpoints (a river course) and return the
+/// distance covered before the field drops below `thr`.
+fn reach_along(snap: &FieldSnapshot, course: &[(f32, f32)], pid: usize, thr: f32) -> f32 {
+    let mut km = 0.0;
+    for w in course.windows(2) {
+        let (a, b) = (rad(w[0].0, w[0].1), rad(w[1].0, w[1].1));
+        let seg = great_circle_km(a.0, a.1, b.0, b.1);
+        let n = (seg / 10.0).ceil() as usize;
+        let (ua, ub) = (latlon_to_unit(a.0, a.1), latlon_to_unit(b.0, b.1));
+        for k in 1..=n {
+            let (la, lo) = continuum::unit_to_latlon(ua.lerp(ub, k as f32 / n as f32));
+            if snap.sample_land(la, lo)[pid] < thr {
+                return km + seg * (k - 1) as f32 / n as f32;
+            }
+        }
+        km += seg;
+    }
+    km
 }
 
 impl Smoke {
@@ -56,25 +107,168 @@ impl Smoke {
         }
     }
 
-    fn run_checks(&mut self, gl: &glow::Context) {
-        let gpu = self.gpu.clone().unwrap();
-        let mut g = gpu.lock().unwrap();
-        let era = Era::Napoleonic;
-        let params = GpuSimParams::from_era(era, 0.25);
+    fn run_days(&self, gl: &glow::Context, g: &mut Gpu, days: f32) {
+        let params = GpuSimParams::from_era(ERA, DT);
+        g.sim.step(gl, &params, (days / DT).round() as u32);
+    }
 
-        // Timing: 40 substeps, fenced with glFinish.
+    fn phase_a(&mut self, gl: &glow::Context, g: &mut Gpu) {
+        println!("== Phase A: calibration ({DAYS:.0} days, isolated capitals) ==");
+        let w = &self.world;
+        let cities = [
+            calib_city(0, 48.86, 2.35, w),   // Paris: open plains
+            calib_city(1, 30.04, 31.24, w),  // Cairo: Nile vs Sahara
+            calib_city(2, 48.21, 16.37, w),  // Vienna: Danube
+            calib_city(3, 38.63, -90.20, w), // St. Louis: Mississippi
+            calib_city(4, 45.76, 4.84, w),   // Lyon: Alps barrier
+            calib_city(5, 28.61, 77.21, w),  // Delhi: Himalaya barrier
+        ];
+        let land: Vec<_> = cities.iter().map(campaign::city_source).collect();
+        g.sim.reset(gl);
+        g.sim.set_sources(gl, &land, &[]);
+        self.run_days(gl, g, DAYS);
+        let snap = g.sim.readback_full(gl);
+
+        let pos = |c: &City| (c.lat, c.lon);
+        let p = &cities;
+        let thr = 0.15;
+        let plains: Vec<f32> = [0.0f32, 90.0, 180.0, 270.0, 225.0].iter().map(|&b| reach_km(&snap, pos(&p[0]), b, 0, thr)).collect();
+        let plains_mean = plains.iter().sum::<f32>() / plains.len() as f32;
+        println!("  Paris reach @{thr} by bearing N/E/S/W/SW: {plains:?} km (mean {plains_mean:.0})");
+        let nile = reach_along(&snap, &[(30.04, 31.24), (29.0, 31.1), (27.18, 31.18), (26.1, 32.2), (25.7, 32.65), (24.1, 32.9)], 1, thr);
+        let sahara = reach_km(&snap, pos(&p[1]), 270.0, 1, thr);
+        println!("  Cairo reach up the Nile {nile:.0} km vs west into the Sahara {sahara:.0} km");
+        // Field at equal distances: along the Nile course vs due west into the desert.
+        let nile_course = [(30.04f32, 31.24f32), (29.0, 31.1), (27.18, 31.18), (26.1, 32.2), (25.7, 32.65), (24.1, 32.9)];
+        let along = |km: f32| -> f32 {
+            let mut left = km;
+            for w in nile_course.windows(2) {
+                let (a, b) = (rad(w[0].0, w[0].1), rad(w[1].0, w[1].1));
+                let seg = great_circle_km(a.0, a.1, b.0, b.1);
+                if left <= seg {
+                    let (ua, ub) = (latlon_to_unit(a.0, a.1), latlon_to_unit(b.0, b.1));
+                    let (la, lo) = continuum::unit_to_latlon(ua.lerp(ub, left / seg));
+                    return snap.sample_land(la, lo)[1];
+                }
+                left -= seg;
+            }
+            0.0
+        };
+        let west = |km: f32| {
+            let (la, lo) = campaign::destination(p[1].lat, p[1].lon, 270f32.to_radians(), km);
+            snap.sample_land(la, lo)[1]
+        };
+        let nile_vals: Vec<String> = [200.0f32, 300.0, 400.0, 500.0, 600.0].iter().map(|&k| format!("{:.2}/{:.2}", along(k), west(k))).collect();
+        println!("  Nile vs Sahara field at 200..600 km: {}", nile_vals.join("  "));
+        let (n400, w400) = (along(400.0), west(400.0));
+        let danube = reach_along(&snap, &[(48.21, 16.37), (48.0, 17.5), (47.75, 18.8), (47.5, 19.05), (46.5, 18.9), (45.6, 18.9), (45.25, 19.85), (44.8, 20.45)], 2, thr);
+        let bohemia = reach_km(&snap, pos(&p[2]), 330.0, 2, thr);
+        println!("  Vienna reach down the Danube {danube:.0} km vs NNW into Bohemia {bohemia:.0} km");
+        let miss = reach_along(&snap, &[(38.63, -90.2), (37.0, -89.2), (35.15, -90.05), (33.4, -91.05), (32.3, -90.9), (31.0, -91.6), (30.45, -91.2)], 3, thr);
+        let east = reach_km(&snap, pos(&p[3]), 90.0, 3, thr);
+        println!("  St. Louis reach down the Mississippi {miss:.0} km vs east {east:.0} km");
+        let lyon = pos(&p[4]);
+        let at = |b: f32, km: f32| {
+            let (la, lo) = campaign::destination(lyon.0, lyon.1, b.to_radians(), km);
+            snap.sample_land(la, lo)[4]
+        };
+        let (alps, lyon_w) = (at(95.0, 200.0), at(275.0, 200.0));
+        println!("  Lyon field 200 km east in the Alps {alps:.2} vs 200 km west {lyon_w:.2}");
+        let himalaya = reach_km(&snap, pos(&p[5]), 35.0, 5, thr);
+        let ganges = reach_km(&snap, pos(&p[5]), 120.0, 5, thr);
+        println!("  Delhi reach NNE into the Himalaya {himalaya:.0} km vs ESE down the Gangetic plain {ganges:.0} km");
+        let po = snap.sample_land(45.1f32.to_radians(), 9.5f32.to_radians())[4];
+        println!("  Lyon's field on the Po plain (beyond the Alps): {po:.3}");
+
+        self.check(
+            n400 > 2.0 * w400 && nile >= sahara,
+            format!("Nile corridor outlasts the Sahara (400 km: {n400:.3} vs {w400:.3}; reach {nile:.0} vs {sahara:.0} km)"),
+        );
+        self.check(danube > bohemia, format!("Danube carries influence further than the hills ({danube:.0} vs {bohemia:.0})"));
+        self.check(miss > east, format!("Mississippi carries influence further ({miss:.0} vs {east:.0})"));
+        self.check(alps < 0.6 * lyon_w, format!("Alps stall Lyon ({alps:.2} vs {lyon_w:.2})"));
+        self.check(himalaya < 0.6 * ganges, format!("Himalaya stall Delhi ({himalaya:.0} vs {ganges:.0})"));
+        self.check(po < 0.15, format!("Po plain mostly beyond Lyon's reach ({po:.3})"));
+    }
+
+    /// Open-plain bloom (mean reach around Paris) for every era.
+    fn era_sweep(&mut self, gl: &glow::Context, g: &mut Gpu) {
+        println!("== Era sweep: open-steppe bloom around Voronezh after {DAYS:.0} days ==");
+        let c = calib_city(0, 51.67, 39.20, &self.world);
+        let mut means = Vec::new();
+        for era in Era::ALL {
+            g.sim.reset(gl);
+            g.sim.set_sources(gl, &[campaign::city_source(&c)], &[]);
+            let dt = GpuSimParams::max_substep_days(era);
+            g.sim.step(gl, &GpuSimParams::from_era(era, dt), (DAYS / dt).ceil() as u32);
+            let snap = g.sim.readback_full(gl);
+            let r: Vec<f32> = [0.0f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0]
+                .iter()
+                .map(|&b| reach_km(&snap, (c.lat, c.lon), b, 0, 0.15))
+                .collect();
+            let mean = r.iter().sum::<f32>() / r.len() as f32;
+            println!("  {:12} mean reach {mean:.0} km  {r:?}", era.label());
+            means.push(mean);
+        }
+        self.check((350.0..=650.0).contains(&means[1]), format!("Napoleonic open-plain bloom {:.0} km in 350..650", means[1]));
+        self.check(
+            means[0] < means[1] && means[1] < means[2] && means[2] < means[3],
+            format!("bloom widens with the era (Ancient {:.0} < Napoleonic {:.0} < Rail {:.0} < Modern {:.0})", means[0], means[1], means[2], means[3]),
+        );
+    }
+
+    /// The state a player sees when the window opens: campaign warmup only.
+    fn phase_c(&mut self, gl: &glow::Context, g: &mut Gpu) {
+        // What the player sees once the map has unfurled (sync glow + bloom frames).
+        let steps = campaign::warmup_substeps(ERA);
+        println!("== Phase C: app warmup ({steps} substeps at dt {}) ==", campaign::WARMUP_DT);
+        let (land, sea) = self.campaign.build_gpu_sources();
+        g.sim.reset(gl);
+        g.sim.set_sources(gl, &land, &sea);
+        let t = Instant::now();
+        g.sim.seed_burst(gl, &GpuSimParams::from_era(ERA, campaign::WARMUP_DT), steps);
         unsafe { gl.finish() };
+        println!("  warmup GPU time {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let mut snap = FieldSnapshot::new();
+        g.sim.readback_snapshot(gl, &mut snap);
+        let mut ok = 0;
+        for &(lat, lon, want) in &[(48.86f32, 2.35f32, 0usize), (51.51, -0.13, 1), (48.21, 16.37, 2), (41.02, 28.95, 3), (40.42, -3.7, 4), (55.76, 37.62, 5), (30.04, 31.24, 6)] {
+            if snap.dominant_land(lat.to_radians(), lon.to_radians()).map(|d| d.0) == Some(want) {
+                ok += 1;
+            }
+        }
+        self.check(ok == 7, format!("all 7 capitals glow in their own colour after warmup ({ok}/7)"));
+        let paris = |km: f32| {
+            let (la, lo) = campaign::destination(48.86f32.to_radians(), 2.35f32.to_radians(), 200f32.to_radians(), km);
+            snap.sample_land(la, lo)[0]
+        };
+        println!("  France field SSW of Paris at 100/200/300 km: {:.2} {:.2} {:.2}", paris(100.0), paris(200.0), paris(300.0));
+        self.campaign.on_snapshot(&snap);
+        let healthy = self.campaign.lanes.iter().filter(|l| l.throughput > 0.5).count();
+        println!("  lanes healthy at start: {healthy}/{}", self.campaign.lanes.len());
+    }
+
+    fn phase_b(&mut self, gl: &glow::Context, g: &mut Gpu) {
+        println!("== Phase B: Europe & Med campaign sources ({DAYS:.0} days) ==");
+        self.campaign.rebuild_lanes(&self.world);
+        println!("  {} shipping lanes", self.campaign.lanes.len());
+        let (land, sea) = self.campaign.build_gpu_sources();
+        g.sim.reset(gl);
+        g.sim.set_sources(gl, &land, &sea);
+        unsafe { gl.finish() };
+        let params = GpuSimParams::from_era(ERA, DT);
         let t = Instant::now();
         g.sim.step(gl, &params, 40);
         unsafe { gl.finish() };
         let per = t.elapsed().as_secs_f64() * 1000.0 / 40.0;
         println!("PDE substep (1440x720, 4 MRT): {per:.3} ms");
+        self.run_days(gl, g, DAYS - 40.0 * DT);
 
         let t = Instant::now();
         let mut snap = FieldSnapshot::new();
         g.sim.readback_snapshot(gl, &mut snap);
         println!("readback 240x120 x4: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0);
-        drop(g);
+        self.campaign.on_snapshot(&snap);
 
         let finite = snap
             .land
@@ -83,14 +277,17 @@ impl Smoke {
             .all(|p| p.iter().all(|v| v.is_finite() && (0.0..=1.5).contains(v)));
         self.check(finite, "all fields finite and within [0, 1.5]".into());
 
-        let names = ["France", "Austria", "Ottomans", "Britain", "Egypt", "-", "-", "-"];
+        let names: Vec<String> = self.campaign.polities.iter().map(|p| p.name.clone()).collect();
+        let name = |i: usize| names.get(i).cloned().unwrap_or_else(|| "-".into());
         for &(place, lat, lon, want) in &[
             ("Paris", 48.86f32, 2.35f32, 0usize),
             ("Lyon", 45.76, 4.84, 0),
-            ("Vienna", 48.21, 16.37, 1),
-            ("Istanbul (Europe)", 41.02, 28.95, 2),
-            ("London", 51.51, -0.13, 3),
-            ("Cairo", 30.04, 31.24, 4),
+            ("London", 51.51, -0.13, 1),
+            ("Vienna", 48.21, 16.37, 2),
+            ("Istanbul (Europe)", 41.02, 28.95, 3),
+            ("Madrid", 40.42, -3.70, 4),
+            ("Moscow", 55.76, 37.62, 5),
+            ("Cairo", 30.04, 31.24, 6),
         ] {
             let d = snap.dominant_land(lat.to_radians(), lon.to_radians());
             let ok = d.map(|(w, _, _)| w) == Some(want);
@@ -98,8 +295,8 @@ impl Smoke {
                 ok,
                 format!(
                     "{place:18} land winner {:?} (want {})",
-                    d.map(|(w, v, r)| format!("{} {:.2} vs {:.2}", names[w], v, r)),
-                    names[want]
+                    d.map(|(w, v, r)| format!("{} {:.2} vs {:.2}", name(w), v, r)),
+                    name(want)
                 ),
             );
         }
@@ -112,9 +309,13 @@ impl Smoke {
         let m = s.iter().cloned().fold(0.0, f32::max);
         self.check(m < 0.01, format!("{:18} sea control {m:.3} (inland must be 0)", "Bavaria"));
         for &(place, lat, lon, want) in &[
-            ("English Channel", 50.2f32, -1.0f32, 3usize),
+            ("English Channel", 50.2f32, -1.0f32, 1usize),
             ("Gulf of Lion", 42.6, 5.0, 0),
-            ("Aegean", 38.5, 25.0, 2),
+            ("Aegean", 38.5, 25.0, 3),
+            ("Black Sea (Crimea)", 43.8, 33.5, 5),
+            ("Strait of Gibraltar", 35.95, -5.6, 1),
+            ("Bosporus", 41.1, 29.05, 3),
+            ("Levant coast", 32.6, 34.6, 6),
         ] {
             let d = snap.dominant_sea(lat.to_radians(), lon.to_radians());
             let ok = d.map(|(w, _, _)| w) == Some(want);
@@ -122,14 +323,55 @@ impl Smoke {
                 ok,
                 format!(
                     "{place:18} sea winner {:?} (want {})",
-                    d.map(|(w, v, r)| format!("{} {:.2} vs {:.2}", names[w], v, r)),
-                    names[want]
+                    d.map(|(w, v, r)| format!("{} {:.2} vs {:.2}", name(w), v, r)),
+                    name(want)
                 ),
             );
         }
-        // Alps hold a frontier: influence on the Po plain from France should be weak.
-        let po = snap.sample_land(45.1f32.to_radians(), 9.5f32.to_radians());
-        println!("  [info] Po plain land field: {:?}", po.map(|v| (v * 100.0).round() / 100.0));
+        // Enclosed seas fill with naval control.
+        for &(place, lat, lon) in &[("Tyrrhenian", 40.0f32, 12.0f32), ("Black Sea (central)", 43.0, 34.5), ("Red Sea (north)", 27.0, 34.5)] {
+            let s = snap.sample_sea(lat.to_radians(), lon.to_radians());
+            let m = s.iter().cloned().fold(0.0, f32::max);
+            println!("  [info] {place:18} strongest sea control {m:.2}");
+        }
+        // Soft marchlands: two powers overlap between neighbouring capitals.
+        for &(place, lat, lon, a, b) in &[
+            ("Rhineland march", 49.4f32, 7.6f32, 0usize, 2usize),
+            ("Pyrenees march", 42.6, 0.5, 0, 4),
+            ("Balkan march", 44.5, 21.5, 2, 3),
+        ] {
+            let l = snap.sample_land(lat.to_radians(), lon.to_radians());
+            println!("  [info] {place:16} {} {:.2} / {} {:.2}", name(a), l[a], name(b), l[b]);
+        }
+        let la = snap.sample_land(48.5f32.to_radians(), 10.5f32.to_radians());
+        let mut v: Vec<f32> = la.to_vec();
+        v.sort_by(|x, y| y.total_cmp(x));
+        self.check(v[1] > 0.05, format!("Swabia is a contested marchland (top two {:.2} / {:.2})", v[0], v[1]));
+        for p in &self.campaign.polities {
+            println!(
+                "  [econ] {:14} harvest {:5.2}/d  trade {:5.2}/d  land {:6.0}k km2  sea {:6.0}k km2",
+                p.name, p.harvest_income, p.trade_income, p.land_mass, p.sea_mass
+            );
+        }
+        for l in &self.campaign.lanes {
+            let port = |id: u32| self.campaign.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+            let choke = l
+                .min_security_pos
+                .map(|(la, lo)| {
+                    let s = snap.sample_sea(la, lo);
+                    let (w, v, _) = FieldSnapshot::dominant(&s).unwrap_or((0, 0.0, 0.0));
+                    format!(" choke ({:.1},{:.1}) {} {:.2} vs own {:.2}", la.to_degrees(), lo.to_degrees(), name(w), v, s[l.owner])
+                })
+                .unwrap_or_default();
+            println!(
+                "  [lane] {:10} {:>12} -> {:<12} {:6.0} km  throughput {:.2}{choke}",
+                name(l.owner),
+                port(l.from_port_id),
+                port(l.to_port_id),
+                l.sea_km,
+                l.throughput
+            );
+        }
     }
 }
 
@@ -138,75 +380,53 @@ impl eframe::App for Smoke {
         let gl = frame.gl().expect("glow backend").clone();
         if self.gpu.is_none() {
             let t = Instant::now();
-            let mut sim = GpuFieldSim::new(&gl, &self.world).unwrap_or_else(|e| panic!("sim: {e}"));
-            let mut globe = ContinuumGlobeRenderer::new(&gl, &self.world).unwrap_or_else(|e| panic!("globe: {e}"));
+            let sim = GpuFieldSim::new(&gl, &self.world).unwrap_or_else(|e| panic!("sim: {e}"));
+            let globe = ContinuumGlobeRenderer::new(&gl, &self.world).unwrap_or_else(|e| panic!("globe: {e}"));
             println!("GPU init (textures + FBOs + shaders): {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
-            let land = [
-                src(48.86, 2.35, 1.6, 1.0, 0),
-                src(43.3, 5.4, 1.0, 0.6, 0),
-                src(48.21, 16.37, 1.6, 1.0, 1),
-                src(41.02, 28.95, 1.4, 1.0, 2),
-                src(39.9, 32.85, 1.6, 0.8, 2),
-                src(51.51, -0.13, 1.4, 1.0, 3),
-                src(30.04, 31.24, 1.2, 1.0, 4),
-            ];
-            let sea = [
-                src(50.3, -1.2, 1.2, 1.2, 3),
-                src(43.0, 5.9, 1.0, 1.0, 0),
-                src(38.5, 25.5, 1.2, 1.0, 2),
-                src(31.6, 30.0, 1.0, 0.8, 4),
-            ];
-            sim.set_sources(&gl, &land, &sea);
-            let params = GpuSimParams::from_era(Era::Napoleonic, 0.25);
-            sim.seed_burst(&gl, &params, 400);
-            let lanes = vec![(
-                vec![latlon_to_unit(0.88, -0.02), latlon_to_unit(0.65, -0.17), latlon_to_unit(0.63, 0.1)],
-                [0.4, 0.9, 1.0, 0.9],
-                0.9f32,
-            ), (
-                vec![latlon_to_unit(0.75, 0.10), latlon_to_unit(0.62, 0.40)],
-                [0.4, 0.9, 1.0, 0.9],
-                0.1f32,
-            )];
-            globe.update_shipping_lanes(&gl, &lanes);
-            globe.update_unit_paths(
-                &gl,
-                &[RibbonPath {
-                    points: vec![latlon_to_unit(0.852, 0.041), latlon_to_unit(0.80, 0.20), latlon_to_unit(0.84, 0.285)],
-                    color: [1.0, 0.85, 0.3, 1.0],
-                    throughput: 1.0,
-                    at_sea: false,
-                }],
-            );
-            self.gpu = Some(Arc::new(Mutex::new(Gpu { sim, globe })));
+            let mut g = Gpu { sim, globe };
+            self.phase_a(&gl, &mut g);
+            self.era_sweep(&gl, &mut g);
+            self.phase_b(&gl, &mut g);
+            self.phase_c(&gl, &mut g);
+            let lanes: Vec<(Vec<glam::Vec3>, [f32; 4], f32)> = self
+                .campaign
+                .lanes
+                .iter()
+                .map(|l| {
+                    let c = self.campaign.polities[l.owner].color;
+                    (
+                        l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect(),
+                        [c[0] * 0.6 + 0.4, c[1] * 0.6 + 0.4, c[2] * 0.6 + 0.4, 0.95],
+                        l.throughput,
+                    )
+                })
+                .collect();
+            g.globe.update_shipping_lanes(&gl, &lanes);
+            self.gpu = Some(Arc::new(Mutex::new(g)));
         }
         self.frame += 1;
-
-        {
-            let gpu = self.gpu.clone().unwrap();
-            let mut g = gpu.lock().unwrap();
-            g.sim.step(&gl, &GpuSimParams::from_era(Era::Napoleonic, 0.25), 4);
-        }
 
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             let rect = ui.max_rect();
             let gpu = self.gpu.clone().unwrap();
             let shot = Arc::clone(&self.shot);
-            let want_shot = self.frame == 8;
+            let want_shot = self.frame == 6;
             let time = self.start.elapsed().as_secs_f32();
             let camera = Camera {
                 lat: 44.0f32.to_radians(),
-                lon: 12.0f32.to_radians(),
+                lon: 14.0f32.to_radians(),
                 distance: 1.85,
                 ..Camera::default()
             };
             let aspect = rect.width() / rect.height().max(1.0);
+            let colors = self.campaign.polity_colors();
             ui.painter().add(egui::PaintCallback {
                 rect,
                 callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                     let g = gpu.lock().unwrap();
                     let opts = GlobePaintOptions {
                         time,
+                        polity_colors: colors,
                         ..GlobePaintOptions::default()
                     };
                     g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
@@ -231,8 +451,7 @@ impl eframe::App for Smoke {
             });
         });
 
-        if self.frame == 10 {
-            self.run_checks(&gl);
+        if self.frame == 8 {
             if let Some((w, h, buf)) = self.shot.lock().unwrap().take() {
                 let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
                 for y in (0..h).rev() {
@@ -257,6 +476,7 @@ fn main() -> eframe::Result<()> {
     let out_path = std::env::args().nth(1).unwrap_or_else(|| "continuum_smoke.ppm".into());
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
     let world = ContinuumWorld::load_dir(&data).expect("load continuum");
+    let campaign = Campaign::new(&world, ERA, "Europe & Med");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 760.0]),
         depth_buffer: 24,
@@ -269,6 +489,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |_cc| {
             Ok(Box::new(Smoke {
                 world,
+                campaign,
                 gpu: None,
                 frame: 0,
                 start: Instant::now(),

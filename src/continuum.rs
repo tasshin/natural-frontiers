@@ -11,6 +11,7 @@ use glam::Vec3;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub const MAX_POLITIES: usize = 8;
 
@@ -54,6 +55,16 @@ impl Era {
     pub fn params(self) -> EraParams {
         EraParams::for_era(self)
     }
+
+    /// Dense index `0..4` (for per-era caches).
+    pub fn index(self) -> usize {
+        match self {
+            Era::Ancient => 0,
+            Era::Napoleonic => 1,
+            Era::Rail => 2,
+            Era::Modern => 3,
+        }
+    }
 }
 
 /// Physical knobs for the influence PDE. Rates are "per simulated day"; diffusion
@@ -95,12 +106,12 @@ impl EraParams {
     pub fn for_era(era: Era) -> Self {
         match era {
             Era::Ancient => Self {
-                land_diff_rate: 0.55,
+                land_diff_rate: 0.70,
                 mountain_barrier_m: 380.0,
-                river_boost: 3.0,
-                river_advect: 1.6,
+                river_boost: 3.4,
+                river_advect: 1.4,
                 coastal_spill: 0.22,
-                sea_coastal_diff: 0.9,
+                sea_coastal_diff: 1.0,
                 sea_ocean_diff: 0.12,
                 sea_ice_passable: false,
                 suez_open: false,
@@ -108,16 +119,16 @@ impl EraParams {
                 army_speed_km_per_day: 18.0,
                 fleet_speed_km_per_day: 80.0,
                 shipping_max_km: 1800.0,
-                land_decay: 0.030,
+                land_decay: 0.036,
                 shelf_land_decay: 0.30,
-                sea_decay: 0.045,
-                compete: 0.55,
+                sea_decay: 0.034,
+                compete: 0.15,
             },
             Era::Napoleonic => Self {
-                land_diff_rate: 0.85,
+                land_diff_rate: 1.0,
                 mountain_barrier_m: 460.0,
-                river_boost: 3.2,
-                river_advect: 1.8,
+                river_boost: 3.5,
+                river_advect: 1.5,
                 coastal_spill: 0.26,
                 sea_coastal_diff: 1.4,
                 sea_ocean_diff: 1.1,
@@ -129,14 +140,14 @@ impl EraParams {
                 shipping_max_km: 7000.0,
                 land_decay: 0.026,
                 shelf_land_decay: 0.30,
-                sea_decay: 0.030,
-                compete: 0.60,
+                sea_decay: 0.026,
+                compete: 0.18,
             },
             Era::Rail => Self {
                 land_diff_rate: 1.8,
                 mountain_barrier_m: 900.0,
-                river_boost: 2.4,
-                river_advect: 1.2,
+                river_boost: 2.6,
+                river_advect: 1.0,
                 coastal_spill: 0.30,
                 sea_coastal_diff: 2.2,
                 sea_ocean_diff: 2.0,
@@ -146,16 +157,16 @@ impl EraParams {
                 army_speed_km_per_day: 120.0,
                 fleet_speed_km_per_day: 380.0,
                 shipping_max_km: 14000.0,
-                land_decay: 0.020,
+                land_decay: 0.022,
                 shelf_land_decay: 0.28,
                 sea_decay: 0.022,
-                compete: 0.65,
+                compete: 0.22,
             },
             Era::Modern => Self {
                 land_diff_rate: 2.6,
                 mountain_barrier_m: 1300.0,
-                river_boost: 1.6,
-                river_advect: 0.8,
+                river_boost: 1.8,
+                river_advect: 0.7,
                 coastal_spill: 0.34,
                 sea_coastal_diff: 3.0,
                 sea_ocean_diff: 2.8,
@@ -165,10 +176,10 @@ impl EraParams {
                 army_speed_km_per_day: 300.0,
                 fleet_speed_km_per_day: 650.0,
                 shipping_max_km: 20000.0,
-                land_decay: 0.016,
+                land_decay: 0.018,
                 shelf_land_decay: 0.26,
                 sea_decay: 0.018,
-                compete: 0.70,
+                compete: 0.25,
             },
         }
     }
@@ -348,6 +359,9 @@ pub struct ContinuumWorld {
     pub river_rank: Vec<u8>,
     pub albedo_rgb: Vec<[u8; 3]>,
     pub overlays: Overlays,
+    /// Lazily computed 8-connected component labels per era (0 = not traversable).
+    land_components: [OnceLock<Vec<u32>>; 4],
+    sea_components: [OnceLock<Vec<u32>>; 4],
 }
 
 impl ContinuumWorld {
@@ -408,6 +422,8 @@ impl ContinuumWorld {
             river_rank,
             albedo_rgb,
             overlays,
+            land_components: Default::default(),
+            sea_components: Default::default(),
         })
     }
 
@@ -598,6 +614,56 @@ impl ContinuumWorld {
         self.nearest_px_where(lat_rad, lon_rad, max_px_radius, |x, y| {
             self.is_land_px(x, y, era)
         })
+    }
+
+    /// 8-connected landmass id of pixel `(x, y)` in `era` (0 = not land).
+    /// Two land pixels with different ids can never be joined by a land route.
+    pub fn land_component(&self, x: usize, y: usize, era: Era) -> u32 {
+        self.land_components[era.index()]
+            .get_or_init(|| self.label_components(|x, y| self.is_land_px(x, y, era)))[self.idx(x, y)]
+    }
+
+    /// 8-connected navigable-water body id of pixel `(x, y)` (0 = not navigable).
+    pub fn sea_component(&self, x: usize, y: usize, era: Era) -> u32 {
+        self.sea_components[era.index()]
+            .get_or_init(|| self.label_components(|x, y| self.is_navigable_water_px(x, y, era)))[self.idx(x, y)]
+    }
+
+    fn label_components(&self, pred: impl Fn(usize, usize) -> bool) -> Vec<u32> {
+        let (w, h) = (self.width, self.height);
+        let mut label = vec![0u32; w * h];
+        let mut next = 1u32;
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        for sy in 0..h {
+            for sx in 0..w {
+                if label[sy * w + sx] != 0 || !pred(sx, sy) {
+                    continue;
+                }
+                label[sy * w + sx] = next;
+                stack.push((sx, sy));
+                while let Some((x, y)) = stack.pop() {
+                    for dy in -1i32..=1 {
+                        let ny = y as i32 + dy;
+                        if ny < 0 || ny >= h as i32 {
+                            continue;
+                        }
+                        for dx in -1i32..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = (x as i32 + dx).rem_euclid(w as i32) as usize;
+                            let ni = ny as usize * w + nx;
+                            if label[ni] == 0 && pred(nx, ny as usize) {
+                                label[ni] = next;
+                                stack.push((nx, ny as usize));
+                            }
+                        }
+                    }
+                }
+                next += 1;
+            }
+        }
+        label
     }
 
     pub fn nearest_city(&self, lat_rad: f32, lon_rad: f32, max_km: f32) -> Option<(&OverlayCity, f32)> {

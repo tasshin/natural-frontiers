@@ -1,681 +1,620 @@
-#[allow(dead_code)]
-mod continuum;
-#[allow(dead_code)]
-mod continuum_globe;
-mod friction;
-mod game;
-mod globe;
-#[allow(dead_code)]
-mod gpu_sim;
-mod world;
+//! Natural Frontiers: pausable real-time continuum campaign.
+//!
+//! Each frame: advance the campaign by `sim_days`, relax the GPU influence
+//! fluid with a few PDE substeps, read the fields back at ~4 Hz for supply /
+//! lanes / economy, and paint the globe plus 2D unit markers with egui.
 
-use eframe::egui;
-use friction::{
-    compute_chokepoints, compute_distance_field, evaluate_frontiers, trace_route, DistanceField,
-    Era, FrontierStats, RouteSummary,
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+use eframe::glow;
+use glam::Vec3;
+use natural_frontiers::campaign::{
+    warmup_substeps, Campaign, SupplyStatus, ARMY_COST, CITY_COST, FLEET_COST, MAX_ARMIES, MAX_FLEETS, PORT_COST,
+    THEATERS, WARMUP_DT, WARMUP_SUBSTEPS,
 };
-use game::{
-    Campaign, SupplyState, ARMY_COST, DEPOT_COST, MAX_ARMIES_PER_POLITY, MAX_DEPOTS_PER_POLITY,
-    UNOWNED,
+use natural_frontiers::continuum::{
+    great_circle_km, latlon_to_unit, ContinuumWorld, Era, WATER_COASTAL, WATER_LAKE, WATER_LAND, WATER_OPEN_OCEAN,
+    WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
-use globe::{cell_surface_radius, Camera, GlobeRenderer};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
+use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use world::{
-    World, BIOME_DEEP_OCEAN, BIOME_DESERT, BIOME_FERTILE, BIOME_LAKE, BIOME_MOUNTAIN,
-    BIOME_SHALLOW_SEA, BIOME_STEPPE, BIOME_TEMPERATE, BIOME_TUNDRA_ICE,
-};
+use std::time::{Duration, Instant};
+
+/// Simulated days per real second at 1x.
+const DAYS_PER_SECOND: f32 = 1.5;
+const SPEEDS: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
+/// GPU PDE substeps allowed per frame (keeps the frame budget at 60 FPS).
+const MAX_SUBSTEPS_PER_FRAME: u32 = 6;
+/// Snapshot readback period (real seconds).
+const READBACK_PERIOD: f32 = 0.25;
+/// GPU source refresh period while units move (real seconds).
+const SOURCE_PERIOD: f32 = 0.1;
+/// Warmup sweeps per frame while the map unfurls after a (re)start.
+const BLOOM_SUBSTEPS_PER_FRAME: u32 = 10;
+/// Screen-space pick radius for markers (px).
+const PICK_PX: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppMode {
-    Atlas,
-    Campaign,
+enum Tool {
+    Command,
+    FoundCity,
+    BuildPort,
+    RaiseArmy,
+    BuildFleet,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lens {
-    Physical,
-    Isochrones,
-    Chokepoints,
-    Frontiers,
-}
+impl Tool {
+    const ALL: [Tool; 5] = [Tool::Command, Tool::FoundCity, Tool::BuildPort, Tool::RaiseArmy, Tool::BuildFleet];
 
-impl Lens {
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Lens::Physical => "1  Physical Relief",
-            Lens::Isochrones => "2  Reachability Waves",
-            Lens::Chokepoints => "3  Chokepoint Heat",
-            Lens::Frontiers => "4  Natural Frontiers",
+            Tool::Command => "[1] Command".into(),
+            Tool::FoundCity => format!("[2] Found City  ({CITY_COST:.0})"),
+            Tool::BuildPort => format!("[3] Build Port  ({PORT_COST:.0})"),
+            Tool::RaiseArmy => format!("[4] Raise Army  ({ARMY_COST:.0})"),
+            Tool::BuildFleet => format!("[5] Build Fleet ({FLEET_COST:.0})"),
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Tool::Command => "Left-click selects; right-click orders the selected Army / Fleet.",
+            Tool::FoundCity => "Click fertile land inside your influence (>= 16%), 180 km from other cities.",
+            Tool::BuildPort => "Click a coast inside your influence (>= 14%), 140 km from other ports.",
+            Tool::RaiseArmy => "Click near one of your Cities or Ports (within 120 km).",
+            Tool::BuildFleet => "Click near one of your Ports (within 120 km).",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CampaignTool {
-    ClaimAndCommand,
-    BuildDepot,
-    PickCustomCapital,
+enum Selection {
+    None,
+    Army(u32),
+    Fleet(u32),
+    City(u32),
+    Port(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CampaignOverlay {
-    Realms,
-    SupplyReach,
+struct Gpu {
+    sim: GpuFieldSim,
+    globe: ContinuumGlobeRenderer,
 }
 
-const POLITY_PALETTE: [[f32; 3]; 10] = [
-    [0.24, 0.48, 0.82],
-    [0.78, 0.25, 0.27],
-    [0.18, 0.64, 0.56],
-    [0.84, 0.62, 0.22],
-    [0.58, 0.34, 0.76],
-    [0.34, 0.68, 0.34],
-    [0.84, 0.42, 0.24],
-    [0.30, 0.66, 0.82],
-    [0.74, 0.34, 0.58],
-    [0.64, 0.68, 0.28],
-];
+struct Overlays {
+    sea: bool,
+    lanes: bool,
+    rivers: bool,
+    coasts: bool,
+    borders: bool,
+    ref_cities: bool,
+}
 
 struct App {
-    world: Arc<World>,
-    renderer: Arc<Mutex<GlobeRenderer>>,
-    camera: Camera,
-
-    mode: AppMode,
-    era: Era,
-    lens: Lens,
-    show_coasts: bool,
-    show_rivers: bool,
-    show_borders: bool,
-    show_labels: bool,
-
-    // Atlas state
-    origin: Option<usize>,
-    target: Option<usize>,
-    single_field: Option<DistanceField>,
-    active_route: Option<RouteSummary>,
-    capitals: Vec<usize>,
-    frontier_field: Option<DistanceField>,
-    frontier_stats: Vec<FrontierStats>,
-    chokepoints_cache: HashMap<Era, Vec<f32>>,
-    chokepoint_rx: Option<(Era, Receiver<Vec<f32>>)>,
-
-    // Playable Campaign state
+    world: ContinuumWorld,
+    gpu: Arc<Mutex<Gpu>>,
     campaign: Campaign,
-    campaign_tool: CampaignTool,
-    campaign_overlay: CampaignOverlay,
-    auto_play: bool,
-    last_auto_step: Instant,
-    status_toast: Option<(String, Instant)>,
-
-    hovered_cell: Option<usize>,
-    colors_dirty: bool,
-    route_dirty: bool,
+    snapshot: FieldSnapshot,
+    camera: Camera,
+    era: Era,
+    theater: String,
+    paused: bool,
+    speed: f32,
+    tool: Tool,
+    selection: Selection,
+    overlays: Overlays,
+    hover: Option<(f32, f32)>,
+    toast: Option<(String, bool, Instant)>,
+    start: Instant,
+    last_frame: Instant,
+    since_readback: f32,
+    since_sources: f32,
+    since_ribbons: f32,
+    needs_warmup: bool,
+    /// Remaining warmup sweeps (the campaign clock holds until the map has bloomed).
+    bloom_left: u32,
+    sources_dirty: bool,
+    ribbons_dirty: bool,
+    /// PDE substeps last frame (HUD diagnostics).
+    last_substeps: u32,
+    /// `NF_SCREENSHOT=out.ppm`: capture the window after `NF_SCREENSHOT_AFTER`
+    /// seconds (default 8) and exit. `NF_SPEED` / `NF_SELECT_ARMY` preset the HUD.
+    autoshot: Option<(PathBuf, f32, bool)>,
+    /// Smoothed frame time (s) for the status line.
+    frame_time: f32,
 }
 
+fn c32(c: [f32; 3], a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+        (a.clamp(0.0, 1.0) * 255.0) as u8,
+    )
+}
+
+fn lighten(c: [f32; 3], t: f32) -> [f32; 3] {
+    [c[0] + (1.0 - c[0]) * t, c[1] + (1.0 - c[1]) * t, c[2] + (1.0 - c[2]) * t]
+}
+
+fn fmt_latlon(lat: f32, lon: f32, decimals: usize) -> String {
+    format!(
+        "{:.*}°{} {:.*}°{}",
+        decimals,
+        lat.to_degrees().abs(),
+        if lat >= 0.0 { "N" } else { "S" },
+        decimals,
+        lon.to_degrees().abs(),
+        if lon >= 0.0 { "E" } else { "W" }
+    )
+}
+
+const PANEL_BG: Color32 = Color32::from_rgb(14, 18, 26);
+const TEXT_DIM: Color32 = Color32::from_rgb(150, 162, 182);
+const TEXT_HEAD: Color32 = Color32::from_rgb(236, 226, 198);
+const GOOD: Color32 = Color32::from_rgb(120, 222, 150);
+const WARN: Color32 = Color32::from_rgb(250, 190, 80);
+const BAD: Color32 = Color32::from_rgb(250, 120, 100);
+
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, world: World) -> Result<Self, String> {
-        let gl = cc
-            .gl
-            .as_ref()
-            .ok_or_else(|| "eframe glow context missing".to_string())?;
-        let world = Arc::new(world);
-        let renderer = GlobeRenderer::new(gl, &world)?;
-
-        let paris = world.pick_latlon(48.86_f32.to_radians(), 2.35_f32.to_radians());
+    fn new(cc: &eframe::CreationContext<'_>, world: ContinuumWorld) -> Result<Self, String> {
+        let gl = cc.gl.as_ref().ok_or("eframe glow context missing")?;
+        let sim = GpuFieldSim::new(gl, &world)?;
+        let globe = ContinuumGlobeRenderer::new(gl, &world)?;
         let era = Era::Napoleonic;
-        let campaign = Campaign::from_theater(&world, era, "Europe & Med");
-
-        let mut app = Self {
+        let theater = THEATERS[0].to_string();
+        let campaign = Campaign::new(&world, era, &theater);
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.visuals.panel_fill = PANEL_BG;
+        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        cc.egui_ctx.set_style(style);
+        Ok(Self {
             world,
-            renderer: Arc::new(Mutex::new(renderer)),
-            camera: Camera::default(),
-            mode: AppMode::Campaign,
-            era,
-            lens: Lens::Isochrones,
-            show_coasts: true,
-            show_rivers: true,
-            show_borders: false,
-            show_labels: false,
-            origin: paris,
-            target: None,
-            single_field: None,
-            active_route: None,
-            capitals: Vec::new(),
-            frontier_field: None,
-            frontier_stats: Vec::new(),
-            chokepoints_cache: HashMap::new(),
-            chokepoint_rx: None,
+            gpu: Arc::new(Mutex::new(Gpu { sim, globe })),
             campaign,
-            campaign_tool: CampaignTool::ClaimAndCommand,
-            campaign_overlay: CampaignOverlay::Realms,
-            auto_play: false,
-            last_auto_step: Instant::now(),
-            status_toast: None,
-            hovered_cell: None,
-            colors_dirty: true,
-            route_dirty: true,
-        };
-        app.recompute_single_field();
-        app.seed_frontier_preset("Europe & Med");
-        Ok(app)
-    }
-
-    fn set_toast(&mut self, msg: impl Into<String>) {
-        self.status_toast = Some((msg.into(), Instant::now()));
-    }
-
-    fn focus_camera_on(&mut self, cell_idx: usize, dist: f32) {
-        let c = &self.world.cells[cell_idx];
-        self.camera.lat = c.lat_rad.clamp(-1.45, 1.45);
-        self.camera.lon = c.lon_rad;
-        self.camera.distance = dist;
-    }
-
-    fn recompute_single_field(&mut self) {
-        if let Some(orig) = self.origin {
-            let field = compute_distance_field(&self.world, self.era, &[orig]);
-            self.active_route = self
-                .target
-                .and_then(|t| trace_route(&self.world, self.era, &field, orig, t));
-            self.single_field = Some(field);
-        } else {
-            self.single_field = None;
-            self.active_route = None;
-        }
-        self.colors_dirty = true;
-        self.route_dirty = true;
-    }
-
-    fn recompute_frontiers(&mut self) {
-        if self.capitals.is_empty() {
-            self.frontier_field = None;
-            self.frontier_stats.clear();
-        } else {
-            let field = compute_distance_field(&self.world, self.era, &self.capitals);
-            self.frontier_stats = evaluate_frontiers(&self.world, self.era, &self.capitals, &field);
-            self.frontier_field = Some(field);
-        }
-        self.colors_dirty = true;
-    }
-
-    fn ensure_chokepoints(&mut self) {
-        if self.chokepoints_cache.contains_key(&self.era) {
-            return;
-        }
-        if let Some((in_flight_era, _)) = &self.chokepoint_rx {
-            if *in_flight_era == self.era {
-                return;
+            snapshot: FieldSnapshot::new(),
+            camera: Camera::default(),
+            era,
+            theater,
+            paused: false,
+            speed: 1.0,
+            tool: Tool::Command,
+            selection: Selection::None,
+            overlays: Overlays {
+                sea: true,
+                lanes: true,
+                rivers: true,
+                coasts: true,
+                borders: false,
+                ref_cities: false,
+            },
+            hover: None,
+            toast: None,
+            start: Instant::now(),
+            last_frame: Instant::now(),
+            since_readback: 0.0,
+            since_sources: 0.0,
+            since_ribbons: 0.0,
+            needs_warmup: true,
+            bloom_left: 0,
+            sources_dirty: true,
+            ribbons_dirty: true,
+            last_substeps: 0,
+            frame_time: 1.0 / 60.0,
+            autoshot: std::env::var("NF_SCREENSHOT").ok().map(|p| {
+                let after = std::env::var("NF_SCREENSHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
+                (PathBuf::from(p), after, false)
+            }),
+        })
+        .map(|mut app: Self| {
+            if let Some(s) = std::env::var("NF_SPEED").ok().and_then(|v| v.parse::<f32>().ok()) {
+                app.speed = s;
             }
-        }
-        let world = Arc::clone(&self.world);
-        let era = self.era;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let heat = compute_chokepoints(&world, era);
-            let _ = tx.send(heat);
-        });
-        self.chokepoint_rx = Some((era, rx));
-    }
-
-    fn poll_chokepoints(&mut self) {
-        if let Some((era, rx)) = &self.chokepoint_rx {
-            if let Ok(heat) = rx.try_recv() {
-                let done_era = *era;
-                self.chokepoints_cache.insert(done_era, heat);
-                self.chokepoint_rx = None;
-                if self.mode == AppMode::Atlas && self.lens == Lens::Chokepoints && self.era == done_era {
-                    self.colors_dirty = true;
+            if let Some(era) = std::env::var("NF_ERA").ok().and_then(|v| Era::ALL.into_iter().find(|e| format!("{e:?}").eq_ignore_ascii_case(&v))) {
+                app.era = era;
+                app.campaign = Campaign::new(&app.world, era, &app.theater);
+            }
+            if let Some(t) = std::env::var("NF_THEATER").ok().and_then(|v| THEATERS.into_iter().find(|t| t.eq_ignore_ascii_case(&v))) {
+                app.start_campaign(t);
+            }
+            if std::env::var("NF_SELECT_ARMY").is_ok() {
+                let me = app.player();
+                if let Some(a) = app.campaign.armies.iter().find(|a| a.owner == me) {
+                    app.selection = Selection::Army(a.id);
                 }
             }
+            app
+        })
+    }
+
+    /// Opt-in automated screenshot (see `autoshot`).
+    fn autoshot(&mut self, ctx: &egui::Context) {
+        let Some((path, after, requested)) = self.autoshot.clone() else { return };
+        if !requested && self.start.elapsed().as_secs_f32() >= after {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            self.autoshot = Some((path.clone(), after, true));
+        }
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot {
+            let [w, h] = img.size;
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in &img.pixels {
+                ppm.extend_from_slice(&[px.r(), px.g(), px.b()]);
+            }
+            match std::fs::write(&path, ppm) {
+                Ok(()) => println!("screenshot: {} ({w}x{h})", path.display()),
+                Err(e) => eprintln!("screenshot failed: {e}"),
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
-    fn seed_frontier_preset(&mut self, name: &str) {
-        let coords: &[(f32, f32)] = match name {
-            "Europe & Med" => &[
-                (48.86, 2.35),
-                (51.51, -0.13),
-                (40.42, -3.70),
-                (41.90, 12.50),
-                (48.21, 16.37),
-                (52.52, 13.41),
-                (55.76, 37.62),
-                (41.01, 28.98),
-                (30.04, 31.24),
-            ],
-            "Eurasia" => &[
-                (48.86, 2.35),
-                (55.76, 37.62),
-                (41.01, 28.98),
-                (35.69, 51.39),
-                (28.61, 77.21),
-                (31.23, 121.47),
-                (39.90, 116.41),
-                (35.68, 139.65),
-                (1.35, 103.82),
-            ],
-            "Americas" => &[
-                (40.71, -74.01),
-                (29.95, -90.07),
-                (37.77, -122.42),
-                (19.43, -99.13),
-                (4.71, -74.07),
-                (-12.05, -77.04),
-                (-22.91, -43.17),
-                (-34.60, -58.38),
-            ],
-            _ => &[],
-        };
-        self.capitals.clear();
-        for &(lat, lon) in coords {
-            if let Some(idx) = self.world.pick_latlon(lat.to_radians(), lon.to_radians()) {
-                self.capitals.push(idx);
-            }
+    fn player(&self) -> usize {
+        self.campaign.player_id()
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, ok: bool) {
+        self.toast = Some((msg.into(), ok, Instant::now()));
+    }
+
+    fn start_campaign(&mut self, theater: &str) {
+        self.theater = theater.to_string();
+        self.campaign = Campaign::new(&self.world, self.era, theater);
+        self.selection = Selection::None;
+        self.tool = Tool::Command;
+        self.needs_warmup = true;
+        self.ribbons_dirty = true;
+        let me = self.player();
+        if let Some(cap) = self.campaign.cities.iter().find(|c| c.owner == me && c.is_capital) {
+            self.camera.lat = cap.lat.clamp(-1.2, 1.2);
+            self.camera.lon = cap.lon;
+            self.camera.distance = self.camera.distance.min(2.2);
         }
-        self.recompute_frontiers();
+        self.set_toast(format!("New campaign: {theater}"), true);
     }
 
     fn set_era(&mut self, era: Era) {
-        if self.era == era {
+        if era == self.era {
             return;
         }
         self.era = era;
-        self.recompute_single_field();
-        self.recompute_frontiers();
         self.campaign.set_era(&self.world, era);
-        if self.mode == AppMode::Atlas && self.lens == Lens::Chokepoints {
-            self.ensure_chokepoints();
+        self.sources_dirty = true;
+        self.ribbons_dirty = true;
+        self.set_toast(format!("Era: {}", era.label()), true);
+    }
+
+    // ---- GPU pipeline -----------------------------------------------------
+
+    fn gpu_frame(&mut self, gl: &glow::Context, real_dt: f32) {
+        if self.campaign.lanes_dirty {
+            self.campaign.rebuild_lanes(&self.world);
+            self.ribbons_dirty = true;
         }
-        self.colors_dirty = true;
-        self.route_dirty = true;
-    }
-
-    fn start_theater(&mut self, name: &str) {
-        self.campaign = Campaign::from_theater(&self.world, self.era, name);
-        self.campaign_tool = CampaignTool::ClaimAndCommand;
-        self.auto_play = false;
-        if let Some(p) = self.campaign.player() {
-            self.focus_camera_on(p.capital, 1.95);
-        }
-        self.colors_dirty = true;
-        self.route_dirty = true;
-    }
-
-    fn step_campaign_turn(&mut self) {
-        self.campaign.end_turn(&self.world);
-        self.colors_dirty = true;
-        self.route_dirty = true;
-    }
-
-    fn build_cell_colors(&self) -> Vec<[f32; 3]> {
-        let n = self.world.cells.len();
-        let mut out = vec![[0.1, 0.1, 0.14]; n];
-
-        if self.mode == AppMode::Campaign {
-            for (i, cell) in self.world.cells.iter().enumerate() {
-                let base = physical_color(cell);
-                let ow = self.campaign.owner[i];
-
-                if self.campaign_overlay == CampaignOverlay::SupplyReach {
-                    if let Some(field) = &self.campaign.player_field {
-                        let d = field.dist[i];
-                        if d.is_finite() {
-                            let wave = isochrone_color(d, self.era);
-                            let mut col = lerp3(mul3(base, 0.45), wave, if cell.is_land() { 0.72 } else { 0.50 });
-                            if ow == 0 {
-                                col = lerp3(col, [0.55, 0.85, 1.0], 0.28);
-                            }
-                            out[i] = col;
-                        } else {
-                            out[i] = mul3(base, 0.25);
-                        }
-                    } else {
-                        out[i] = base;
-                    }
-                    continue;
-                }
-
-                if ow != UNOWNED {
-                    let pid = ow as usize;
-                    let pal = self.campaign.polities[pid].color;
-                    // Check if on an exposed land frontier against another polity or unowned steppe
-                    let mut touches_rival = false;
-                    let mut touches_unowned = false;
-                    for e in self.world.edges_of(i) {
-                        let nb = e.to as usize;
-                        if self.world.cells[nb].is_land() {
-                            let n_ow = self.campaign.owner[nb];
-                            if n_ow == UNOWNED {
-                                touches_unowned = true;
-                            } else if n_ow != ow {
-                                touches_rival = true;
-                            }
-                        }
-                    }
-                    let mut col = lerp3(mul3(base, 0.52), pal, 0.62);
-                    if touches_rival {
-                        col = lerp3(col, [1.0, 0.94, 0.78], 0.34);
-                    } else if touches_unowned {
-                        col = lerp3(col, pal, 0.22);
-                    }
-                    if self.campaign.has_depot[i] {
-                        col = lerp3(col, [1.0, 0.95, 0.60], 0.45);
-                    }
-                    out[i] = col;
-                } else {
-                    // Unowned terrain: subtly highlight claimable player frontier hexes in Claim mode!
-                    let mut col = mul3(base, 0.84);
-                    if self.campaign_tool == CampaignTool::ClaimAndCommand
-                        && cell.is_land()
-                        && self.campaign.claim_cost(&self.world, 0, i).is_some()
-                    {
-                        col = lerp3(col, [0.58, 0.82, 1.0], 0.16);
-                    }
-                    out[i] = col;
-                }
+        let gpu_arc = Arc::clone(&self.gpu);
+        let mut gpu = gpu_arc.lock().unwrap();
+        if self.needs_warmup {
+            self.needs_warmup = false;
+            let (land, sea) = self.campaign.build_gpu_sources();
+            gpu.sim.reset(gl);
+            gpu.sim.set_sources(gl, &land, &sea);
+            self.bloom_left = 0;
+            if !land.is_empty() {
+                gpu.sim.seed_burst(gl, &GpuSimParams::from_era(self.era, WARMUP_DT), WARMUP_SUBSTEPS);
+                self.bloom_left = warmup_substeps(self.era).saturating_sub(WARMUP_SUBSTEPS);
             }
-
-            if let Some(h) = self.hovered_cell {
-                out[h] = lerp3(out[h], [1.0, 1.0, 1.0], 0.36);
+            gpu.sim.readback_snapshot(gl, &mut self.snapshot);
+            self.campaign.on_snapshot(&self.snapshot);
+            self.since_readback = 0.0;
+            self.sources_dirty = false;
+            self.ribbons_dirty = true;
+        } else if self.bloom_left > 0 {
+            let n = self.bloom_left.min(BLOOM_SUBSTEPS_PER_FRAME);
+            gpu.sim.seed_burst(gl, &GpuSimParams::from_era(self.era, WARMUP_DT), n);
+            self.bloom_left -= n;
+            self.since_readback += real_dt;
+            if self.since_readback >= READBACK_PERIOD || self.bloom_left == 0 {
+                gpu.sim.readback_snapshot(gl, &mut self.snapshot);
+                self.campaign.on_snapshot(&self.snapshot);
+                self.since_readback = 0.0;
             }
-            return out;
         }
 
-        // Atlas Mode
-        for (i, cell) in self.world.cells.iter().enumerate() {
-            let base = physical_color(cell);
+        let running = !self.paused
+            && self.bloom_left == 0
+            && !self.campaign.awaiting_capital
+            && self.campaign.game_over.is_none();
+        self.last_substeps = 0;
+        if running {
+            let sim_days = real_dt * DAYS_PER_SECOND * self.speed;
+            self.campaign.tick(sim_days, &self.world, &self.snapshot);
+            self.since_sources += real_dt;
+            if self.sources_dirty || self.since_sources >= SOURCE_PERIOD {
+                let (land, sea) = self.campaign.build_gpu_sources();
+                gpu.sim.set_sources(gl, &land, &sea);
+                self.since_sources = 0.0;
+                self.sources_dirty = false;
+            }
+            let max_dt = GpuSimParams::max_substep_days(self.era);
+            let n = ((sim_days / max_dt).ceil() as u32).clamp(1, MAX_SUBSTEPS_PER_FRAME);
+            let dt = (sim_days / n as f32).min(0.25);
+            gpu.sim.step(gl, &GpuSimParams::from_era(self.era, dt), n);
+            self.last_substeps = n;
+            self.since_readback += real_dt;
+            self.since_ribbons += real_dt;
+            if self.since_readback >= READBACK_PERIOD {
+                gpu.sim.readback_snapshot(gl, &mut self.snapshot);
+                self.campaign.on_snapshot(&self.snapshot);
+                self.since_readback = 0.0;
+            }
+            if self.since_ribbons >= 0.1 {
+                self.ribbons_dirty = true;
+            }
+        } else if self.sources_dirty {
+            // Paused edits (new city / port / army) show up immediately.
+            let (land, sea) = self.campaign.build_gpu_sources();
+            gpu.sim.set_sources(gl, &land, &sea);
+            self.sources_dirty = false;
+        }
 
-            out[i] = match self.lens {
-                Lens::Physical => base,
-                Lens::Isochrones => {
-                    if let Some(field) = &self.single_field {
-                        let d = field.dist[i];
-                        if !d.is_finite() {
-                            mul3(base, 0.25)
-                        } else {
-                            let wave = isochrone_color(d, self.era);
-                            let step = match self.era {
-                                Era::Ancient | Era::Napoleonic => 5.0,
-                                Era::Rail => 3.0,
-                                Era::Modern => 2.0,
-                            };
-                            let phase = (d / step).fract();
-                            let ring = if phase < 0.065 || phase > 0.935 { 0.72 } else { 1.0 };
-                            let blend = if cell.is_land() { 0.80 } else { 0.64 };
-                            mul3(lerp3(mul3(base, 0.42), wave, blend), ring)
-                        }
-                    } else {
-                        base
-                    }
-                }
-                Lens::Chokepoints => {
-                    let dim_base = mul3(desaturate(base, 0.65), 0.36);
-                    if let Some(heat) = self.chokepoints_cache.get(&self.era) {
-                        let h = heat[i];
-                        if h > 0.04 {
-                            let glow = chokepoint_color(h);
-                            lerp3(dim_base, glow, (h * 1.15).clamp(0.0, 1.0))
-                        } else {
-                            dim_base
-                        }
-                    } else {
-                        dim_base
-                    }
-                }
-                Lens::Frontiers => {
-                    if let Some(field) = &self.frontier_field {
-                        let ow = field.owner[i] as usize;
-                        let d = field.dist[i];
-                        if ow < self.capitals.len() && d.is_finite() {
-                            let pal = POLITY_PALETTE[ow % POLITY_PALETTE.len()];
-                            if !cell.is_land() {
-                                let decay = (1.0 - d / 26.0).clamp(0.0, 1.0);
-                                lerp3(mul3(base, 0.68), pal, 0.26 * decay)
-                            } else {
-                                let horizon = match self.era {
-                                    Era::Ancient => 40.0,
-                                    Era::Napoleonic => 45.0,
-                                    Era::Rail => 26.0,
-                                    Era::Modern => 16.0,
-                                };
-                                let control = (1.0 - d / horizon).clamp(0.0, 1.0);
-                                let mut on_border = false;
-                                for edge in self.world.edges_of(i) {
-                                    let j = edge.to as usize;
-                                    if self.world.cells[j].is_land()
-                                        && field.owner[j] as usize != ow
-                                        && field.dist[j] <= horizon
-                                    {
-                                        on_border = true;
-                                        break;
-                                    }
-                                }
-                                let mut col = lerp3(mul3(base, 0.55), pal, 0.16 + 0.64 * control);
-                                if on_border && control > 0.05 {
-                                    col = lerp3(col, [0.98, 0.96, 0.88], 0.35);
-                                }
-                                col
-                            }
-                        } else {
-                            mul3(base, 0.50)
-                        }
-                    } else {
-                        base
-                    }
-                }
+        if self.ribbons_dirty {
+            self.ribbons_dirty = false;
+            self.since_ribbons = 0.0;
+            let lanes: Vec<(Vec<Vec3>, [f32; 4], f32)> = if self.overlays.lanes {
+                self.campaign
+                    .lanes
+                    .iter()
+                    .map(|l| {
+                        let c = lighten(self.campaign.polities[l.owner].color, 0.35);
+                        (
+                            l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect(),
+                            [c[0], c[1], c[2], 0.95],
+                            l.throughput,
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             };
+            gpu.globe.update_shipping_lanes(gl, &lanes);
+            let paths = self.unit_paths();
+            gpu.globe.update_unit_paths(gl, &paths);
         }
+    }
 
-        if let Some(h) = self.hovered_cell {
-            out[h] = lerp3(out[h], [1.0, 1.0, 1.0], 0.35);
+    /// Route ribbons: the selected unit brightly, other player units subtly.
+    fn unit_paths(&self) -> Vec<RibbonPath> {
+        let me = self.player();
+        let mut out = Vec::new();
+        for a in &self.campaign.armies {
+            let selected = self.selection == Selection::Army(a.id);
+            if a.waypoints.is_empty() || !(selected || a.owner == me) {
+                continue;
+            }
+            let base = lighten(self.campaign.polities[a.owner].color, 0.45);
+            let color = [base[0], base[1], base[2], if selected { 1.0 } else { 0.38 }];
+            // Split into land / sea legs (each leg shares its boundary point).
+            let mut leg: Vec<Vec3> = vec![latlon_to_unit(a.lat, a.lon)];
+            let mut leg_sea = a.waypoints[0].2;
+            for &(la, lo, sea) in &a.waypoints {
+                let p = latlon_to_unit(la, lo);
+                leg.push(p);
+                if sea != leg_sea {
+                    out.push(RibbonPath {
+                        points: std::mem::replace(&mut leg, vec![p]),
+                        color,
+                        throughput: 1.0,
+                        at_sea: leg_sea,
+                    });
+                    leg_sea = sea;
+                }
+            }
+            out.push(RibbonPath {
+                points: leg,
+                color,
+                throughput: 1.0,
+                at_sea: leg_sea,
+            });
         }
-        if self.lens != Lens::Frontiers {
-            if let Some(o) = self.origin {
-                out[o] = [1.0, 0.96, 0.55];
+        for f in &self.campaign.fleets {
+            let selected = self.selection == Selection::Fleet(f.id);
+            if f.waypoints.is_empty() || !(selected || f.owner == me) {
+                continue;
             }
-            if let Some(t) = self.target {
-                out[t] = [1.0, 0.40, 0.32];
-            }
-        } else {
-            for &c in &self.capitals {
-                out[c] = [1.0, 0.97, 0.72];
-            }
+            let base = lighten(self.campaign.polities[f.owner].color, 0.55);
+            let mut pts = vec![latlon_to_unit(f.lat, f.lon)];
+            pts.extend(f.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)));
+            out.push(RibbonPath {
+                points: pts,
+                color: [base[0], base[1], base[2], if selected { 1.0 } else { 0.38 }],
+                throughput: 1.0,
+                at_sea: true,
+            });
         }
-
         out
     }
 
-    fn flush_gpu_updates(&mut self, gl: &eframe::glow::Context) {
-        if self.colors_dirty {
-            let colors = self.build_cell_colors();
-            if let Ok(mut r) = self.renderer.lock() {
-                r.update_cell_colors(gl, &colors);
-            }
-            self.colors_dirty = false;
-        }
-        if self.route_dirty {
-            if let Ok(mut r) = self.renderer.lock() {
-                if self.mode == AppMode::Campaign {
-                    let mut paths: Vec<(&[usize], Option<[f32; 4]>)> = Vec::new();
-                    for army in &self.campaign.armies {
-                        let is_sel = self.campaign.selected_army == Some(army.id);
-                        if army.owner == 0 {
-                            // Draw live supply line for player's corps
-                            if army.supply_path.len() >= 2 {
-                                let sc = match army.supply {
-                                    SupplyState::Supplied(_) => [0.25, 0.92, 0.55, if is_sel { 0.95 } else { 0.50 }],
-                                    SupplyState::Strained(_) => [1.0, 0.68, 0.18, if is_sel { 0.95 } else { 0.55 }],
-                                    SupplyState::CutOff => [1.0, 0.24, 0.24, 0.9],
-                                };
-                                paths.push((army.supply_path.as_slice(), Some(sc)));
-                            }
-                            if army.path.len() >= 2 {
-                                paths.push((army.path.as_slice(), None));
-                            }
-                        }
-                    }
-                    r.update_colored_paths(gl, &self.world, &paths);
-                } else {
-                    let route_cells: &[usize] = if self.lens == Lens::Frontiers {
-                        &[]
-                    } else {
-                        self.active_route
-                            .as_ref()
-                            .map(|rt| rt.cells.as_slice())
-                            .unwrap_or(&[])
-                    };
-                    r.update_colored_paths(gl, &self.world, &[(route_cells, None)]);
-                }
-            }
-            self.route_dirty = false;
-        }
-    }
+    // ---- Input --------------------------------------------------------------
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut deselect = false;
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Tab) {
-                self.mode = match self.mode {
-                    AppMode::Atlas => AppMode::Campaign,
-                    AppMode::Campaign => AppMode::Atlas,
-                };
-                self.colors_dirty = true;
-                self.route_dirty = true;
+            if i.key_pressed(egui::Key::Space) {
+                self.paused = !self.paused;
             }
-            if i.key_pressed(egui::Key::B) {
-                self.show_borders = !self.show_borders;
-            }
-            if i.key_pressed(egui::Key::L) {
-                self.show_labels = !self.show_labels;
-            }
-            if i.key_pressed(egui::Key::R) {
-                self.show_rivers = !self.show_rivers;
-            }
-            if self.mode == AppMode::Campaign {
-                if i.key_pressed(egui::Key::Space) {
-                    self.step_campaign_turn();
-                }
-                if i.key_pressed(egui::Key::C) {
-                    self.campaign_tool = CampaignTool::ClaimAndCommand;
-                    self.colors_dirty = true;
-                }
-                if i.key_pressed(egui::Key::F) {
-                    self.campaign_tool = CampaignTool::BuildDepot;
-                    self.colors_dirty = true;
-                }
-                if i.key_pressed(egui::Key::Escape) {
-                    self.campaign_tool = CampaignTool::ClaimAndCommand;
-                    self.auto_play = false;
-                    self.colors_dirty = true;
-                }
-            } else {
-                if i.key_pressed(egui::Key::Num1) {
-                    self.lens = Lens::Physical;
-                    self.colors_dirty = true;
-                    self.route_dirty = true;
-                }
-                if i.key_pressed(egui::Key::Num2) {
-                    self.lens = Lens::Isochrones;
-                    self.colors_dirty = true;
-                    self.route_dirty = true;
-                }
-                if i.key_pressed(egui::Key::Num3) {
-                    self.lens = Lens::Chokepoints;
-                    self.ensure_chokepoints();
-                    self.colors_dirty = true;
-                    self.route_dirty = true;
-                }
-                if i.key_pressed(egui::Key::Num4) {
-                    self.lens = Lens::Frontiers;
-                    self.colors_dirty = true;
-                    self.route_dirty = true;
-                }
-                if i.key_pressed(egui::Key::Escape) {
-                    self.target = None;
-                    self.active_route = None;
-                    self.route_dirty = true;
-                    self.colors_dirty = true;
+            for (k, t) in [
+                (egui::Key::Num1, Tool::Command),
+                (egui::Key::Num2, Tool::FoundCity),
+                (egui::Key::Num3, Tool::BuildPort),
+                (egui::Key::Num4, Tool::RaiseArmy),
+                (egui::Key::Num5, Tool::BuildFleet),
+            ] {
+                if i.key_pressed(k) {
+                    self.tool = t;
                 }
             }
+            deselect = i.key_pressed(egui::Key::Escape);
         });
+        if deselect {
+            self.tool = Tool::Command;
+            self.selection = Selection::None;
+            self.ribbons_dirty = true;
+        }
     }
-}
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.poll_chokepoints();
-        self.handle_shortcuts(ctx);
+    fn surface_point(&self, lat: f32, lon: f32, lift: f32) -> Vec3 {
+        let e = self.world.elev_at(lat, lon).clamp(0.0, 6500.0);
+        latlon_to_unit(lat, lon) * (1.0 + RELIEF_LIFT * e / 6500.0 + lift)
+    }
 
-        if self.mode == AppMode::Campaign && self.auto_play {
-            if self.last_auto_step.elapsed().as_millis() >= 850 {
-                self.step_campaign_turn();
-                self.last_auto_step = Instant::now();
+    fn screen(&self, lat: f32, lon: f32, rect: Rect) -> Option<Pos2> {
+        self.camera.project_to_screen(self.surface_point(lat, lon, 0.004), rect)
+    }
+
+    fn pick(&self, pos: Pos2, rect: Rect) -> Selection {
+        let mut best = (PICK_PX, Selection::None);
+        let mut consider = |p: Option<Pos2>, s: Selection, bias: f32| {
+            if let Some(p) = p {
+                let d = p.distance(pos) - bias;
+                if d < best.0 {
+                    best = (d, s);
+                }
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        };
+        for a in &self.campaign.armies {
+            consider(self.screen(a.lat, a.lon, rect), Selection::Army(a.id), 4.0);
         }
+        for f in &self.campaign.fleets {
+            consider(self.screen(f.lat, f.lon, rect), Selection::Fleet(f.id), 4.0);
+        }
+        for c in &self.campaign.cities {
+            consider(self.screen(c.lat, c.lon, rect), Selection::City(c.id), 0.0);
+        }
+        for p in &self.campaign.ports {
+            consider(self.screen(p.land_lat, p.land_lon, rect), Selection::Port(p.id), 0.0);
+        }
+        best.1
+    }
 
-        if self.chokepoint_rx.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
-        }
-        if let Some((_, ts)) = &self.status_toast {
-            if ts.elapsed().as_secs_f32() > 4.0 {
-                self.status_toast = None;
+    fn primary_click(&mut self, pos: Pos2, rect: Rect) {
+        let me = self.player();
+        if self.campaign.awaiting_capital {
+            if let Some((lat, lon)) = self.hover {
+                match self.campaign.found_custom_capital(&self.world, lat, lon) {
+                    Ok(()) => {
+                        self.needs_warmup = true;
+                        self.ribbons_dirty = true;
+                        self.set_toast("Your capital is founded. Rivals rise around you!", true);
+                    }
+                    Err(e) => self.set_toast(e, false),
+                }
             }
+            return;
         }
+        if self.tool == Tool::Command {
+            self.selection = self.pick(pos, rect);
+            self.ribbons_dirty = true;
+            return;
+        }
+        let Some((lat, lon)) = self.hover else { return };
+        let era = self.era;
+        let r = match self.tool {
+            Tool::FoundCity => self
+                .campaign
+                .found_city(&self.world, &self.snapshot, me, lat, lon)
+                .map(|_| "City founded".to_string()),
+            Tool::BuildPort => {
+                let (la, lo) = self.world.nearest_land_near(lat, lon, era, 1).unwrap_or((lat, lon));
+                self.campaign
+                    .build_port(&self.world, &self.snapshot, me, la, lo)
+                    .map(|_| "Port opened".to_string())
+            }
+            Tool::RaiseArmy => self.campaign.try_raise_army(&self.world, me, lat, lon).map(|id| {
+                self.selection = Selection::Army(id);
+                "Army raised".to_string()
+            }),
+            Tool::BuildFleet => self.campaign.try_build_fleet(&self.world, me, lat, lon).map(|id| {
+                self.selection = Selection::Fleet(id);
+                "Fleet launched".to_string()
+            }),
+            Tool::Command => return,
+        };
+        match r {
+            Ok(msg) => {
+                self.sources_dirty = true;
+                self.ribbons_dirty = true;
+                self.set_toast(msg, true);
+            }
+            Err(e) => self.set_toast(e, false),
+        }
+    }
 
-        // Left cartographer & strategy panel
-        egui::SidePanel::left("controls")
-            .resizable(false)
-            .default_width(312.0)
+    fn secondary_click(&mut self) {
+        let Some((lat, lon)) = self.hover else { return };
+        let me = self.player();
+        let r = match self.selection {
+            Selection::Army(id) if self.campaign.army(id).is_some_and(|a| a.owner == me) => {
+                let t = Instant::now();
+                self.campaign.order_army(&self.world, id, lat, lon).map(|_| {
+                    let a = self.campaign.army(id).unwrap();
+                    let sea = a.waypoints.iter().any(|w| w.2);
+                    format!(
+                        "{} {} (route {:.0} ms)",
+                        a.name,
+                        if sea { "embarks for an amphibious landing" } else { "marches" },
+                        t.elapsed().as_secs_f32() * 1000.0
+                    )
+                })
+            }
+            Selection::Fleet(id) if self.campaign.fleet(id).is_some_and(|f| f.owner == me) => self
+                .campaign
+                .order_fleet(&self.world, id, lat, lon)
+                .map(|_| format!("{} sets sail", self.campaign.fleet(id).unwrap().name)),
+            Selection::Army(_) | Selection::Fleet(_) => Err("That unit is not yours to command".into()),
+            _ => Err("Select one of your Armies or Fleets first (tool [1])".into()),
+        };
+        match r {
+            Ok(m) => {
+                self.ribbons_dirty = true;
+                self.set_toast(m, true);
+            }
+            Err(e) => self.set_toast(e, false),
+        }
+    }
+
+    // ---- UI -----------------------------------------------------------------
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
-                    .fill(egui::Color32::from_rgb(15, 19, 27))
-                    .inner_margin(egui::Margin::same(14.0)),
+                    .fill(PANEL_BG)
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
             )
             .show(ctx, |ui| {
-                ui.heading(
-                    egui::RichText::new("NATURAL FRONTIERS")
-                        .color(egui::Color32::from_rgb(235, 224, 196))
-                        .strong(),
-                );
-
-                // Top Mode Switch: Campaign vs Atlas
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.mode == AppMode::Campaign, "  PLAY CAMPAIGN  ")
-                        .clicked()
-                    {
-                        self.mode = AppMode::Campaign;
-                        self.colors_dirty = true;
-                        self.route_dirty = true;
-                    }
-                    if ui
-                        .selectable_label(self.mode == AppMode::Atlas, "  FRICTION ATLAS  ")
-                        .clicked()
-                    {
-                        self.mode = AppMode::Atlas;
-                        self.auto_play = false;
-                        self.colors_dirty = true;
-                        self.route_dirty = true;
-                    }
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Era selector (shared across Campaign and Atlas!)
-                ui.label(
-                    egui::RichText::new("ERA")
-                        .small()
-                        .strong()
-                        .color(egui::Color32::from_rgb(168, 180, 200)),
-                );
                 ui.horizontal_wrapped(|ui| {
+                    let label = if self.paused { "▶ Play" } else { "⏸ Pause" };
+                    if ui.button(RichText::new(label).strong()).on_hover_text("Space").clicked() {
+                        self.paused = !self.paused;
+                    }
+                    for s in SPEEDS {
+                        if ui.selectable_label(self.speed == s, format!("{s:.0}x")).clicked() {
+                            self.speed = s;
+                            self.paused = false;
+                        }
+                    }
+                    ui.label(RichText::new(format!("Day {:.0}", self.campaign.sim_days)).strong().color(TEXT_HEAD));
+                    ui.separator();
+                    ui.label(RichText::new("Era").color(TEXT_DIM));
                     for era in Era::ALL {
                         let short = match era {
                             Era::Ancient => "Ancient",
@@ -683,111 +622,313 @@ impl eframe::App for App {
                             Era::Rail => "Rail",
                             Era::Modern => "Modern",
                         };
-                        let resp = ui
-                            .selectable_label(self.era == era, short)
-                            .on_hover_text(format!("{}: {}", era.label(), era.short_note()));
-                        if resp.clicked() {
+                        if ui.selectable_label(self.era == era, short).clicked() {
                             self.set_era(era);
                         }
                     }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.show_rivers, "Rivers [R]");
-                    ui.checkbox(&mut self.show_borders, "Borders [B]");
-                    ui.checkbox(&mut self.show_labels, "Cities [L]");
-                });
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                match self.mode {
-                    AppMode::Campaign => self.render_campaign_sidebar(ui),
-                    AppMode::Atlas => self.render_atlas_sidebar(ui),
-                }
-
-                // Bottom hover inspector
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    if let Some((msg, _)) = &self.status_toast {
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .small()
-                                .color(egui::Color32::from_rgb(255, 196, 100)),
-                        );
+                    ui.separator();
+                    ui.label(RichText::new("Theater").color(TEXT_DIM));
+                    let mut chosen = None;
+                    egui::ComboBox::from_id_source("theater")
+                        .selected_text(self.theater.clone())
+                        .show_ui(ui, |ui| {
+                            for t in THEATERS {
+                                if ui.selectable_label(self.theater == t, t).clicked() {
+                                    chosen = Some(t);
+                                }
+                            }
+                        });
+                    if ui.button("Restart").clicked() {
+                        chosen = Some(THEATERS.iter().copied().find(|t| *t == self.theater).unwrap_or(THEATERS[0]));
                     }
-                    if let Some(h) = self.hovered_cell {
-                        let c = &self.world.cells[h];
-                        ui.separator();
-                        let mut header = format!(
-                            "{}  ({:.1}°, {:.1}°)",
-                            c.biome_name(),
-                            c.lat_rad.to_degrees(),
-                            c.lon_rad.to_degrees()
-                        );
-                        if self.show_labels {
-                            if let Some((city, dkm)) = self.world.nearest_city(c.lat_rad, c.lon_rad, 220.0) {
-                                header = format!("{}  (~{:.0} km from {})", c.biome_name(), dkm, city.name);
-                            }
-                        }
-                        ui.label(egui::RichText::new(header).small().strong());
-                        let mut details = format!(
-                            "Elev {:.0} m  •  Relief ±{:.0} m  •  Arability {:.0}%",
-                            c.elev_m,
-                            c.rugged_m,
-                            c.arability * 100.0
-                        );
-                        if c.river_rank > 0 {
-                            details.push_str(&format!("  •  River R{}", c.river_rank));
-                        }
-                        ui.label(
-                            egui::RichText::new(details)
-                                .small()
-                                .color(egui::Color32::from_rgb(165, 178, 198)),
-                        );
-                        if self.mode == AppMode::Campaign {
-                            let ow = self.campaign.owner[h];
-                            if ow != UNOWNED {
-                                let name = self.campaign.polity_label(&self.world, ow as usize, self.show_labels);
-                                let depot_tag = if self.campaign.has_depot[h] { " • Fortified Depot" } else { "" };
-                                ui.label(
-                                    egui::RichText::new(format!("Held by: {name}{depot_tag}"))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(205, 220, 240)),
-                                );
-                            } else if let Some(cost) = self.campaign.claim_cost(&self.world, 0, h) {
-                                ui.label(
-                                    egui::RichText::new(format!("Click to claim: {cost:.0} supply"))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(130, 225, 175)),
-                                );
-                            }
-                        } else if let Some(field) = &self.single_field {
-                            if self.lens != Lens::Frontiers && field.dist[h].is_finite() {
-                                ui.label(
-                                    egui::RichText::new(format!("From origin: {:.1} supply-days", field.dist[h]))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(245, 200, 108)),
-                                );
-                            }
-                        }
+                    if let Some(t) = chosen {
+                        self.start_campaign(t);
                     }
+                    ui.separator();
+                    ui.checkbox(&mut self.overlays.sea, "Sea Control");
+                    if ui.checkbox(&mut self.overlays.lanes, "Shipping Lanes").changed() {
+                        self.ribbons_dirty = true;
+                    }
+                    ui.checkbox(&mut self.overlays.rivers, "Rivers");
+                    ui.checkbox(&mut self.overlays.coasts, "Coastlines");
+                    ui.checkbox(&mut self.overlays.borders, "Ref Borders");
+                    ui.checkbox(&mut self.overlays.ref_cities, "Ref Cities");
                 });
             });
+    }
 
-        if let Some(gl) = frame.gl() {
-            self.flush_gpu_updates(gl);
-        }
-
-        // Central 3D Globe viewport
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(7, 10, 16)))
+    fn left_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("left")
+            .resizable(false)
+            .exact_width(300.0)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(PANEL_BG)
+                    .inner_margin(egui::Margin::same(12.0)),
+            )
             .show(ctx, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.label(RichText::new("NATURAL FRONTIERS").heading().strong().color(TEXT_HEAD));
+                    ui.add_space(4.0);
+                    self.player_section(ui);
+                    ui.separator();
+                    self.tools_section(ui);
+                    ui.separator();
+                    self.inspector_section(ui);
+                    ui.separator();
+                    self.lanes_section(ui);
+                    ui.separator();
+                    self.rivals_section(ui);
+                    ui.separator();
+                    self.log_section(ui);
+                });
+            });
+    }
 
-                if response.dragged_by(egui::PointerButton::Primary) {
+    fn player_section(&mut self, ui: &mut egui::Ui) {
+        if self.campaign.awaiting_capital {
+            ui.label(RichText::new("Custom Start").strong().color(TEXT_HEAD));
+            ui.label(
+                RichText::new("Click any land on Earth to found your capital. Regional AI rivals will rise around it.")
+                    .color(GOOD),
+            );
+            return;
+        }
+        let Some(p) = self.campaign.player() else { return };
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 3.0, c32(p.color, 1.0));
+            ui.label(RichText::new(&p.name).strong().size(16.0).color(TEXT_HEAD));
+            if !p.alive {
+                ui.label(RichText::new("(fallen)").color(BAD));
+            }
+        });
+        ui.label(
+            RichText::new(format!("Treasury  {:.0}", p.treasury))
+                .size(20.0)
+                .strong()
+                .color(Color32::from_rgb(245, 214, 120)),
+        );
+        egui::Grid::new("income").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
+            ui.label(RichText::new("Harvest").color(TEXT_DIM));
+            ui.label(RichText::new(format!("+{:.2}/day", p.harvest_income)).color(GOOD));
+            ui.end_row();
+            ui.label(RichText::new("Maritime trade").color(TEXT_DIM));
+            ui.label(RichText::new(format!("+{:.2}/day", p.trade_income)).color(GOOD));
+            ui.end_row();
+            ui.label(RichText::new("Upkeep").color(TEXT_DIM));
+            ui.label(RichText::new(format!("-{:.2}/day", p.upkeep)).color(BAD));
+            ui.end_row();
+            ui.label(RichText::new("Net").strong());
+            let col = if p.net_income >= 0.0 { GOOD } else { BAD };
+            ui.label(RichText::new(format!("{:+.2}/day", p.net_income)).strong().color(col));
+            ui.end_row();
+        });
+        ui.label(
+            RichText::new(format!("Land {:.0}k km²  •  Sea {:.0}k km²", p.land_mass, p.sea_mass))
+                .small()
+                .color(TEXT_DIM),
+        );
+    }
+
+    fn tools_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("TOOLS").small().strong().color(TEXT_DIM));
+        let me = self.player();
+        let armies = self.campaign.armies.iter().filter(|a| a.owner == me).count();
+        let fleets = self.campaign.fleets.iter().filter(|f| f.owner == me).count();
+        for t in Tool::ALL {
+            let mut text = t.label();
+            if t == Tool::RaiseArmy {
+                text.push_str(&format!("  {armies}/{MAX_ARMIES}"));
+            }
+            if t == Tool::BuildFleet {
+                text.push_str(&format!("  {fleets}/{MAX_FLEETS}"));
+            }
+            if ui.selectable_label(self.tool == t, RichText::new(text).monospace()).clicked() {
+                self.tool = t;
+            }
+        }
+        ui.label(RichText::new(self.tool.hint()).small().color(TEXT_DIM));
+    }
+
+    fn inspector_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("SELECTED").small().strong().color(TEXT_DIM));
+        let me = self.player();
+        let c = &self.campaign;
+        let tint = |owner: usize| c32(lighten(c.polities[owner].color, 0.3), 1.0);
+        match self.selection {
+            Selection::Army(id) => {
+                let Some(a) = c.army(id) else { return };
+                ui.label(RichText::new(format!("{} — {}", a.name, c.polity_name(a.owner))).strong().color(tint(a.owner)));
+                strength_bar(ui, a.strength);
+                supply_line(ui, &a.supply);
+                let mut status = Vec::new();
+                if a.embarked {
+                    status.push("Embarked at sea".to_string());
+                }
+                if a.in_combat {
+                    status.push("IN COMBAT".to_string());
+                }
+                if a.landing_penalty_days > 0.0 {
+                    status.push(format!("Landing ({:.1} d)", a.landing_penalty_days));
+                }
+                if a.waypoints.is_empty() {
+                    status.push("Holding position".into());
+                } else {
+                    let mut pts = vec![(a.lat, a.lon)];
+                    pts.extend(a.waypoints.iter().map(|w| (w.0, w.1)));
+                    let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
+                    let sea = a.waypoints.iter().any(|w| w.2);
+                    status.push(format!("{}{km:.0} km to go", if sea { "Amphibious • " } else { "" }));
+                }
+                ui.label(RichText::new(status.join("  •  ")).small());
+                if a.owner == me {
+                    ui.label(RichText::new("Right-click the globe to march (or ship) there.").small().color(TEXT_DIM));
+                }
+            }
+            Selection::Fleet(id) => {
+                let Some(f) = c.fleet(id) else { return };
+                ui.label(RichText::new(format!("{} — {}", f.name, c.polity_name(f.owner))).strong().color(tint(f.owner)));
+                strength_bar(ui, f.strength);
+                supply_line(ui, &f.supply);
+                let mut s = if f.in_combat { "ENGAGED  •  ".to_string() } else { String::new() };
+                if f.waypoints.is_empty() {
+                    s.push_str("On station");
+                } else {
+                    let mut pts = vec![(f.lat, f.lon)];
+                    pts.extend(f.waypoints.iter().copied());
+                    let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
+                    s.push_str(&format!("Sailing, {km:.0} km to go"));
+                }
+                ui.label(RichText::new(s).small());
+                if f.owner == me {
+                    ui.label(
+                        RichText::new("Right-click water to sail; park on a rival lane to blockade it.")
+                            .small()
+                            .color(TEXT_DIM),
+                    );
+                }
+            }
+            Selection::City(id) => {
+                let Some(ci) = c.cities.iter().find(|x| x.id == id) else { return };
+                let cap = if ci.is_capital { "★ " } else { "" };
+                ui.label(RichText::new(format!("{cap}{} — {}", ci.name, c.polity_name(ci.owner))).strong().color(tint(ci.owner)));
+                ui.label(
+                    RichText::new(format!(
+                        "Size {:.2}  •  Arability {:.0}%  •  Hold {:.0}%",
+                        ci.size,
+                        ci.arability * 100.0,
+                        (ci.local_influence / 1.25 * 100.0).min(100.0)
+                    ))
+                    .small(),
+                );
+                if ci.siege > 0.0 {
+                    let by = ci.siege_by.map_or("?", |s| c.polity_name(s));
+                    ui.label(RichText::new(format!("UNDER SIEGE by {by} ({:.1}/4 days)", ci.siege)).small().color(BAD));
+                }
+            }
+            Selection::Port(id) => {
+                let Some(p) = c.ports.iter().find(|x| x.id == id) else { return };
+                ui.label(RichText::new(format!("Port of {} — {}", p.name, c.polity_name(p.owner))).strong().color(tint(p.owner)));
+                ui.label(
+                    RichText::new(format!("Lane feed {:.2}  •  Blockade {:.0}%", p.incoming_lane_feed, p.blockade * 100.0))
+                        .small(),
+                );
+                if p.siege > 0.0 {
+                    ui.label(RichText::new(format!("UNDER SIEGE ({:.1}/4 days)", p.siege)).small().color(BAD));
+                }
+            }
+            Selection::None => {
+                ui.label(RichText::new("Nothing selected. Click a unit, city or port.").small().color(TEXT_DIM));
+            }
+        }
+    }
+
+    fn lanes_section(&mut self, ui: &mut egui::Ui) {
+        let me = self.player();
+        let c = &self.campaign;
+        let mine: Vec<_> = c.lanes.iter().filter(|l| l.owner == me).collect();
+        ui.label(RichText::new(format!("SHIPPING LANES ({})", mine.len())).small().strong().color(TEXT_DIM));
+        if mine.is_empty() {
+            ui.label(RichText::new("Own two Ports to open a lane.").small().color(TEXT_DIM));
+        }
+        let name = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+        for l in mine {
+            let col = if l.throughput > 0.6 {
+                GOOD
+            } else if l.throughput > 0.2 {
+                WARN
+            } else {
+                BAD
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} - {}", name(l.from_port_id), name(l.to_port_id))).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:.0}%", l.throughput * 100.0)).small().strong().color(col));
+                });
+            });
+            let mut detail = format!("{:.0} km", l.sea_km);
+            if let Some((la, lo)) = l.min_security_pos {
+                detail.push_str(&format!("  •  choke {}", fmt_latlon(la, lo, 1)));
+            }
+            ui.label(RichText::new(detail).small().color(TEXT_DIM));
+        }
+    }
+
+    fn rivals_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("POWERS").small().strong().color(TEXT_DIM));
+        let c = &self.campaign;
+        let mut order: Vec<usize> = (0..c.polities.len()).collect();
+        order.sort_by(|&a, &b| c.polities[b].land_mass.total_cmp(&c.polities[a].land_mass));
+        egui::Grid::new("rivals").num_columns(5).spacing([8.0, 2.0]).show(ui, |ui| {
+            ui.label("");
+            for h in ["Land", "Sea", "Cities", "Gold"] {
+                ui.label(RichText::new(h).small().color(TEXT_DIM));
+            }
+            ui.end_row();
+            for i in order {
+                let p = &c.polities[i];
+                let col = if p.alive { c32(lighten(p.color, 0.2), 1.0) } else { TEXT_DIM };
+                let mut n = p.name.clone();
+                if p.is_player {
+                    n.push_str(" (you)");
+                }
+                if !p.alive {
+                    n = format!("† {n}");
+                }
+                ui.label(RichText::new(n).small().color(col));
+                ui.label(RichText::new(format!("{:.0}k", p.land_mass)).small());
+                ui.label(RichText::new(format!("{:.0}k", p.sea_mass)).small());
+                ui.label(RichText::new(format!("{}", c.cities.iter().filter(|x| x.owner == i).count())).small());
+                ui.label(RichText::new(format!("{:.0}", p.treasury)).small());
+                ui.end_row();
+            }
+        });
+    }
+
+    fn log_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("EVENTS").small().strong().color(TEXT_DIM));
+        let c = &self.campaign;
+        for e in c.log.iter().rev().take(14) {
+            let col = e
+                .polity
+                .and_then(|p| c.polities.get(p))
+                .map_or(TEXT_DIM, |p| c32(lighten(p.color, 0.45), 0.95));
+            ui.label(RichText::new(format!("d{:<4.0} {}", e.day, e.text)).small().color(col));
+        }
+    }
+
+    // ---- Globe + markers ----------------------------------------------------
+
+    fn central(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(6, 9, 15)))
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                // egui only reports `clicked` when the pointer stayed within its
+                // small click-distance threshold, so an orbit drag never doubles
+                // as a click.
+                if response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle) {
                     let d = response.drag_delta();
                     self.camera.orbit_drag(d.x, d.y, rect.height());
                 }
@@ -797,803 +938,451 @@ impl eframe::App for App {
                         self.camera.zoom(scroll);
                     }
                 }
-
                 let aspect = rect.width() / rect.height().max(1.0);
-                let mut new_hover = None;
-                if let Some(pos) = response.hover_pos() {
-                    if rect.contains(pos) {
-                        let ndc_x = ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0;
-                        let ndc_y = 1.0 - ((pos.y - rect.top()) / rect.height()) * 2.0;
-                        if let Some((lat, lon)) = self.camera.pick_sphere(ndc_x, ndc_y, aspect) {
-                            new_hover = self.world.pick_latlon(lat, lon);
-                        }
-                    }
-                }
-                if new_hover != self.hovered_cell {
-                    self.hovered_cell = new_hover;
-                    self.colors_dirty = true;
-                }
-
-                let shift_held = ui.input(|i| i.modifiers.shift);
+                self.hover = response.hover_pos().and_then(|pos| {
+                    let ndc_x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+                    let ndc_y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+                    self.camera.pick_sphere(ndc_x, ndc_y, aspect)
+                });
                 if response.clicked_by(egui::PointerButton::Primary) {
-                    if let Some(cell_idx) = self.hovered_cell {
-                        self.handle_primary_click(cell_idx, shift_held);
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        self.primary_click(pos, rect);
                     }
                 }
                 if response.clicked_by(egui::PointerButton::Secondary) {
-                    if let Some(cell_idx) = self.hovered_cell {
-                        self.handle_secondary_click(cell_idx);
-                    }
+                    self.secondary_click();
                 }
 
-                let renderer = Arc::clone(&self.renderer);
+                let gpu = Arc::clone(&self.gpu);
                 let camera = self.camera;
-                let show_coasts = self.show_coasts;
-                let show_rivers = self.show_rivers;
-                let show_borders = self.show_borders;
-                let cb = egui::PaintCallback {
+                let p = self.era.params();
+                let opts = GlobePaintOptions {
+                    show_coasts: self.overlays.coasts,
+                    show_rivers: self.overlays.rivers,
+                    show_borders: self.overlays.borders,
+                    land_alpha: 0.72,
+                    sea_overlay_alpha: if self.overlays.sea { 0.65 } else { 0.0 },
+                    time: self.start.elapsed().as_secs_f32(),
+                    polity_colors: self.campaign.polity_colors(),
+                    suez_open: p.suez_open,
+                    panama_open: p.panama_open,
+                };
+                ui.painter().add(egui::PaintCallback {
                     rect,
                     callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                        if let Ok(r) = renderer.lock() {
-                            r.paint(
-                                painter.gl(),
-                                &camera,
-                                aspect,
-                                show_coasts,
-                                show_rivers,
-                                show_borders,
-                            );
+                        if let Ok(g) = gpu.lock() {
+                            g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
                         }
                     })),
-                };
-                ui.painter().add(cb);
+                });
 
                 let painter = ui.painter_at(rect);
-                if self.mode == AppMode::Campaign {
-                    self.paint_campaign_markers(&painter, rect);
-                } else {
-                    self.paint_atlas_markers(&painter, rect);
-                }
-
-                if self.show_labels {
-                    for city in &self.world.overlays.cities {
-                        if self.camera.distance > 2.25 && city.pop_rank < 5 {
-                            continue;
-                        }
-                        let pos3 = world::latlon_to_unit(city.lat_rad, city.lon_rad) * 1.015;
-                        if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                            painter.circle_filled(sp, 2.0, egui::Color32::from_rgba_unmultiplied(245, 236, 205, 200));
-                            painter.text(
-                                sp + egui::vec2(5.0, -5.0),
-                                egui::Align2::LEFT_BOTTOM,
-                                &city.name,
-                                egui::FontId::proportional(11.0),
-                                egui::Color32::from_rgba_unmultiplied(240, 236, 224, 215),
-                            );
-                        }
-                    }
-                }
+                self.paint_markers(&painter, rect);
+                self.paint_overlays(&painter, rect, response.hover_pos());
             });
     }
-}
 
-impl App {
-    fn handle_primary_click(&mut self, cell_idx: usize, shift_held: bool) {
-        if self.mode == AppMode::Campaign {
-            match self.campaign_tool {
-                CampaignTool::PickCustomCapital => {
-                    if self.world.cells[cell_idx].is_land() {
-                        self.campaign = Campaign::from_player_seed(&self.world, self.era, cell_idx, 7);
-                        self.campaign_tool = CampaignTool::ClaimAndCommand;
-                        self.focus_camera_on(cell_idx, 1.95);
-                        self.colors_dirty = true;
-                        self.route_dirty = true;
-                        self.set_toast("Founded your realm! Expand toward rivers, coasts & mountain rims.");
-                    } else {
-                        self.set_toast("Pick a land hex for your starting capital.");
-                    }
-                }
-                CampaignTool::BuildDepot => match self.campaign.try_build_depot(&self.world, 0, cell_idx) {
-                    Ok(()) => {
-                        self.campaign_tool = CampaignTool::ClaimAndCommand;
-                        self.colors_dirty = true;
-                        self.route_dirty = true;
-                        self.set_toast("Fortified supply depot built!");
-                    }
-                    Err(e) => self.set_toast(e),
-                },
-                CampaignTool::ClaimAndCommand => {
-                    if shift_held {
-                        self.handle_secondary_click(cell_idx);
-                        return;
-                    }
-                    // Clicking one of your corps selects it
-                    if let Some(a) = self.campaign.armies.iter().find(|a| a.owner == 0 && a.cell == cell_idx) {
-                        self.campaign.selected_army = Some(a.id);
-                        self.route_dirty = true;
-                        return;
-                    }
-                    // Clicking an unowned frontier hex claims it
-                    if self.campaign.owner[cell_idx] == UNOWNED {
-                        match self.campaign.try_claim(&self.world, 0, cell_idx) {
-                            Ok(()) => {
-                                self.colors_dirty = true;
-                                self.route_dirty = true;
-                            }
-                            Err(e) => self.set_toast(e),
-                        }
-                    }
+    fn paint_markers(&self, painter: &egui::Painter, rect: Rect) {
+        let c = &self.campaign;
+        let zoomed = self.camera.distance < 1.9;
+        let t_anim = self.start.elapsed().as_secs_f32();
+        let label_font = FontId::proportional(11.0);
+
+        if self.overlays.ref_cities {
+            for city in &self.world.overlays.cities {
+                if let Some(sp) = self.screen(city.lat_rad, city.lon_rad, rect) {
+                    painter.circle_filled(sp, 1.8, Color32::from_rgba_unmultiplied(235, 230, 210, 170));
+                    painter.text(
+                        sp + egui::vec2(4.0, -3.0),
+                        Align2::LEFT_BOTTOM,
+                        &city.name,
+                        FontId::proportional(10.0),
+                        Color32::from_rgba_unmultiplied(230, 226, 214, 150),
+                    );
                 }
             }
-            return;
         }
 
-        // Atlas mode
-        if self.lens == Lens::Frontiers {
-            if self.world.cells[cell_idx].is_land() && !self.capitals.contains(&cell_idx) {
-                self.capitals.push(cell_idx);
-                self.recompute_frontiers();
+        // Battle pulses (under the units).
+        for b in &c.pulses {
+            if let Some(sp) = self.screen(b.lat, b.lon, rect) {
+                let t = b.progress();
+                let col = if b.is_naval { [0.45, 0.85, 1.0] } else { [1.0, 0.62, 0.25] };
+                painter.circle_stroke(sp, 6.0 + 26.0 * t, Stroke::new(2.5 * (1.0 - t) + 0.5, c32(col, 0.9 * (1.0 - t))));
+                painter.circle_filled(sp, 4.0 * (1.0 - t), c32(col, 0.8 * (1.0 - t)));
             }
-        } else if shift_held {
-            self.target = Some(cell_idx);
-            self.recompute_single_field();
-        } else {
-            self.origin = Some(cell_idx);
-            if self.lens == Lens::Physical {
-                self.lens = Lens::Isochrones;
-            }
-            self.recompute_single_field();
         }
-    }
 
-    fn handle_secondary_click(&mut self, cell_idx: usize) {
-        if self.mode == AppMode::Campaign {
-            if let Some(aid) = self.campaign.selected_army {
-                if self.campaign.order_army(&self.world, aid, cell_idx) {
-                    self.route_dirty = true;
-                    self.set_toast("March orders issued — press Space to advance turn.");
-                } else {
-                    self.set_toast("Destination unreachable in this era.");
+        // Ports: diamond + blockade warning ring.
+        for p in &c.ports {
+            let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
+            let col = c32(lighten(c.polities[p.owner].color, 0.15), 1.0);
+            let r = 5.5;
+            let pts = vec![
+                sp + egui::vec2(0.0, -r),
+                sp + egui::vec2(r, 0.0),
+                sp + egui::vec2(0.0, r),
+                sp + egui::vec2(-r, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, col, Stroke::new(1.2, Color32::WHITE)));
+            if p.blockade > 0.3 {
+                let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
+                let a = (120.0 + 120.0 * p.blockade) as u8;
+                painter.circle_stroke(sp, 9.0 + 2.0 * pulse, Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 70, 50, a)));
+            }
+            if p.siege > 0.0 {
+                siege_ring(painter, sp, 12.0, p.siege / 4.0);
+            }
+            if zoomed {
+                painter.text(
+                    sp + egui::vec2(7.0, 6.0),
+                    Align2::LEFT_TOP,
+                    &p.name,
+                    FontId::proportional(10.0),
+                    Color32::from_rgba_unmultiplied(200, 225, 255, 210),
+                );
+            }
+            if self.selection == Selection::Port(p.id) {
+                painter.circle_stroke(sp, 10.0, Stroke::new(2.0, Color32::WHITE));
+            }
+        }
+
+        // Cities: star for capitals, dot sized by population otherwise.
+        for ci in &c.cities {
+            let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
+            let col = c32(lighten(c.polities[ci.owner].color, 0.1), 1.0);
+            if ci.is_capital {
+                let pts = star(sp, 8.0, 3.6);
+                painter.add(egui::Shape::convex_polygon(star(sp, 3.6, 3.6), col, Stroke::NONE));
+                for k in 0..5 {
+                    let tri = vec![pts[2 * k], pts[(2 * k + 1) % 10], sp, pts[(2 * k + 9) % 10]];
+                    painter.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
                 }
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2, Color32::WHITE)));
             } else {
-                self.set_toast("Raise or select a corps first.");
+                painter.circle(sp, 3.0 + 1.6 * ci.size, col, Stroke::new(1.2, Color32::WHITE));
             }
-            return;
+            if ci.siege > 0.0 {
+                siege_ring(painter, sp, 11.0, ci.siege / 4.0);
+            }
+            if zoomed || ci.is_capital {
+                let pos = sp + egui::vec2(8.0, -6.0);
+                painter.text(pos + egui::vec2(1.0, 1.0), Align2::LEFT_BOTTOM, &ci.name, label_font.clone(), Color32::from_black_alpha(200));
+                painter.text(pos, Align2::LEFT_BOTTOM, &ci.name, label_font.clone(), Color32::from_rgb(246, 240, 226));
+            }
+            if self.selection == Selection::City(ci.id) {
+                painter.circle_stroke(sp, 11.0, Stroke::new(2.0, Color32::WHITE));
+            }
         }
 
-        // Atlas mode
-        if self.lens == Lens::Frontiers {
-            let p = self.world.cells[cell_idx].unit_pos();
-            if let Some((pos_i, _)) = self.capitals.iter().enumerate().min_by(|(_, &a), (_, &b)| {
-                let da = self.world.cells[a].unit_pos().distance_squared(p);
-                let db = self.world.cells[b].unit_pos().distance_squared(p);
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            }) {
-                let d = self.world.cells[self.capitals[pos_i]]
-                    .unit_pos()
-                    .dot(p)
-                    .clamp(-1.0, 1.0)
-                    .acos()
-                    * 6371.0;
-                if d < 500.0 {
-                    self.capitals.remove(pos_i);
-                    self.recompute_frontiers();
-                }
-            }
-        } else {
-            self.target = Some(cell_idx);
-            self.recompute_single_field();
-        }
-    }
-
-    fn render_campaign_sidebar(&mut self, ui: &mut egui::Ui) {
-        // Turn & Theater Controls
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("TURN {}", self.campaign.turn))
-                    .strong()
-                    .color(egui::Color32::from_rgb(245, 222, 160)),
+        // Fleets: hull badge, outline = supply.
+        for f in &c.fleets {
+            let Some(sp) = self.screen(f.lat, f.lon, rect) else { continue };
+            let col = c32(c.polities[f.owner].color, 1.0);
+            let hull = vec![
+                sp + egui::vec2(-13.0, -5.0),
+                sp + egui::vec2(13.0, -5.0),
+                sp + egui::vec2(8.0, 6.0),
+                sp + egui::vec2(-8.0, 6.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(hull, col, Stroke::new(1.6, c32(f.supply.color(), 1.0))));
+            painter.line_segment(
+                [sp + egui::vec2(0.0, -5.0), sp + egui::vec2(0.0, -12.0)],
+                Stroke::new(1.4, Color32::WHITE),
             );
-            if ui.button("End Turn  [Space]").clicked() {
-                self.step_campaign_turn();
+            painter.text(sp + egui::vec2(0.0, 0.5), Align2::CENTER_CENTER, format!("{:.0}", f.strength), FontId::proportional(9.5), Color32::WHITE);
+            if f.in_combat {
+                painter.circle_stroke(sp, 16.0 + 2.0 * (t_anim * 8.0).sin(), Stroke::new(1.5, Color32::from_rgb(120, 220, 255)));
             }
-            let auto_lbl = if self.auto_play { "Pause" } else { "Auto" };
-            if ui.selectable_label(self.auto_play, auto_lbl).clicked() {
-                self.auto_play = !self.auto_play;
-                self.last_auto_step = Instant::now();
-            }
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for t in ["Europe & Med", "Eurasia", "Americas"] {
-                if ui.small_button(t).clicked() {
-                    self.start_theater(t);
-                }
-            }
-            let picking = self.campaign_tool == CampaignTool::PickCustomCapital;
-            if ui
-                .selectable_label(picking, "Custom Start")
-                .clicked()
-            {
-                self.campaign_tool = if picking {
-                    CampaignTool::ClaimAndCommand
-                } else {
-                    CampaignTool::PickCustomCapital
-                };
-                self.set_toast("Click any land hex on Earth to found your capital!");
-            }
-        });
-
-        ui.add_space(6.0);
-        // Player Economy Readout
-        if let Some(p) = self.campaign.player().cloned() {
-            let e = &p.econ;
-            egui::Frame::none()
-                .fill(egui::Color32::from_rgb(22, 28, 39))
-                .rounding(4.0)
-                .inner_margin(egui::Margin::same(8.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Supply: {:.0}", p.treasury))
-                                .strong()
-                                .color(egui::Color32::from_rgb(250, 222, 128)),
-                        );
-                        let net_col = if e.net_income >= 0.0 {
-                            egui::Color32::from_rgb(120, 225, 155)
-                        } else {
-                            egui::Color32::from_rgb(245, 115, 105)
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("({:+.1}/turn)", e.net_income))
-                                .strong()
-                                .color(net_col),
-                        );
-                    });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Harvest +{:.1}  •  River/Sea Trade +{:.1}",
-                            e.harvest_income, e.trade_income
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(160, 210, 185)),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Border Defense -{:.1}  •  Corps/Depots -{:.1}",
-                            e.border_upkeep, e.army_upkeep
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(225, 162, 145)),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Frontier Exposure {:.1}  •  Efficiency {:.1}",
-                            e.border_exposure, e.efficiency_score
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(175, 186, 206)),
-                    );
-                });
-
-            ui.add_space(6.0);
-
-            // Action Tool Bar
-            let depot_cnt = p.depots.len();
-            let army_cnt = self.campaign.armies.iter().filter(|a| a.owner == 0).count();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(
-                        self.campaign_tool == CampaignTool::ClaimAndCommand,
-                        "Claim / Command [C]",
-                    )
-                    .clicked()
-                {
-                    self.campaign_tool = CampaignTool::ClaimAndCommand;
-                    self.colors_dirty = true;
-                }
-                if ui
-                    .selectable_label(
-                        self.campaign_tool == CampaignTool::BuildDepot,
-                        format!("Depot {DEPOT_COST:.0} [F] ({depot_cnt}/{MAX_DEPOTS_PER_POLITY})"),
-                    )
-                    .clicked()
-                {
-                    self.campaign_tool = if self.campaign_tool == CampaignTool::BuildDepot {
-                        CampaignTool::ClaimAndCommand
-                    } else {
-                        CampaignTool::BuildDepot
-                    };
-                    self.colors_dirty = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .button(format!("Raise Corps ({ARMY_COST:.0})  [{army_cnt}/{MAX_ARMIES_PER_POLITY}]"))
-                    .clicked()
-                {
-                    match self.campaign.try_raise_army(&self.world, 0, p.capital) {
-                        Ok(_) => {
-                            self.colors_dirty = true;
-                            self.route_dirty = true;
-                        }
-                        Err(err) => self.set_toast(err),
-                    }
-                }
-                let is_sup = self.campaign_overlay == CampaignOverlay::SupplyReach;
-                if ui.selectable_label(is_sup, "Supply Lens").clicked() {
-                    self.campaign_overlay = if is_sup {
-                        CampaignOverlay::Realms
-                    } else {
-                        CampaignOverlay::SupplyReach
-                    };
-                    self.colors_dirty = true;
-                }
-            });
-        }
-
-        // Selected Corps Status
-        if let Some(sel_id) = self.campaign.selected_army {
-            if let Some(a) = self.campaign.armies.iter().find(|a| a.id == sel_id) {
-                ui.add_space(6.0);
-                let (sup_txt, sup_col) = match a.supply {
-                    SupplyState::Supplied(d) => (
-                        format!("Supplied ({d:.1}d to depot)"),
-                        egui::Color32::from_rgb(115, 225, 155),
-                    ),
-                    SupplyState::Strained(d) => (
-                        format!("Strained ({d:.1}d — attrition!)"),
-                        egui::Color32::from_rgb(248, 184, 78),
-                    ),
-                    SupplyState::CutOff => (
-                        "CUT OFF — STARVING!".to_string(),
-                        egui::Color32::from_rgb(255, 92, 84),
-                    ),
-                };
-                ui.label(
-                    egui::RichText::new(format!("CORPS #{}  •  Strength {:.0}/100", a.id + 1, a.strength))
-                        .small()
-                        .strong(),
-                );
-                ui.label(egui::RichText::new(sup_txt).small().color(sup_col));
-                ui.label(
-                    egui::RichText::new("Right-click any hex to march along cheapest terrain.")
-                        .small()
-                        .color(egui::Color32::from_rgb(155, 168, 188)),
-                );
+            if self.selection == Selection::Fleet(f.id) {
+                painter.circle_stroke(sp, 18.0, Stroke::new(2.2, Color32::WHITE));
             }
         }
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.label(
-            egui::RichText::new("REALMS (EFFICIENCY = WEALTH / EXPOSURE)")
-                .small()
-                .strong()
-                .color(egui::Color32::from_rgb(168, 180, 200)),
-        );
-
-        let mut ranked: Vec<usize> = (0..self.campaign.polities.len())
-            .filter(|&i| self.campaign.polities[i].alive)
-            .collect();
-        ranked.sort_by(|&a, &b| {
-            self.campaign.polities[b]
-                .econ
-                .efficiency_score
-                .partial_cmp(&self.campaign.polities[a].econ.efficiency_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-            for pid in ranked {
-                let pol = &self.campaign.polities[pid];
-                let c32 = egui::Color32::from_rgb(
-                    (pol.color[0] * 255.0) as u8,
-                    (pol.color[1] * 255.0) as u8,
-                    (pol.color[2] * 255.0) as u8,
-                );
-                let name = self.campaign.polity_label(&self.world, pid, self.show_labels);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 2.0, c32);
-                    ui.label(egui::RichText::new(name).small().strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Eff {:.1}  |  {} hex",
-                                pol.econ.efficiency_score, pol.econ.land_cells
-                            ))
-                            .small()
-                            .color(egui::Color32::from_rgb(165, 178, 198)),
-                        );
-                    });
-                });
+        // Armies: shield badge, outline = supply, transport hull when embarked.
+        for a in &c.armies {
+            let Some(sp) = self.screen(a.lat, a.lon, rect) else { continue };
+            let col = c32(c.polities[a.owner].color, 1.0);
+            let w = 12.0;
+            let shield = vec![
+                sp + egui::vec2(-w, -9.0),
+                sp + egui::vec2(w, -9.0),
+                sp + egui::vec2(w, 2.0),
+                sp + egui::vec2(0.0, 10.0),
+                sp + egui::vec2(-w, 2.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(shield, col, Stroke::new(1.8, c32(a.supply.color(), 1.0))));
+            painter.text(sp + egui::vec2(0.0, -2.0), Align2::CENTER_CENTER, format!("{:.0}", a.strength), FontId::proportional(10.0), Color32::WHITE);
+            if a.embarked {
+                let hull = vec![
+                    sp + egui::vec2(-14.0, 11.0),
+                    sp + egui::vec2(14.0, 11.0),
+                    sp + egui::vec2(9.0, 17.0),
+                    sp + egui::vec2(-9.0, 17.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(hull, Color32::from_rgb(70, 120, 190), Stroke::new(1.0, Color32::WHITE)));
             }
-        });
-
-        // Recent Campaign Log
-        if !self.campaign.log.is_empty() {
-            ui.add_space(4.0);
-            ui.separator();
-            egui::ScrollArea::vertical().max_height(78.0).show(ui, |ui| {
-                for line in self.campaign.log.iter().rev().take(4) {
-                    ui.label(
-                        egui::RichText::new(format!("• {line}"))
-                            .small()
-                            .color(egui::Color32::from_rgb(185, 194, 210)),
-                    );
-                }
-            });
-        }
-    }
-
-    fn render_atlas_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new("LENS")
-                .small()
-                .strong()
-                .color(egui::Color32::from_rgb(168, 180, 200)),
-        );
-        for lens in [Lens::Physical, Lens::Isochrones, Lens::Chokepoints, Lens::Frontiers] {
-            if ui.selectable_label(self.lens == lens, lens.label()).clicked() {
-                self.lens = lens;
-                if lens == Lens::Chokepoints {
-                    self.ensure_chokepoints();
-                }
-                self.colors_dirty = true;
-                self.route_dirty = true;
+            if a.in_combat {
+                painter.circle_stroke(sp, 15.0 + 2.0 * (t_anim * 8.0).sin(), Stroke::new(1.6, Color32::from_rgb(255, 150, 60)));
             }
-        }
-
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(self.era.short_note())
-                .small()
-                .italics()
-                .color(egui::Color32::from_rgb(160, 174, 194)),
-        );
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        match self.lens {
-            Lens::Chokepoints => {
-                if self.chokepoint_rx.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Computing global basin traffic...");
-                    });
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "Shortest-path flow between Earth's top 220 arable basins. \
-                             Switch Era to watch Suez, Panama & the Heartland shift live.",
-                        )
-                        .small()
-                        .color(egui::Color32::from_rgb(195, 205, 220)),
-                    );
-                }
+            if a.landing_penalty_days > 0.0 {
+                painter.circle_stroke(sp, 14.0, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 210, 120, 200)));
             }
-            Lens::Frontiers => {
-                ui.label(
-                    egui::RichText::new("Left-click land to add a capital; right-click near one to remove.")
-                        .small()
-                        .color(egui::Color32::from_rgb(170, 182, 200)),
-                );
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for preset in ["Europe & Med", "Eurasia", "Americas"] {
-                        if ui.small_button(preset).clicked() {
-                            self.seed_frontier_preset(preset);
-                        }
-                    }
-                    if ui.small_button("Clear").clicked() {
-                        self.capitals.clear();
-                        self.recompute_frontiers();
-                    }
-                });
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for (idx, st) in self.frontier_stats.iter().enumerate() {
-                        let pal = POLITY_PALETTE[idx % POLITY_PALETTE.len()];
-                        let c32 = egui::Color32::from_rgb(
-                            (pal[0] * 255.0) as u8,
-                            (pal[1] * 255.0) as u8,
-                            (pal[2] * 255.0) as u8,
-                        );
-                        let cap_cell = &self.world.cells[st.capital_idx];
-                        let title = if self.show_labels {
-                            self.world
-                                .nearest_city(cap_cell.lat_rad, cap_cell.lon_rad, 350.0)
-                                .map(|(c, _)| c.name.clone())
-                                .unwrap_or_else(|| format!("Polity {}", idx + 1))
-                        } else {
-                            format!(
-                                "Polity {} ({:.0}°, {:.0}°)",
-                                idx + 1,
-                                cap_cell.lat_rad.to_degrees(),
-                                cap_cell.lon_rad.to_degrees()
-                            )
-                        };
-                        ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 2.0, c32);
-                            ui.label(egui::RichText::new(title).strong().small());
-                        });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "   Wealth {:.1}  |  Exposure {:.1}  |  Cost/Wealth {:.2}",
-                                st.arability_sum, st.border_exposure, st.frontier_ratio
-                            ))
-                            .small()
-                            .color(egui::Color32::from_rgb(168, 178, 196)),
-                        );
-                    }
-                });
-            }
-            Lens::Physical | Lens::Isochrones => {
-                ui.label(
-                    egui::RichText::new("Left-click: set supply origin\nRight-click (or Shift+click): trace route\nDrag: orbit   Scroll: zoom")
-                        .small()
-                        .color(egui::Color32::from_rgb(170, 182, 200)),
-                );
-                if let Some(route) = &self.active_route {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("OPTIMAL SUPPLY ROUTE")
-                            .small()
-                            .strong()
-                            .color(egui::Color32::from_rgb(245, 205, 105)),
-                    );
-                    ui.label(format!("Travel time: {:.1} supply-days", route.total_days));
-                    ui.label(format!("Distance:    {:.0} km", route.total_km));
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Sea {:.0} km  •  River {:.0} km  •  Land {:.0} km",
-                            route.sea_km, route.river_km, route.land_km
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(140, 212, 232)),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Mountain climb: {:.0} m  •  Port hops: {}",
-                            route.mountain_climb_m, route.port_transitions
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(190, 180, 165)),
-                    );
-                }
+            if self.selection == Selection::Army(a.id) {
+                painter.circle_stroke(sp, 17.0, Stroke::new(2.2, Color32::WHITE));
             }
         }
     }
 
-    fn paint_campaign_markers(&self, painter: &egui::Painter, rect: egui::Rect) {
-        // Capitals & Depots
-        for p in &self.campaign.polities {
-            if !p.alive {
-                continue;
-            }
-            let c32 = egui::Color32::from_rgb(
-                (p.color[0] * 255.0) as u8,
-                (p.color[1] * 255.0) as u8,
-                (p.color[2] * 255.0) as u8,
-            );
-            let cap = &self.world.cells[p.capital];
-            let pos3 = cap.unit_pos() * (cell_surface_radius(cap.is_land(), cap.elev_m) + 0.013);
-            if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                painter.circle_filled(sp, 6.2, c32);
-                painter.circle_stroke(sp, 6.8, egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 235, 145)));
-            }
-            for &d_idx in &p.depots {
-                let dc = &self.world.cells[d_idx];
-                let dpos = dc.unit_pos() * (cell_surface_radius(dc.is_land(), dc.elev_m) + 0.013);
-                if let Some(sp) = self.camera.project_to_screen(dpos, rect) {
-                    let s = 4.6;
-                    let pts = vec![
-                        sp + egui::vec2(0.0, -s),
-                        sp + egui::vec2(s, 0.0),
-                        sp + egui::vec2(0.0, s),
-                        sp + egui::vec2(-s, 0.0),
-                    ];
-                    painter.add(egui::Shape::convex_polygon(
-                        pts,
-                        c32,
-                        egui::Stroke::new(1.3, egui::Color32::from_rgb(245, 230, 170)),
-                    ));
-                }
+    fn paint_overlays(&self, painter: &egui::Painter, rect: Rect, hover_pos: Option<Pos2>) {
+        // Toast.
+        if let Some((msg, ok, t)) = &self.toast {
+            if t.elapsed().as_secs_f32() < 4.0 {
+                let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(14.0), if *ok { GOOD } else { BAD });
+                let size = galley.size() + egui::vec2(20.0, 10.0);
+                let r = Rect::from_min_size(rect.center_top() + egui::vec2(-size.x * 0.5, 14.0), size);
+                painter.rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(10, 14, 22, 220));
+                painter.galley(r.min + egui::vec2(10.0, 5.0), galley, Color32::WHITE);
             }
         }
-
-        // Field Corps badges with strength + supply dot
-        for army in &self.campaign.armies {
-            let c = &self.world.cells[army.cell];
-            let pos3 = c.unit_pos() * (cell_surface_radius(c.is_land(), c.elev_m) + 0.016);
-            if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                let pol = &self.campaign.polities[army.owner];
-                let fill = egui::Color32::from_rgb(
-                    (pol.color[0] * 255.0) as u8,
-                    (pol.color[1] * 255.0) as u8,
-                    (pol.color[2] * 255.0) as u8,
-                );
-                let is_sel = self.campaign.selected_army == Some(army.id);
-                let badge = egui::Rect::from_center_size(sp + egui::vec2(0.0, -11.0), egui::vec2(26.0, 14.0));
-                painter.rect_filled(badge, 3.5, fill);
-                painter.rect_stroke(
-                    badge,
-                    3.5,
-                    egui::Stroke::new(
-                        if is_sel { 2.0 } else { 1.1 },
-                        if is_sel { egui::Color32::WHITE } else { egui::Color32::BLACK },
-                    ),
-                );
-                painter.text(
-                    badge.center() + egui::vec2(3.0, 0.0),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{:.0}", army.strength),
-                    egui::FontId::proportional(9.5),
-                    egui::Color32::WHITE,
-                );
-                let sup_dot = match army.supply {
-                    SupplyState::Supplied(_) => egui::Color32::from_rgb(80, 235, 130),
-                    SupplyState::Strained(_) => egui::Color32::from_rgb(255, 185, 55),
-                    SupplyState::CutOff => egui::Color32::from_rgb(255, 65, 65),
-                };
-                painter.circle_filled(badge.left_center() + egui::vec2(4.5, 0.0), 2.6, sup_dot);
-            }
-        }
-
-        // Flash marker & terrain-factor tag on battles from the latest turn
-        for b in self.campaign.battles.iter().filter(|b| b.turn == self.campaign.turn) {
-            let c = &self.world.cells[b.cell];
-            let pos3 = c.unit_pos() * (cell_surface_radius(c.is_land(), c.elev_m) + 0.017);
-            if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                painter.circle_stroke(sp, 11.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 115, 70)));
-                painter.text(
-                    sp + egui::vec2(0.0, 14.0),
-                    egui::Align2::CENTER_TOP,
-                    &b.reason,
-                    egui::FontId::proportional(10.0),
-                    egui::Color32::from_rgb(255, 196, 130),
-                );
-            }
-        }
-    }
-
-    fn paint_atlas_markers(&self, painter: &egui::Painter, rect: egui::Rect) {
-        if self.lens == Lens::Frontiers {
-            for (idx, &cap_idx) in self.capitals.iter().enumerate() {
-                let c = &self.world.cells[cap_idx];
-                let pos3 = c.unit_pos() * (cell_surface_radius(c.is_land(), c.elev_m) + 0.012);
-                if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                    let pal = POLITY_PALETTE[idx % POLITY_PALETTE.len()];
-                    let fill = egui::Color32::from_rgb(
-                        (pal[0] * 255.0) as u8,
-                        (pal[1] * 255.0) as u8,
-                        (pal[2] * 255.0) as u8,
-                    );
-                    painter.circle_filled(sp, 5.5, fill);
-                    painter.circle_stroke(sp, 6.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
-                }
-            }
+        // Status line.
+        let status = if self.campaign.awaiting_capital {
+            "Click any land to found your capital".to_string()
+        } else if self.bloom_left > 0 {
+            let total = warmup_substeps(self.era).max(1) as f32;
+            format!("Unfurling the map…  {:.0}%", 100.0 * (1.0 - self.bloom_left as f32 / total))
         } else {
-            if let Some(o) = self.origin {
-                let c = &self.world.cells[o];
-                let pos3 = c.unit_pos() * (cell_surface_radius(c.is_land(), c.elev_m) + 0.012);
-                if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                    painter.circle_filled(sp, 5.5, egui::Color32::from_rgb(255, 224, 92));
-                    painter.circle_stroke(sp, 6.5, egui::Stroke::new(1.6, egui::Color32::BLACK));
+            format!(
+                "{}{}  •  {}  •  {:.0} FPS  •  {} PDE substeps/frame",
+                if self.paused { "PAUSED  •  " } else { "" },
+                self.era.label(),
+                self.theater,
+                1.0 / self.frame_time.max(1e-3),
+                self.last_substeps
+            )
+        };
+        painter.text(rect.left_bottom() + egui::vec2(12.0, -10.0), Align2::LEFT_BOTTOM, status, FontId::proportional(12.0), TEXT_DIM);
+        if let Some(msg) = &self.campaign.game_over {
+            let r = Rect::from_center_size(rect.center(), egui::vec2(560.0, 70.0));
+            painter.rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(10, 14, 22, 235));
+            painter.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(16.0), TEXT_HEAD);
+        }
+
+        // Hover tooltip.
+        let (Some(pos), Some((lat, lon))) = (hover_pos, self.hover) else { return };
+        let w = &self.world;
+        let wc = w.water_class_at(lat, lon);
+        let terrain = match wc {
+            WATER_LAND if w.ruggedness_at(lat, lon) > 0.45 || w.elev_at(lat, lon) > 2000.0 => "Mountains",
+            WATER_LAND if w.arability_at(lat, lon) < 0.12 => "Barren land",
+            WATER_LAND if w.arability_at(lat, lon) > 0.6 => "Fertile land",
+            WATER_LAND => "Land",
+            WATER_LAKE => "Lake",
+            WATER_COASTAL => "Coastal waters",
+            WATER_OPEN_OCEAN => "Open ocean",
+            WATER_SEA_ICE => "Sea ice",
+            WATER_SUEZ => "Suez isthmus / canal",
+            WATER_PANAMA => "Panama isthmus / canal",
+            _ => "?",
+        };
+        let mut lines = vec![format!("{terrain}  {}", fmt_latlon(lat, lon, 2))];
+        if wc == WATER_LAND {
+            lines.push(format!(
+                "Elevation {:.0} m  •  Arability {:.0}%",
+                w.elev_at(lat, lon),
+                w.arability_at(lat, lon) * 100.0
+            ));
+        }
+        let c = &self.campaign;
+        let pct = |v: f32| (v / 1.25 * 100.0).clamp(0.0, 100.0);
+        if wc == WATER_LAND {
+            if let Some((pid, v, r)) = self.snapshot.dominant_land(lat, lon) {
+                let mut s = format!("Land: {} {:.0}%", c.polity_name(pid), pct(v));
+                if r > 0.05 {
+                    s.push_str(&format!("  (contested, rival {:.0}%)", pct(r)));
                 }
+                lines.push(s);
             }
-            if let Some(t) = self.target {
-                let c = &self.world.cells[t];
-                let pos3 = c.unit_pos() * (cell_surface_radius(c.is_land(), c.elev_m) + 0.012);
-                if let Some(sp) = self.camera.project_to_screen(pos3, rect) {
-                    painter.circle_filled(sp, 5.5, egui::Color32::from_rgb(255, 92, 74));
-                    painter.circle_stroke(sp, 6.5, egui::Stroke::new(1.6, egui::Color32::WHITE));
+        } else if let Some((pid, v, _)) = self.snapshot.dominant_sea(lat, lon) {
+            lines.push(format!("Sea control: {} {:.0}%", c.polity_name(pid), pct(v)));
+        }
+        let me = self.player();
+        let hint: Option<(String, bool)> = if c.awaiting_capital {
+            Some(if w.is_land(lat, lon, self.era) {
+                ("Click: found your capital here".into(), true)
+            } else {
+                ("Pick a land location".into(), false)
+            })
+        } else {
+            match self.tool {
+                Tool::FoundCity => Some(match c.can_found_city(w, &self.snapshot, me, lat, lon) {
+                    Ok(cost) => (format!("✔ Found a City here ({cost:.0})"), true),
+                    Err(e) => (format!("✖ {e}"), false),
+                }),
+                Tool::BuildPort => {
+                    let (la, lo) = w.nearest_land_near(lat, lon, self.era, 1).unwrap_or((lat, lon));
+                    Some(match c.can_build_port(w, &self.snapshot, me, la, lo) {
+                        Ok((cost, _, _)) => (format!("✔ Build a Port here ({cost:.0})"), true),
+                        Err(e) => (format!("✖ {e}"), false),
+                    })
                 }
+                Tool::RaiseArmy => Some(("Click near your City or Port to raise an Army".into(), true)),
+                Tool::BuildFleet => Some(("Click near your Port to launch a Fleet".into(), true)),
+                Tool::Command => None,
             }
+        };
+        let font = FontId::proportional(12.0);
+        let mut rows = Vec::new();
+        for (i, l) in lines.into_iter().enumerate() {
+            let col = if i == 0 { TEXT_HEAD } else { Color32::from_rgb(205, 214, 230) };
+            rows.push(painter.layout_no_wrap(l, font.clone(), col));
+        }
+        if let Some((h, ok)) = hint {
+            rows.push(painter.layout_no_wrap(h, font, if ok { GOOD } else { BAD }));
+        }
+        let width = rows.iter().map(|g| g.size().x).fold(0.0, f32::max);
+        let height: f32 = rows.iter().map(|g| g.size().y + 2.0).sum();
+        let mut origin = pos + egui::vec2(18.0, 14.0);
+        if origin.x + width + 16.0 > rect.right() {
+            origin.x = pos.x - width - 30.0;
+        }
+        if origin.y + height + 12.0 > rect.bottom() {
+            origin.y = pos.y - height - 24.0;
+        }
+        painter.rect_filled(
+            Rect::from_min_size(origin, Vec2::new(width + 14.0, height + 8.0)),
+            5.0,
+            Color32::from_rgba_unmultiplied(8, 12, 20, 215),
+        );
+        let mut y = origin.y + 4.0;
+        for g in rows {
+            let h = g.size().y;
+            painter.galley(egui::pos2(origin.x + 7.0, y), g, Color32::WHITE);
+            y += h + 2.0;
         }
     }
 }
 
-fn physical_color(c: &world::Cell) -> [f32; 3] {
-    match c.biome {
-        BIOME_DEEP_OCEAN => {
-            let depth = ((-c.elev_m).clamp(250.0, 5800.0) - 250.0) / 5550.0;
-            lerp3([0.07, 0.16, 0.28], [0.03, 0.07, 0.15], depth)
-        }
-        BIOME_SHALLOW_SEA => [0.11, 0.25, 0.38],
-        BIOME_LAKE => [0.14, 0.34, 0.48],
-        BIOME_FERTILE => [0.27, 0.43, 0.24],
-        BIOME_TEMPERATE => [0.34, 0.44, 0.28],
-        BIOME_STEPPE => [0.50, 0.48, 0.34],
-        BIOME_DESERT => [0.68, 0.59, 0.42],
-        BIOME_MOUNTAIN => {
-            let t = ((c.elev_m - 1200.0) / 3800.0).clamp(0.0, 1.0);
-            lerp3([0.44, 0.39, 0.34], [0.85, 0.86, 0.89], t * t)
-        }
-        BIOME_TUNDRA_ICE => [0.76, 0.80, 0.84],
-        _ => [0.3, 0.3, 0.3],
+/// Ten points alternating outer / inner radius, starting at the top.
+fn star(c: Pos2, r_out: f32, r_in: f32) -> Vec<Pos2> {
+    (0..10)
+        .map(|k| {
+            let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+            let r = if k % 2 == 0 { r_out } else { r_in };
+            c + egui::vec2(a.cos() * r, a.sin() * r)
+        })
+        .collect()
+}
+
+fn siege_ring(painter: &egui::Painter, c: Pos2, r: f32, frac: f32) {
+    let n = 32;
+    let end = (frac.clamp(0.0, 1.0) * n as f32) as usize;
+    let pts: Vec<Pos2> = (0..=end)
+        .map(|k| {
+            let a = -std::f32::consts::FRAC_PI_2 + k as f32 / n as f32 * std::f32::consts::TAU;
+            c + egui::vec2(a.cos() * r, a.sin() * r)
+        })
+        .collect();
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(pts, Stroke::new(2.5, Color32::from_rgb(255, 120, 60))));
     }
 }
 
-fn isochrone_color(days: f32, era: Era) -> [f32; 3] {
-    let scale = match era {
-        Era::Ancient => 65.0,
-        Era::Napoleonic => 52.0,
-        Era::Rail => 28.0,
-        Era::Modern => 18.0,
+fn strength_bar(ui: &mut egui::Ui, strength: f32) {
+    let frac = (strength / 100.0).clamp(0.0, 1.0);
+    let col = if frac > 0.6 {
+        GOOD
+    } else if frac > 0.3 {
+        WARN
+    } else {
+        BAD
     };
-    let t = (days / scale).clamp(0.0, 1.0);
-    if t < 0.18 {
-        lerp3([1.0, 0.96, 0.65], [0.98, 0.68, 0.22], t / 0.18)
-    } else if t < 0.45 {
-        lerp3([0.98, 0.68, 0.22], [0.78, 0.20, 0.24], (t - 0.18) / 0.27)
-    } else if t < 0.75 {
-        lerp3([0.78, 0.20, 0.24], [0.28, 0.14, 0.40], (t - 0.45) / 0.30)
-    } else {
-        lerp3([0.28, 0.14, 0.40], [0.09, 0.11, 0.20], (t - 0.75) / 0.25)
+    ui.add(
+        egui::ProgressBar::new(frac)
+            .desired_width(260.0)
+            .fill(col.gamma_multiply(0.75))
+            .text(format!("Strength {strength:.0}")),
+    );
+}
+
+fn supply_line(ui: &mut egui::Ui, s: &SupplyStatus) {
+    let lvl = match s {
+        SupplyStatus::Supplied(v) | SupplyStatus::Strained(v) => format!(" ({:.0}%)", (v / 1.25 * 100.0).min(100.0)),
+        SupplyStatus::CutOff => " — starving!".into(),
+    };
+    ui.label(RichText::new(format!("Supply: {}{lvl}", s.label())).small().color(c32(s.color(), 1.0)));
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let frame_dt = (now - self.last_frame).as_secs_f32();
+        let real_dt = frame_dt.min(0.1);
+        self.last_frame = now;
+        self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
+        self.handle_keys(ctx);
+        if let Some(gl) = frame.gl().cloned() {
+            self.gpu_frame(&gl, real_dt);
+        }
+        // Keep the selection valid (units die, cities flip).
+        match self.selection {
+            Selection::Army(id) if self.campaign.army(id).is_none() => self.selection = Selection::None,
+            Selection::Fleet(id) if self.campaign.fleet(id).is_none() => self.selection = Selection::None,
+            _ => {}
+        }
+        self.top_bar(ctx);
+        self.left_panel(ctx);
+        self.central(ctx);
+        self.autoshot(ctx);
+        if (self.paused || self.campaign.awaiting_capital || self.campaign.game_over.is_some()) && self.bloom_left == 0 {
+            // Keep lane pulses and sea sheen animating, at a gentler rate.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if let (Some(gl), Ok(g)) = (gl, self.gpu.lock()) {
+            g.sim.destroy(gl);
+            g.globe.destroy(gl);
+        }
     }
 }
 
-fn chokepoint_color(h: f32) -> [f32; 3] {
-    let t = h.clamp(0.0, 1.0);
-    if t < 0.35 {
-        lerp3([0.16, 0.10, 0.26], [0.68, 0.20, 0.24], t / 0.35)
-    } else if t < 0.72 {
-        lerp3([0.68, 0.20, 0.24], [0.98, 0.68, 0.18], (t - 0.35) / 0.37)
-    } else {
-        lerp3([0.98, 0.68, 0.18], [1.0, 0.98, 0.84], (t - 0.72) / 0.28)
+fn data_dir() -> PathBuf {
+    let local = Path::new("data");
+    if local.join("continuum.bin").exists() {
+        return local.to_path_buf();
     }
-}
-
-#[inline]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
-}
-
-#[inline]
-fn mul3(a: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn desaturate(c: [f32; 3], amt: f32) -> [f32; 3] {
-    let g = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    lerp3(c, [g, g, g], amt)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("data")
 }
 
 fn main() -> eframe::Result<()> {
-    let world_path = Path::new("data/world.bin");
-    let overlays_path = Path::new("data/overlays.bin");
-    let world = World::load(world_path, overlays_path).unwrap_or_else(|e| {
-        eprintln!("Could not load Earth data: {e}");
-        eprintln!("Run `uv run scripts/bake_world.py` first to bake data/world.bin.");
+    let dir = data_dir();
+    let world = ContinuumWorld::load_dir(&dir).unwrap_or_else(|e| {
+        eprintln!("Could not load Earth data from {}: {e}", dir.display());
+        eprintln!("Bake it first:");
+        eprintln!("    uv run scripts/bake_world.py       # downloads ETOPO + Natural Earth, writes overlays.bin");
+        eprintln!("    uv run scripts/bake_continuum.py   # writes data/continuum.bin");
         std::process::exit(1);
     });
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Natural Frontiers — Geopolitical Strategy & Earth Friction Map")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 640.0]),
+            .with_title("Natural Frontiers")
+            .with_inner_size([1480.0, 920.0])
+            .with_min_inner_size([1024.0, 660.0]),
         depth_buffer: 24,
         multisampling: 4,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-
     eframe::run_native(
         "Natural Frontiers",
         options,
         Box::new(move |cc| {
-            let app = App::new(cc, world).expect("Failed to initialize globe renderer");
+            let app = App::new(cc, world).map_err(|e| format!("GPU init failed: {e}"))?;
             Ok(Box::new(app))
         }),
     )

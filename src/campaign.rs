@@ -22,11 +22,66 @@ use std::collections::HashMap;
 
 pub const CITY_COST: f32 = 55.0;
 pub const PORT_COST: f32 = 60.0;
-pub const ARMY_COST: f32 = 45.0;
-pub const FLEET_COST: f32 = 50.0;
-pub const MAX_ARMIES: usize = 6;
-pub const MAX_FLEETS: usize = 5;
+pub const ARMY_COST: f32 = 50.0;
+pub const FLEET_COST: f32 = 75.0;
 pub const START_TREASURY: f32 = 120.0;
+
+// ---- Manpower & levies (thousands of men) ----------------------------------
+
+/// Levy-eligible thousands of men per unit of `area * land_frac * arability`
+/// in a snapshot cell (a 1.5° cell of rich farmland at 48°N holds ~5k).
+pub const LEVY_DENSITY: f32 = 8.0;
+/// Extra levy capacity (k men) of a City's cell per unit of `size - 0.75`.
+pub const URBAN_LEVY_K: f32 = 6.0;
+/// Seafaring population (k) a Port adds to its cell, plus this much again per
+/// unit of incoming lane trade: harbours anchor the sailor pool.
+pub const HARBOUR_LEVY_K: f32 = 3.0;
+/// Armies recruit (and reinforce) from cells within this radius.
+pub const LEVY_RADIUS_KM: f32 = 350.0;
+/// Fleets crew from the launching Port's coastal basin.
+pub const SAILOR_RADIUS_KM: f32 = 280.0;
+/// A standard levy corps.
+pub const TARGET_ARMY_LEVY_K: f32 = 25.0;
+/// Smallest muster the realm bothers to raise.
+pub const MIN_ARMY_LEVY_K: f32 = 8.0;
+/// Command span of one corps (merging stops here).
+pub const MAX_CORPS_MEN_K: f32 = 45.0;
+/// Armies below this dissolve.
+pub const ARMY_DISSOLVE_K: f32 = 1.0;
+/// Sailors of a full-strength (100) squadron.
+pub const FLEET_CREW_K: f32 = 4.0;
+/// Hull strength of a freshly launched squadron.
+pub const FLEET_LAUNCH_STRENGTH: f32 = 80.0;
+/// Fraction of surviving men that return home on disband / decommission.
+pub const DISBAND_RETURN_FRAC: f32 = 0.8;
+/// Merge two friendly armies within this distance.
+pub const MERGE_RADIUS_KM: f32 = 110.0;
+/// Fleets refit (and return sailors) within this distance of a friendly Port.
+pub const FLEET_REFIT_KM: f32 = 300.0;
+/// Days for a fully drained cell to regrow to full manpower.
+pub const MANPOWER_RECOVERY_DAYS: f32 = 800.0;
+/// Daily gold upkeep per thousand soldiers.
+pub const ARMY_UPKEEP_PER_K: f32 = 0.025;
+/// Daily gold upkeep of a full-strength squadron.
+pub const FLEET_UPKEEP: f32 = 0.95;
+/// Gold per thousand replacement soldiers.
+pub const REINFORCE_GOLD_PER_K: f32 = 1.0;
+/// Replacement soldiers per day a supplied, resting army can absorb.
+pub const REINFORCE_K_PER_DAY: f32 = 0.4;
+/// A port this blockaded cannot fit out a squadron.
+pub const LAUNCH_MAX_BLOCKADE: f32 = 0.55;
+/// Above this blockade the slipways stop working altogether.
+pub const SHIPYARD_HALT_BLOCKADE: f32 = 0.6;
+
+/// Sim-days a Port's shipyard needs between squadrons.
+pub fn shipyard_days(era: Era) -> f32 {
+    match era {
+        Era::Ancient => 40.0,
+        Era::Napoleonic => 45.0,
+        Era::Rail => 35.0,
+        Era::Modern => 30.0,
+    }
+}
 
 pub const CITY_MIN_SPACING_KM: f32 = 180.0;
 pub const PORT_MIN_SPACING_KM: f32 = 140.0;
@@ -45,8 +100,10 @@ pub const CAPTURE_KM: f32 = 85.0;
 pub const CAPTURE_DAYS: f32 = 4.0;
 
 pub const LANE_MIN_KM: f32 = 180.0;
-/// Treasury per day per unit of (area-weighted arable land x control share).
-pub const HARVEST_RATE: f32 = 0.16;
+/// Treasury per day per unit of (area-weighted arable land x labor x control
+/// share). Raised from 0.16 with Phase 1 to offset the labor penalty of
+/// mobilized basins and the heavier per-man army / naval upkeep.
+pub const HARVEST_RATE: f32 = 0.20;
 /// GPU warmup for a fresh campaign: Jacobi-like substeps at a coarse `dt`.
 /// The first [`WARMUP_SUBSTEPS`] run synchronously so territories and sea
 /// control already glow when the window opens; the rest of
@@ -116,13 +173,20 @@ pub fn port_sea_source(p: &Port) -> FieldSource {
     }
 }
 
+/// Relative push of an army in the fluid: 1.0 for a standard 25k corps,
+/// growing with the square root of its men (a 35k army pushes harder than a
+/// 10k detachment, but not 3.5x harder).
+pub fn army_power(a: &Army) -> f32 {
+    (a.men_k / TARGET_ARMY_LEVY_K).clamp(0.1, 1.8).sqrt()
+}
+
 /// Mobile land power projection of a marching army.
 pub fn army_source(a: &Army) -> FieldSource {
-    let s = (a.strength / 100.0).clamp(0.0, 1.0);
+    let s = army_power(a);
     FieldSource {
         lat_rad: a.lat,
         lon_rad: a.lon,
-        radius_rad: (0.42 + 0.22 * s).to_radians(),
+        radius_rad: (0.42 + 0.22 * s.min(1.3)).to_radians(),
         strength: 1.7 * s,
         polity: a.owner as u8,
     }
@@ -236,6 +300,17 @@ pub struct Port {
     pub blockade: f32,
     pub siege: f32,
     pub siege_by: Option<usize>,
+    /// Sim-days until the shipyard can launch another squadron (stalls while
+    /// the port is heavily blockaded).
+    #[serde(default)]
+    pub shipyard_cooldown: f32,
+}
+
+impl Port {
+    /// Shipyard frozen by a heavy blockade.
+    pub fn shipyard_halted(&self) -> bool {
+        self.blockade > SHIPYARD_HALT_BLOCKADE
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,14 +337,26 @@ pub struct Army {
     pub name: String,
     pub lat: f32,
     pub lon: f32,
-    /// 0..100
-    pub strength: f32,
+    /// Thousands of soldiers (`0..=MAX_CORPS_MEN_K`). Phase 0 saves carry an
+    /// abstract `strength` instead; see [`Campaign::restore_after_load`].
+    #[serde(default = "unset_men_k")]
+    pub men_k: f32,
+    /// Phase 0 `strength` (0..100), read from old saves only.
+    #[serde(default, rename = "strength", skip_serializing)]
+    legacy_strength: Option<f32>,
     pub embarked: bool,
     /// `(lat, lon, is_sea)`
     pub waypoints: Vec<(f32, f32, bool)>,
     pub supply: SupplyStatus,
     pub in_combat: bool,
     pub landing_penalty_days: f32,
+    /// Replacement soldiers (k / day) absorbed during the last tick.
+    #[serde(skip)]
+    pub reinforce_k_per_day: f32,
+}
+
+fn unset_men_k() -> f32 {
+    -1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,11 +366,68 @@ pub struct Fleet {
     pub name: String,
     pub lat: f32,
     pub lon: f32,
-    /// 0..100
+    /// Hull integrity 0..100.
     pub strength: f32,
     pub waypoints: Vec<(f32, f32)>,
     pub supply: SupplyStatus,
     pub in_combat: bool,
+}
+
+impl Fleet {
+    /// Sailors aboard (k), proportional to hull integrity.
+    pub fn crew_k(&self) -> f32 {
+        FLEET_CREW_K * (self.strength / 100.0).max(0.0)
+    }
+
+    /// Daily gold upkeep.
+    pub fn upkeep(&self) -> f32 {
+        FLEET_UPKEEP * (0.4 + 0.6 * (self.strength / 100.0).clamp(0.0, 1.0))
+    }
+}
+
+impl Army {
+    /// Daily gold upkeep (pay plus forage in strained / hostile land; replacement
+    /// drafts are billed separately via `reinforce_k_per_day`).
+    pub fn upkeep(&self) -> f32 {
+        let campaigning = match self.supply {
+            SupplyStatus::Supplied(_) => 0.0,
+            SupplyStatus::Strained(_) => 0.15,
+            SupplyStatus::CutOff => 0.3,
+        };
+        ARMY_UPKEEP_PER_K * self.men_k * (1.0 + campaigning)
+    }
+}
+
+/// Manpower of a recruitment basin (thousands of men).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BasinManpower {
+    /// Men available right now (`sum cap * share * health`).
+    pub available_k: f32,
+    /// Men when fully recovered (`sum cap * share`).
+    pub max_k: f32,
+    /// `available_k / max_k` (1 when the basin is empty of capacity).
+    pub avg_health: f32,
+}
+
+/// A validated army muster (see [`Campaign::can_raise_army`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmyMuster {
+    pub site: String,
+    pub at: (f32, f32),
+    pub basin: BasinManpower,
+    /// Men the muster would draw.
+    pub men_k: f32,
+    pub cost: f32,
+}
+
+/// A validated squadron launch (see [`Campaign::can_build_fleet`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FleetLaunch {
+    pub port_id: u32,
+    pub port: String,
+    pub water: (f32, f32),
+    pub sailors: BasinManpower,
+    pub cost: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -301,13 +445,51 @@ pub struct Polity {
     pub land_mass: f32,
     /// Controlled sea area, thousand km^2.
     pub sea_mass: f32,
+    /// Levy-eligible men available across the realm (k, health-weighted).
+    #[serde(default)]
+    pub manpower_avail_k: f32,
+    /// Levy-eligible men when every basin has recovered (k).
+    #[serde(default)]
+    pub manpower_max_k: f32,
+    /// Soldiers in the realm's armies (k).
+    #[serde(default)]
+    pub soldiers_in_arms_k: f32,
+    /// Sailors crewing the realm's fleets (k).
+    #[serde(default)]
+    pub sailors_at_sea_k: f32,
+    /// Cumulative war dead: battle, attrition and lost crews (k).
+    #[serde(default)]
+    pub casualties_k: f32,
     pub alive: bool,
     ai_cooldown: f32,
     raised: u32,
     launched: u32,
+    #[serde(default)]
+    disbanded: u32,
+    #[serde(default)]
+    merged: u32,
 }
 
 impl Polity {
+    /// Armies and fleets ever disbanded / decommissioned.
+    pub fn units_disbanded(&self) -> u32 {
+        self.disbanded
+    }
+
+    /// Army merges performed.
+    pub fn armies_merged(&self) -> u32 {
+        self.merged
+    }
+
+    /// `manpower_avail_k / manpower_max_k` (1 with no levy land).
+    pub fn manpower_health(&self) -> f32 {
+        if self.manpower_max_k > 1e-3 {
+            (self.manpower_avail_k / self.manpower_max_k).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Armies ever raised (including the starting forces).
     pub fn armies_raised(&self) -> u32 {
         self.raised
@@ -354,10 +536,57 @@ struct SnapCell {
     land_frac: f32,
     sea_frac: f32,
     arability: f32,
+    /// Rural levy capacity (k men): `area * land_frac * arability * LEVY_DENSITY`.
+    levy_k: f32,
 }
 
 /// Equator snapshot cell area in thousand km^2 (1.5 deg x 1.5 deg).
 const SNAP_CELL_KKM2: f32 = 27.8;
+const SNAP_CELLS: usize = SNAP_W * SNAP_H;
+/// Cells above this health are not written to saves.
+const HEALTH_SAVE_EPS: f32 = 0.995;
+
+/// Snapshot cell index containing `(lat, lon)`.
+pub fn snap_cell_of(lat: f32, lon: f32) -> usize {
+    let (u, v) = crate::continuum::latlon_to_uv(lat, lon);
+    let x = ((u * SNAP_W as f32) as usize).min(SNAP_W - 1);
+    let y = ((v * SNAP_H as f32) as usize).min(SNAP_H - 1);
+    y * SNAP_W + x
+}
+
+/// Centre `(lat, lon)` of snapshot cell `i`.
+fn snap_cell_center(i: usize) -> (f32, f32) {
+    let (x, y) = (i % SNAP_W, i / SNAP_W);
+    crate::continuum::uv_to_latlon((x as f32 + 0.5) / SNAP_W as f32, (y as f32 + 0.5) / SNAP_H as f32)
+}
+
+/// Compact save form of `manpower_health`: only depleted cells, as
+/// `(cell index, round(health * 255))`.
+mod manpower_serde {
+    use super::{HEALTH_SAVE_EPS, SNAP_CELLS};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(h: &[f32], s: S) -> Result<S::Ok, S::Error> {
+        let sparse: Vec<(u16, u8)> = h
+            .iter()
+            .enumerate()
+            .filter(|(_, &v)| v < HEALTH_SAVE_EPS)
+            .map(|(i, &v)| (i as u16, (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+            .collect();
+        sparse.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
+        let sparse: Vec<(u16, u8)> = Vec::deserialize(d)?;
+        let mut h = vec![1.0f32; SNAP_CELLS];
+        for (i, v) in sparse {
+            if let Some(cell) = h.get_mut(i as usize) {
+                *cell = v as f32 / 255.0;
+            }
+        }
+        Ok(h)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Campaign
@@ -394,6 +623,11 @@ pub struct Campaign {
     lane_cache: HashMap<(u32, u32), Option<SeaRoute>>,
     last_snapshot_day: Option<f64>,
     ai_turn_rr: usize,
+    /// Demographic health (0..1) of every `SNAP_W x SNAP_H` cell: the fraction
+    /// of its levy-eligible men at home. Drained by musters, refilled by
+    /// disbands and slow regrowth. Saved sparsely (depleted cells only).
+    #[serde(default, with = "manpower_serde")]
+    manpower_health: Vec<f32>,
 }
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
@@ -683,6 +917,7 @@ impl Campaign {
             lane_cache: HashMap::new(),
             last_snapshot_day: None,
             ai_turn_rr: 0,
+            manpower_health: vec![1.0; SNAP_CELLS],
         }
     }
 
@@ -813,10 +1048,17 @@ impl Campaign {
             net_income: 0.0,
             land_mass: 0.0,
             sea_mass: 0.0,
+            manpower_avail_k: 0.0,
+            manpower_max_k: 0.0,
+            soldiers_in_arms_k: 0.0,
+            sailors_at_sea_k: 0.0,
+            casualties_k: 0.0,
             alive: true,
             ai_cooldown: cooldown,
             raised: 0,
             launched: 0,
+            disbanded: 0,
+            merged: 0,
         });
         id
     }
@@ -886,6 +1128,7 @@ impl Campaign {
             blockade: 0.0,
             siege: 0.0,
             siege_by: None,
+            shipyard_cooldown: 0.0,
         });
         self.lanes_dirty = true;
     }
@@ -900,12 +1143,14 @@ impl Campaign {
             name: name.to_string(),
             lat,
             lon,
-            strength: 100.0,
+            men_k: TARGET_ARMY_LEVY_K,
+            legacy_strength: None,
             embarked: false,
             waypoints: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
             landing_penalty_days: 0.0,
+            reinforce_k_per_day: 0.0,
         });
     }
 
@@ -941,6 +1186,18 @@ impl Campaign {
     /// snapshot-cell statistics, lane security samples and pathfinding caches.
     pub fn restore_after_load(&mut self, world: &ContinuumWorld) {
         self.snap_cells = build_snap_cells(world);
+        // Phase 0 saves have no demographic grid: every basin starts healthy.
+        if self.manpower_health.len() != SNAP_CELLS {
+            self.manpower_health = vec![1.0; SNAP_CELLS];
+        }
+        // Phase 0 armies carried an abstract 0..100 `strength`: 100 = a full corps.
+        for a in &mut self.armies {
+            if a.men_k < 0.0 {
+                let s = a.legacy_strength.take().unwrap_or(100.0);
+                a.men_k = (TARGET_ARMY_LEVY_K * s / 100.0).clamp(ARMY_DISSOLVE_K + 0.1, MAX_CORPS_MEN_K);
+            }
+            a.legacy_strength = None;
+        }
         self.lane_cache.clear();
         for lane in &mut self.lanes {
             lane.samples = resample(&lane.waypoints, 60.0);
@@ -1002,6 +1259,187 @@ impl Campaign {
             .fold(f32::INFINITY, f32::min)
     }
 
+    // ---- Manpower ---------------------------------------------------------
+
+    /// Demographic health (0..1) of the snapshot cell under `(lat, lon)`.
+    pub fn manpower_health_at(&self, lat: f32, lon: f32) -> f32 {
+        self.manpower_health.get(snap_cell_of(lat, lon)).copied().unwrap_or(1.0)
+    }
+
+    /// Demographic health grid (`SNAP_W x SNAP_H`, row-major from the north).
+    pub fn manpower_grid(&self) -> &[f32] {
+        &self.manpower_health
+    }
+
+    /// Urban levy bonus per city / harbour cell `(cell, k men)`.
+    fn urban_levy(&self) -> Vec<(usize, f32)> {
+        let cities = self
+            .cities
+            .iter()
+            .map(|c| (snap_cell_of(c.lat, c.lon), URBAN_LEVY_K * (c.size - 0.75).max(0.0)));
+        let ports = self.ports.iter().map(|p| {
+            (
+                snap_cell_of(p.land_lat, p.land_lon),
+                HARBOUR_LEVY_K * (1.0 + 0.5 * p.incoming_lane_feed.clamp(0.0, 2.0)),
+            )
+        });
+        cities.chain(ports).collect()
+    }
+
+    /// Total levy capacity (k men, all polities) of cell `i`.
+    fn cell_cap(&self, i: usize, urban: &[(usize, f32)]) -> f32 {
+        let base = self.snap_cells.get(i).map_or(0.0, |c| c.levy_k);
+        base + urban.iter().filter(|u| u.0 == i).map(|u| u.1).sum::<f32>()
+    }
+
+    /// `pid`'s land share of cell `i` (same normalisation as the economy).
+    fn land_share(snap: &FieldSnapshot, i: usize, pid: usize) -> f32 {
+        if pid >= MAX_POLITIES {
+            return 0.0;
+        }
+        let l = &snap.land[i];
+        let total: f32 = l.iter().sum();
+        if total <= 0.02 {
+            return 0.0;
+        }
+        l[pid] / total.max(1.0)
+    }
+
+    /// Cells of `pid`'s recruitment basin: `(cell, total cap k, share)` for
+    /// every snapshot cell centred within `radius_km` that `pid` holds.
+    fn basin_cells(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32) -> Vec<(usize, f32, f32)> {
+        let urban = self.urban_levy();
+        let mut out = Vec::new();
+        let row_deg = 180.0 / SNAP_H as f32;
+        let dlat = (radius_km / 111.2).to_radians() + row_deg.to_radians();
+        let (y0, y1) = {
+            let (_, v0) = crate::continuum::latlon_to_uv((lat + dlat).min(std::f32::consts::FRAC_PI_2), 0.0);
+            let (_, v1) = crate::continuum::latlon_to_uv((lat - dlat).max(-std::f32::consts::FRAC_PI_2), 0.0);
+            (((v0 * SNAP_H as f32) as usize).min(SNAP_H - 1), ((v1 * SNAP_H as f32) as usize).min(SNAP_H - 1))
+        };
+        for y in y0..=y1 {
+            let (clat, _) = snap_cell_center(y * SNAP_W);
+            let cos = clat.cos().max(0.02);
+            let span = ((radius_km / (111.2 * cos)) / (360.0 / SNAP_W as f32)).ceil() as i32 + 1;
+            let (u, _) = crate::continuum::latlon_to_uv(lat, lon);
+            let cx = (u * SNAP_W as f32) as i32;
+            // Near the poles the window wraps the whole row: visit each cell once.
+            let xs: Vec<usize> = if 2 * span + 1 >= SNAP_W as i32 {
+                (0..SNAP_W).collect()
+            } else {
+                (-span..=span).map(|dx| (cx + dx).rem_euclid(SNAP_W as i32) as usize).collect()
+            };
+            for x in xs {
+                let i = y * SNAP_W + x;
+                let (la, lo) = snap_cell_center(i);
+                if great_circle_km(lat, lon, la, lo) > radius_km {
+                    continue;
+                }
+                let cap = self.cell_cap(i, &urban);
+                if cap <= 1e-4 {
+                    continue;
+                }
+                let share = Self::land_share(snap, i, pid);
+                if share > 1e-3 {
+                    out.push((i, cap, share));
+                }
+            }
+        }
+        out
+    }
+
+    /// Levy-eligible men of `pid` within `radius_km` of `(lat, lon)`.
+    pub fn basin_manpower(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32) -> BasinManpower {
+        let (mut avail, mut max) = (0.0f32, 0.0f32);
+        for (i, cap, share) in self.basin_cells(snap, pid, lat, lon, radius_km) {
+            let h = self.manpower_health.get(i).copied().unwrap_or(1.0);
+            avail += cap * share * h;
+            max += cap * share;
+        }
+        BasinManpower {
+            available_k: avail,
+            max_k: max,
+            avg_health: if max > 1e-4 { (avail / max).clamp(0.0, 1.0) } else { 1.0 },
+        }
+    }
+
+    /// Draw up to `want_k` men from `pid`'s basin; returns the men drawn.
+    ///
+    /// Draws lean on the cells `pid` holds most firmly, so a realm mobilizes
+    /// its heartland before thinly held marches (see `basin_flow`). The realm's
+    /// own pool shrinks by exactly the men it drafts; rival claimants on a
+    /// shared cell feel the lost labour too.
+    pub fn draw_basin_manpower(&mut self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32, want_k: f32) -> f32 {
+        let cells = self.basin_cells(snap, pid, lat, lon, radius_km);
+        self.basin_flow(&cells, want_k, true)
+    }
+
+    /// Send `men_k` home into the depleted cells of `pid`'s basin (mirror of
+    /// [`Campaign::draw_basin_manpower`]); men beyond the basin's deficit are
+    /// absorbed elsewhere and not tracked. Returns the men resettled.
+    pub fn return_basin_manpower(&mut self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32, men_k: f32) -> f32 {
+        let cells = self.basin_cells(snap, pid, lat, lon, radius_km);
+        self.basin_flow(&cells, men_k, false)
+    }
+
+    /// Move `amount` k men out of (`draw`) or back into basin `cells`.
+    ///
+    /// Water-filling: cell `i` gives up (or takes back) the fraction
+    /// `min(1, share_i * f)` of its room, with one `f` solved so the total
+    /// matches `amount`. Cells a realm holds outright move first; a march it
+    /// shares with a rival is only scraped once its heartland is exhausted.
+    fn basin_flow(&mut self, cells: &[(usize, f32, f32)], amount: f32, draw: bool) -> f32 {
+        if amount <= 0.0 || cells.is_empty() {
+            return 0.0;
+        }
+        // (cell, room in k men, share)
+        let rooms: Vec<(usize, f32, f32)> = cells
+            .iter()
+            .map(|&(i, cap, share)| {
+                let h = self.manpower_health.get(i).copied().unwrap_or(1.0);
+                (i, cap * share * if draw { h } else { 1.0 - h }, share)
+            })
+            .collect();
+        let total: f32 = rooms.iter().map(|r| r.1).sum();
+        if total <= 1e-6 {
+            return 0.0;
+        }
+        let moved_at = |f: f32| rooms.iter().map(|&(_, room, share)| room * (share * f).min(1.0)).sum::<f32>();
+        let f = if amount >= total {
+            f32::INFINITY
+        } else {
+            let min_share = rooms.iter().map(|r| r.2).fold(1.0, f32::min).max(1e-3);
+            let (mut lo, mut hi) = (0.0f32, 1.0 / min_share);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if moved_at(mid) < amount {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            hi
+        };
+        let mut moved = 0.0;
+        for &(i, room, share) in &rooms {
+            let frac = (share * f).min(1.0);
+            let Some(h) = self.manpower_health.get_mut(i) else { continue };
+            *h = if draw { *h * (1.0 - frac) } else { *h + (1.0 - *h) * frac }.clamp(0.0, 1.0);
+            moved += room * frac;
+        }
+        moved.min(amount)
+    }
+
+    /// Slow demographic regrowth toward full health.
+    fn regrow_manpower(&mut self, dt: f32) {
+        let step = dt / MANPOWER_RECOVERY_DAYS;
+        for h in &mut self.manpower_health {
+            if *h < 1.0 {
+                *h = (*h + step).min(1.0);
+            }
+        }
+    }
+
     // ---- GPU sources ------------------------------------------------------
 
     /// `(land_sources, sea_sources)` for [`crate::gpu_sim::GpuFieldSim::set_sources`].
@@ -1009,7 +1447,7 @@ impl Campaign {
         let mut land = Vec::with_capacity(self.cities.len() + self.ports.len() + self.armies.len());
         let mut sea = Vec::with_capacity(self.ports.len() + self.fleets.len());
         // Mobile units first so they are never truncated by MAX_SOURCES.
-        for a in self.armies.iter().filter(|a| !a.embarked && a.strength > 0.5) {
+        for a in self.armies.iter().filter(|a| !a.embarked && a.men_k > 0.2) {
             land.push(army_source(a));
         }
         for c in &self.cities {
@@ -1222,16 +1660,28 @@ impl Campaign {
         let mut harvest = [0.0f32; MAX_POLITIES];
         let mut land_mass = [0.0f32; MAX_POLITIES];
         let mut sea_mass = [0.0f32; MAX_POLITIES];
+        let mut levy_avail = [0.0f32; MAX_POLITIES];
+        let mut levy_max = [0.0f32; MAX_POLITIES];
+        let mut urban_cap = vec![0.0f32; SNAP_CELLS];
+        for (i, k) in self.urban_levy() {
+            urban_cap[i] += k;
+        }
         for (i, cell) in self.snap_cells.iter().enumerate() {
             if cell.land_frac > 0.0 {
                 let l = &snap.land[i];
                 let total: f32 = l.iter().sum();
                 if total > 0.02 {
                     let denom = total.max(1.0);
+                    let health = self.manpower_health.get(i).copied().unwrap_or(1.0);
+                    // Fields lie fallow while their men are under arms.
+                    let labor_mult = 0.35 + 0.65 * health;
+                    let cap = cell.levy_k + urban_cap.get(i).copied().unwrap_or(0.0);
                     for p in 0..n {
                         let share = l[p] / denom;
-                        harvest[p] += cell.area * cell.land_frac * cell.arability * share;
+                        harvest[p] += cell.area * cell.land_frac * cell.arability * labor_mult * share;
                         land_mass[p] += cell.area * cell.land_frac * share;
+                        levy_max[p] += cap * share;
+                        levy_avail[p] += cap * share * health;
                     }
                 }
             }
@@ -1257,6 +1707,8 @@ impl Campaign {
             p.trade_income = trade[p.id];
             p.land_mass = land_mass[p.id] * SNAP_CELL_KKM2;
             p.sea_mass = sea_mass[p.id] * SNAP_CELL_KKM2;
+            p.manpower_avail_k = levy_avail[p.id];
+            p.manpower_max_k = levy_max[p.id];
         }
     }
 
@@ -1387,6 +1839,7 @@ impl Campaign {
             blockade: 0.0,
             siege: 0.0,
             siege_by: None,
+            shipyard_cooldown: 0.0,
         });
         self.lanes_dirty = true;
         self.push_log(Some(pid), format!("{} opens the port of {name}.", self.polity_name(pid)));
@@ -1411,53 +1864,86 @@ impl Campaign {
         best.map(|(_, at, n)| (at, n))
     }
 
-    pub fn try_raise_army(&mut self, world: &ContinuumWorld, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
+    /// Validate raising an army near `(lat, lon)`: a friendly City or Port
+    /// within [`MUSTER_RADIUS_KM`], [`ARMY_COST`] gold and at least
+    /// [`MIN_ARMY_LEVY_K`] men in the muster site's [`LEVY_RADIUS_KM`] basin.
+    /// There is no army cap: manpower and gold are the limits.
+    pub fn can_raise_army(&self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<ArmyMuster, String> {
         let p = self.polities.get(pid).ok_or("No such polity")?;
         if !p.alive {
             return Err("Your realm has fallen".into());
         }
-        if self.armies.iter().filter(|a| a.owner == pid).count() >= MAX_ARMIES {
-            return Err(format!("Army cap reached ({MAX_ARMIES})"));
+        let (at, site) = self
+            .muster_site(pid, lat, lon)
+            .ok_or_else(|| format!("Raise armies within {MUSTER_RADIUS_KM:.0} km of your City or Port"))?;
+        let at = world.nearest_land_near(at.0, at.1, self.era, 3).ok_or("No land to muster on")?;
+        let basin = self.basin_manpower(snap, pid, at.0, at.1, LEVY_RADIUS_KM);
+        if basin.available_k < MIN_ARMY_LEVY_K {
+            return Err(format!(
+                "Basin manpower too low at {site} ({:.1}k available; need {MIN_ARMY_LEVY_K:.0}k)",
+                basin.available_k
+            ));
         }
         if p.treasury < ARMY_COST {
             return Err(format!("Needs {ARMY_COST:.0} treasury (have {:.0})", p.treasury));
         }
-        let (at, site) = self
-            .muster_site(pid, lat, lon)
-            .ok_or_else(|| format!("Raise armies within {MUSTER_RADIUS_KM:.0} km of your City or Port"))?;
-        let (la, lo) = world.nearest_land_near(at.0, at.1, self.era, 3).ok_or("No land to muster on")?;
-        self.polities[pid].treasury -= ARMY_COST;
+        Ok(ArmyMuster {
+            site,
+            at,
+            basin,
+            men_k: basin.available_k.min(TARGET_ARMY_LEVY_K),
+            cost: ARMY_COST,
+        })
+    }
+
+    /// Raise a levy corps (up to [`TARGET_ARMY_LEVY_K`]) from the local basin.
+    pub fn try_raise_army(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
+        let m = self.can_raise_army(world, snap, pid, lat, lon)?;
+        let drawn = self.draw_basin_manpower(snap, pid, m.at.0, m.at.1, LEVY_RADIUS_KM, m.men_k);
+        if drawn < MIN_ARMY_LEVY_K * 0.95 {
+            return Err(format!("Basin manpower too low ({drawn:.1}k mustered; need {MIN_ARMY_LEVY_K:.0}k)"));
+        }
+        self.polities[pid].treasury -= m.cost;
         self.polities[pid].raised += 1;
         let n = self.polities[pid].raised;
         let id = self.next_id();
-        let name = format!("{} {}", ordinal(n), "Army");
+        let name = format!("{} Army", ordinal(n));
         self.armies.push(Army {
             id,
             owner: pid,
             name: name.clone(),
-            lat: la,
-            lon: lo,
-            strength: 70.0,
+            lat: m.at.0,
+            lon: m.at.1,
+            men_k: drawn,
+            legacy_strength: None,
             embarked: false,
             waypoints: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
             landing_penalty_days: 0.0,
+            reinforce_k_per_day: 0.0,
         });
-        self.push_log(Some(pid), format!("{} raises the {name} at {site}.", self.polity_name(pid)));
+        let left = (m.basin.available_k - drawn).max(0.0);
+        self.push_log(
+            Some(pid),
+            format!(
+                "{} raises the {name} at {}: {} men (basin {} left).",
+                self.polity_name(pid),
+                m.site,
+                fmt_men(drawn),
+                fmt_men(left)
+            ),
+        );
         Ok(id)
     }
 
-    pub fn try_build_fleet(&mut self, world: &ContinuumWorld, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
+    /// Validate launching a squadron near `(lat, lon)`: a friendly Port within
+    /// [`MUSTER_RADIUS_KM`] whose shipyard is idle and not heavily blockaded,
+    /// [`FLEET_COST`] gold and [`FLEET_CREW_K`] sailors in its coastal basin.
+    pub fn can_build_fleet(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<FleetLaunch, String> {
         let p = self.polities.get(pid).ok_or("No such polity")?;
         if !p.alive {
             return Err("Your realm has fallen".into());
-        }
-        if self.fleets.iter().filter(|f| f.owner == pid).count() >= MAX_FLEETS {
-            return Err(format!("Fleet cap reached ({MAX_FLEETS})"));
-        }
-        if p.treasury < FLEET_COST {
-            return Err(format!("Needs {FLEET_COST:.0} treasury (have {:.0})", p.treasury));
         }
         let port = self
             .ports
@@ -1465,17 +1951,60 @@ impl Campaign {
             .filter(|pt| pt.owner == pid)
             .map(|pt| {
                 (
-                    great_circle_km(lat, lon, pt.land_lat, pt.land_lon)
-                        .min(great_circle_km(lat, lon, pt.water_lat, pt.water_lon)),
+                    great_circle_km(lat, lon, pt.land_lat, pt.land_lon).min(great_circle_km(lat, lon, pt.water_lat, pt.water_lon)),
                     pt,
                 )
             })
             .filter(|(d, _)| *d <= MUSTER_RADIUS_KM)
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, pt)| (pt.water_lat, pt.water_lon, pt.name.clone()))
+            .map(|(_, pt)| pt)
             .ok_or_else(|| format!("Build fleets within {MUSTER_RADIUS_KM:.0} km of your Port"))?;
+        if port.blockade >= LAUNCH_MAX_BLOCKADE {
+            return Err(format!("{} is heavily blockaded ({:.0}%)", port.name, port.blockade * 100.0));
+        }
+        if port.shipyard_cooldown > 0.0 {
+            return Err(format!("Shipyard at {} busy ({:.0} d left)", port.name, port.shipyard_cooldown.ceil()));
+        }
+        let sailors = self.basin_manpower(snap, pid, port.land_lat, port.land_lon, SAILOR_RADIUS_KM);
+        if sailors.available_k < FLEET_CREW_K {
+            return Err(format!(
+                "Too few sailors near {} ({:.1}k available; need {FLEET_CREW_K:.0}k)",
+                port.name, sailors.available_k
+            ));
+        }
+        if p.treasury < FLEET_COST {
+            return Err(format!("Needs {FLEET_COST:.0} treasury (have {:.0})", p.treasury));
+        }
+        Ok(FleetLaunch {
+            port_id: port.id,
+            port: port.name.clone(),
+            water: (port.water_lat, port.water_lon),
+            sailors,
+            cost: FLEET_COST,
+        })
+    }
+
+    /// Launch a squadron: drafts [`FLEET_CREW_K`] coastal sailors and occupies
+    /// the port's slipways for [`shipyard_days`].
+    pub fn try_build_fleet(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
         let _ = world;
-        self.polities[pid].treasury -= FLEET_COST;
+        let l = self.can_build_fleet(snap, pid, lat, lon)?;
+        let (pl, po) = {
+            let pt = self.ports.iter().find(|pt| pt.id == l.port_id).ok_or("No such port")?;
+            (pt.land_lat, pt.land_lon)
+        };
+        let crew = FLEET_CREW_K * FLEET_LAUNCH_STRENGTH / 100.0;
+        let drawn = self.draw_basin_manpower(snap, pid, pl, po, SAILOR_RADIUS_KM, FLEET_CREW_K);
+        if drawn < crew {
+            return Err(format!("Too few sailors ({drawn:.1}k mustered)"));
+        }
+        // Sailors beyond the launch crew stay aboard as the refit reserve.
+        let strength = (FLEET_LAUNCH_STRENGTH * drawn / crew).min(100.0);
+        let era = self.era;
+        if let Some(pt) = self.ports.iter_mut().find(|pt| pt.id == l.port_id) {
+            pt.shipyard_cooldown = shipyard_days(era);
+        }
+        self.polities[pid].treasury -= l.cost;
         self.polities[pid].launched += 1;
         let n = self.polities[pid].launched;
         let id = self.next_id();
@@ -1484,15 +2013,151 @@ impl Campaign {
             id,
             owner: pid,
             name: name.clone(),
-            lat: port.0,
-            lon: port.1,
-            strength: 75.0,
+            lat: l.water.0,
+            lon: l.water.1,
+            strength,
             waypoints: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
         });
-        self.push_log(Some(pid), format!("{} launches the {name} at {}.", self.polity_name(pid), port.2));
+        self.push_log(
+            Some(pid),
+            format!("{} launches the {name} at {} ({} sailors).", self.polity_name(pid), l.port, fmt_men(drawn)),
+        );
         Ok(id)
+    }
+
+    /// Men that would return home if army `id` disbanded now (`Err` if it can't).
+    pub fn disband_army_preview(&self, snap: &FieldSnapshot, id: u32) -> Result<f32, String> {
+        let a = self.army(id).ok_or("No such army")?;
+        if a.in_combat {
+            return Err("Cannot disband while in combat".into());
+        }
+        if a.embarked {
+            return Err("Land the army before disbanding it".into());
+        }
+        let local = snap.sample_land(a.lat, a.lon)[a.owner.min(MAX_POLITIES - 1)];
+        Ok(if local >= STRAINED_LEVEL { DISBAND_RETURN_FRAC * a.men_k } else { 0.0 })
+    }
+
+    /// Demobilize an army. On friendly land 80% of its men go home to the local
+    /// basin (which absorbs up to its deficit); behind enemy lines they scatter.
+    /// Returns the men sent home.
+    pub fn disband_army(&mut self, snap: &FieldSnapshot, id: u32) -> Result<f32, String> {
+        let going_home = self.disband_army_preview(snap, id)?;
+        let idx = self.armies.iter().position(|a| a.id == id).ok_or("No such army")?;
+        let a = self.armies.remove(idx);
+        self.return_basin_manpower(snap, a.owner, a.lat, a.lon, LEVY_RADIUS_KM, going_home);
+        self.polities[a.owner].disbanded += 1;
+        let pn = self.polity_name(a.owner).to_string();
+        let txt = if going_home > 0.0 {
+            format!("{pn} disbands the {}: {} men return home.", a.name, fmt_men(going_home))
+        } else {
+            format!("{pn} disbands the {} behind enemy lines; its {} men scatter.", a.name, fmt_men(a.men_k))
+        };
+        self.push_log(Some(a.owner), txt);
+        Ok(going_home)
+    }
+
+    /// `(port name, sailors returning)` if fleet `id` were decommissioned now.
+    pub fn disband_fleet_preview(&self, id: u32) -> Result<(Option<String>, f32), String> {
+        let f = self.fleet(id).ok_or("No such fleet")?;
+        if f.in_combat {
+            return Err("Cannot decommission while engaged".into());
+        }
+        let home = self
+            .ports
+            .iter()
+            .filter(|p| p.owner == f.owner)
+            .map(|p| (p, great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon)))
+            .filter(|(_, d)| *d <= FLEET_REFIT_KM)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(match home {
+            Some((p, _)) => (Some(p.name.clone()), DISBAND_RETURN_FRAC * f.crew_k()),
+            None => (None, 0.0),
+        })
+    }
+
+    /// Decommission a fleet: upkeep stops at once; within [`FLEET_REFIT_KM`]
+    /// of a friendly Port 80% of its sailors return to that coastal basin.
+    /// Returns the sailors sent home.
+    pub fn disband_fleet(&mut self, snap: &FieldSnapshot, id: u32) -> Result<f32, String> {
+        let (port, going_home) = self.disband_fleet_preview(id)?;
+        let idx = self.fleets.iter().position(|f| f.id == id).ok_or("No such fleet")?;
+        let f = self.fleets.remove(idx);
+        if let Some(pn) = &port {
+            if let Some((pl, po)) = self.ports.iter().find(|p| &p.name == pn && p.owner == f.owner).map(|p| (p.land_lat, p.land_lon)) {
+                self.return_basin_manpower(snap, f.owner, pl, po, SAILOR_RADIUS_KM, going_home);
+            }
+        }
+        self.polities[f.owner].disbanded += 1;
+        let owner = self.polity_name(f.owner).to_string();
+        let txt = match port {
+            Some(pn) => format!("{owner} decommissions the {} at {pn}: {} sailors return home.", f.name, fmt_men(going_home)),
+            None => format!("{owner} scuttles the {} far from port.", f.name),
+        };
+        self.push_log(Some(f.owner), txt);
+        Ok(going_home)
+    }
+
+    /// Friendly, landed armies within [`MERGE_RADIUS_KM`] that `id` can merge with.
+    pub fn merge_candidates(&self, id: u32) -> Vec<u32> {
+        let Some(a) = self.army(id) else { return Vec::new() };
+        if a.embarked {
+            return Vec::new();
+        }
+        self.armies
+            .iter()
+            .filter(|b| b.id != id && b.owner == a.owner && !b.embarked)
+            .filter(|b| great_circle_km(a.lat, a.lon, b.lat, b.lon) <= MERGE_RADIUS_KM)
+            .map(|b| b.id)
+            .collect()
+    }
+
+    /// Fold army `other` into army `into` (up to [`MAX_CORPS_MEN_K`]; any
+    /// excess stays with `other`). Returns the men in `into` afterwards.
+    pub fn merge_army(&mut self, into: u32, other: u32) -> Result<f32, String> {
+        if into == other {
+            return Err("Pick a different army to merge with".into());
+        }
+        let a = self.army(into).ok_or("No such army")?;
+        let b = self.army(other).ok_or("No such army to merge")?;
+        if a.owner != b.owner {
+            return Err("Only your own armies can merge".into());
+        }
+        if a.embarked || b.embarked {
+            return Err("Armies merge on land, not at sea".into());
+        }
+        let d = great_circle_km(a.lat, a.lon, b.lat, b.lon);
+        if d > MERGE_RADIUS_KM {
+            return Err(format!("{} is {d:.0} km away (merge within {MERGE_RADIUS_KM:.0} km)", b.name));
+        }
+        if a.men_k >= MAX_CORPS_MEN_K - 0.05 {
+            return Err(format!("{} is already at full corps strength ({MAX_CORPS_MEN_K:.0}k)", a.name));
+        }
+        let (owner, a_name, b_name) = (a.owner, a.name.clone(), b.name.clone());
+        let total = a.men_k + b.men_k;
+        let kept = total.min(MAX_CORPS_MEN_K);
+        let rest = total - kept;
+        if let Some(x) = self.armies.iter_mut().find(|x| x.id == into) {
+            x.men_k = kept;
+        }
+        if rest > ARMY_DISSOLVE_K {
+            if let Some(x) = self.armies.iter_mut().find(|x| x.id == other) {
+                x.men_k = rest;
+            }
+        } else {
+            self.armies.retain(|x| x.id != other);
+        }
+        self.polities[owner].merged += 1;
+        let pn = self.polity_name(owner).to_string();
+        let txt = if rest > ARMY_DISSOLVE_K {
+            format!("{pn} transfers men from the {b_name} into the {a_name} ({}; {} remain).", fmt_men(kept), fmt_men(rest))
+        } else {
+            format!("{pn} merges the {b_name} into the {a_name} ({}).", fmt_men(kept))
+        };
+        self.push_log(Some(owner), txt);
+        Ok(kept)
     }
 
     /// March (or ship) an army to `(lat, lon)` by the fastest land or amphibious route.
@@ -1547,6 +2212,12 @@ impl Campaign {
         self.resolve_combat(world, snapshot, dt, pulse_now);
         self.resolve_captures(snapshot, dt);
         self.economy(dt);
+        self.regrow_manpower(dt);
+        for p in &mut self.ports {
+            if !p.shipyard_halted() {
+                p.shipyard_cooldown = (p.shipyard_cooldown - dt).max(0.0);
+            }
+        }
         self.run_ai(world, snapshot, dt);
         for p in &mut self.pulses {
             p.age += dt;
@@ -1656,30 +2327,81 @@ impl Campaign {
             let level = snap.sample_sea(f.lat, f.lon)[o] + port_reach(f.owner, f.lat, f.lon);
             f.supply = SupplyStatus::from_level(level);
         }
-        // Reinforcement and attrition.
+        // Attrition (disease, hunger, desertion) and unpaid desertion.
         let treasury: Vec<f32> = self.polities.iter().map(|p| p.treasury).collect();
-        for a in &mut self.armies {
+        let mut dead = vec![0.0f32; self.polities.len()];
+        let mut army_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new(); // (army idx, owner, lat, lon, want)
+        for (k, a) in self.armies.iter_mut().enumerate() {
+            a.reinforce_k_per_day = 0.0;
             let paid = treasury.get(a.owner).copied().unwrap_or(0.0) > 0.0;
-            match a.supply {
-                SupplyStatus::Supplied(_) if paid && !a.in_combat && !a.embarked => {
-                    a.strength = (a.strength + 1.6 * dt).min(100.0);
+            let lost = match a.supply {
+                SupplyStatus::Supplied(_) => {
+                    if paid && !a.in_combat && !a.embarked && a.men_k < TARGET_ARMY_LEVY_K {
+                        let want = (REINFORCE_K_PER_DAY * dt).min(TARGET_ARMY_LEVY_K - a.men_k);
+                        army_drafts.push((k, a.owner, a.lat, a.lon, want));
+                    }
+                    0.0
                 }
-                SupplyStatus::Supplied(_) => {}
-                SupplyStatus::Strained(_) => a.strength -= 0.3 * dt,
-                SupplyStatus::CutOff => a.strength -= 2.5 * dt,
+                SupplyStatus::Strained(_) => 0.003 * a.men_k * dt,
+                SupplyStatus::CutOff => (0.025 * a.men_k + 0.2) * dt,
+            };
+            let lost = lost.min(a.men_k);
+            a.men_k -= lost;
+            if let Some(d) = dead.get_mut(a.owner) {
+                *d += lost;
             }
             if !paid {
-                a.strength -= 0.5 * dt;
+                a.men_k -= 0.005 * a.men_k * dt;
             }
         }
-        for f in &mut self.fleets {
-            let paid = treasury.get(f.owner).copied().unwrap_or(0.0) > 0.0;
-            match f.supply {
-                SupplyStatus::Supplied(_) if paid && !f.in_combat => f.strength = (f.strength + 1.2 * dt).min(100.0),
-                SupplyStatus::Supplied(_) => {}
-                SupplyStatus::Strained(_) => f.strength -= 0.2 * dt,
-                SupplyStatus::CutOff => f.strength -= 1.5 * dt,
+        // Replacements are real levies drawn from the basin around the army: a
+        // strained basin yields recruits slowly and a bled-dry one stalls
+        // reinforcement until the army pulls back or the population recovers.
+        for (k, owner, lat, lon, want) in army_drafts {
+            let health = self.basin_manpower(snap, owner, lat, lon, LEVY_RADIUS_KM).avg_health;
+            let got = self.draw_basin_manpower(snap, owner, lat, lon, LEVY_RADIUS_KM, want * health);
+            if let Some(a) = self.armies.get_mut(k) {
+                a.men_k += got;
+                a.reinforce_k_per_day = got / dt.max(1e-4);
             }
+        }
+        let refit_ports: Vec<(usize, f32, f32, f32, f32)> =
+            self.ports.iter().map(|p| (p.owner, p.water_lat, p.water_lon, p.land_lat, p.land_lon)).collect();
+        let mut fleet_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new(); // (fleet idx, owner, port lat, lon, hull pts)
+        for (k, f) in self.fleets.iter_mut().enumerate() {
+            let paid = treasury.get(f.owner).copied().unwrap_or(0.0) > 0.0;
+            let lost = match f.supply {
+                SupplyStatus::Supplied(_) => {
+                    // Refits need a friendly dockyard and fresh coastal sailors.
+                    let dock = refit_ports
+                        .iter()
+                        .filter(|p| p.0 == f.owner)
+                        .map(|p| (great_circle_km(f.lat, f.lon, p.1, p.2), p.3, p.4))
+                        .filter(|p| p.0 <= FLEET_REFIT_KM)
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    if let (true, false, true, Some((_, pl, po))) = (paid, f.in_combat, f.strength < 100.0, dock) {
+                        fleet_drafts.push((k, f.owner, pl, po, (1.2 * dt).min(100.0 - f.strength)));
+                    }
+                    0.0
+                }
+                SupplyStatus::Strained(_) => 0.2 * dt,
+                SupplyStatus::CutOff => 1.5 * dt,
+            };
+            let lost = lost.min(f.strength.max(0.0));
+            f.strength -= lost;
+            if let Some(d) = dead.get_mut(f.owner) {
+                *d += FLEET_CREW_K * lost / 100.0;
+            }
+        }
+        for (k, owner, pl, po, pts) in fleet_drafts {
+            let want = FLEET_CREW_K * pts / 100.0;
+            let got = self.draw_basin_manpower(snap, owner, pl, po, SAILOR_RADIUS_KM, want);
+            if let Some(f) = self.fleets.get_mut(k) {
+                f.strength = (f.strength + 100.0 * got / FLEET_CREW_K).min(100.0);
+            }
+        }
+        for (p, d) in self.polities.iter_mut().zip(dead) {
+            p.casualties_k += d;
         }
     }
 
@@ -1731,8 +2453,10 @@ impl Campaign {
                 }
                 army_fight[i] = true;
                 army_fight[j] = true;
-                army_dmg[j] += 0.09 * a.strength * a.supply.combat_mult() / defense[j] * dt;
-                army_dmg[i] += 0.09 * b.strength * b.supply.combat_mult() / defense[i] * dt;
+                // Losses (k men / day) scale with the enemy's men and supply,
+                // divided by the defender's terrain and home-ground bonus.
+                army_dmg[j] += 0.09 * a.men_k * a.supply.combat_mult() / defense[j] * dt;
+                army_dmg[i] += 0.09 * b.men_k * b.supply.combat_mult() / defense[i] * dt;
                 if pulse_now {
                     pulses.push(mid(a.lat, a.lon, b.lat, b.lon, false));
                 }
@@ -1767,21 +2491,45 @@ impl Campaign {
                 }
                 fleet_fight[fi] = true;
                 army_fight[ai] = true;
-                army_dmg[ai] += 0.35 * f.strength * f.supply.combat_mult() * dt;
-                fleet_dmg[fi] += 0.02 * a.strength * dt;
+                // A full squadron sinks ~35% of a standard 25k convoy per day.
+                army_dmg[ai] += 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * dt;
+                fleet_dmg[fi] += 0.08 * a.men_k * dt;
                 if pulse_now {
                     pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
                 }
             }
         }
 
+        let mut dead = vec![0.0f32; self.polities.len()];
         for (i, a) in self.armies.iter_mut().enumerate() {
             a.in_combat = army_fight[i];
-            a.strength -= army_dmg[i];
+            let lost = army_dmg[i].min(a.men_k.max(0.0));
+            a.men_k -= army_dmg[i];
+            if let Some(d) = dead.get_mut(a.owner) {
+                *d += lost;
+            }
         }
         for (i, f) in self.fleets.iter_mut().enumerate() {
             f.in_combat = fleet_fight[i];
+            let lost = fleet_dmg[i].min(f.strength.max(0.0));
             f.strength -= fleet_dmg[i];
+            if let Some(d) = dead.get_mut(f.owner) {
+                *d += FLEET_CREW_K * lost / 100.0;
+            }
+        }
+        // Survivors of a dissolving army or a sinking squadron are lost too.
+        for a in self.armies.iter().filter(|a| a.men_k <= ARMY_DISSOLVE_K) {
+            if let Some(d) = dead.get_mut(a.owner) {
+                *d += a.men_k.max(0.0);
+            }
+        }
+        for f in self.fleets.iter().filter(|f| f.strength <= 1.0) {
+            if let Some(d) = dead.get_mut(f.owner) {
+                *d += f.crew_k();
+            }
+        }
+        for (p, d) in self.polities.iter_mut().zip(dead) {
+            p.casualties_k += d;
         }
         self.pulses.extend(pulses);
 
@@ -1789,12 +2537,12 @@ impl Campaign {
         let dead_armies: Vec<(usize, String, bool)> = self
             .armies
             .iter()
-            .filter(|a| a.strength <= 1.0)
+            .filter(|a| a.men_k <= ARMY_DISSOLVE_K)
             .map(|a| (a.owner, a.name.clone(), a.embarked))
             .collect();
         let dead_fleets: Vec<(usize, String)> =
             self.fleets.iter().filter(|f| f.strength <= 1.0).map(|f| (f.owner, f.name.clone())).collect();
-        self.armies.retain(|a| a.strength > 1.0);
+        self.armies.retain(|a| a.men_k > ARMY_DISSOLVE_K);
         self.fleets.retain(|f| f.strength > 1.0);
         for (o, n, at_sea) in dead_armies {
             let pn = self.polity_name(o).to_string();
@@ -1830,7 +2578,7 @@ impl Campaign {
                 }
                 return None;
             }
-            attackers.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+            attackers.sort_by(|a, b| b.men_k.total_cmp(&a.men_k));
             let att = attackers[0].owner;
             if *siege_by != Some(att) {
                 *siege_by = Some(att);
@@ -1928,13 +2676,17 @@ impl Campaign {
             }
             let pid = p.id;
             let mut upkeep = 0.0;
+            let (mut soldiers, mut sailors) = (0.0, 0.0);
             for a in self.armies.iter().filter(|a| a.owner == pid) {
-                upkeep += 0.10 + 0.0006 * a.strength;
-                if matches!(a.supply, SupplyStatus::Supplied(_)) && a.strength < 100.0 && !a.in_combat && !a.embarked {
-                    upkeep += 0.25; // reinforcements
-                }
+                upkeep += a.upkeep() + REINFORCE_GOLD_PER_K * a.reinforce_k_per_day;
+                soldiers += a.men_k;
             }
-            upkeep += 0.15 * self.fleets.iter().filter(|f| f.owner == pid).count() as f32;
+            for f in self.fleets.iter().filter(|f| f.owner == pid) {
+                upkeep += f.upkeep();
+                sailors += f.crew_k();
+            }
+            p.soldiers_in_arms_k = soldiers;
+            p.sailors_at_sea_k = sailors;
             upkeep += self.cities.iter().filter(|c| c.owner == pid).map(|c| 0.02 * c.size).sum::<f32>();
             upkeep += 0.05 * self.ports.iter().filter(|q| q.owner == pid).count() as f32;
             p.upkeep = upkeep;
@@ -1987,7 +2739,7 @@ impl Campaign {
                 .map(|a| {
                     let d = great_circle_km(cl, co, a.lat, a.lon);
                     if d < 450.0 {
-                        a.strength / 100.0 * (1.0 - d / 450.0)
+                        a.men_k / TARGET_ARMY_LEVY_K * (1.0 - d / 450.0)
                     } else {
                         0.0
                     }
@@ -2003,31 +2755,52 @@ impl Campaign {
         let my_ports: Vec<(f32, f32)> =
             self.ports.iter().filter(|p| p.owner == pid).map(|p| (p.land_lat, p.land_lon)).collect();
         let treasury = self.polities[pid].treasury;
+        let net = self.polities[pid].net_income;
         let reserve = if threats.is_empty() { 25.0 } else { 5.0 };
-        let army_cap = (2 + my_cities.len() / 3).min(MAX_ARMIES);
+
+        // ---- 0. Housekeeping: fold battered remnants, shed units when broke ----
+        if self.ai_merge_remnants(pid) {
+            return self.ai_fleet_order(world, pid);
+        }
+        if treasury < 15.0 && net < -0.2 && threats.is_empty() && self.ai_disband_one(snap, pid) {
+            return self.ai_fleet_order(world, pid);
+        }
 
         // ---- 1. Build ----
+        // No hard caps: armies need fiscal headroom and a healthy recruitment
+        // basin; fleets need surplus (or a lane to escort) and a free, open shipyard.
         let roll = self.rand();
-        if my_armies < army_cap && treasury > ARMY_COST + reserve && (!threats.is_empty() || roll < 0.45) {
-            let at = threats
-                .first()
-                .map(|t| (t.0, t.1))
-                .or_else(|| self.cities.iter().find(|c| c.owner == pid && c.is_capital).map(|c| (c.lat, c.lon)))
-                .or_else(|| my_cities.first().map(|c| (c.1, c.2)));
-            if let Some((la, lo)) = at {
-                let _ = self.try_raise_army(world, pid, la, lo);
+        let existential = !threats.is_empty() && my_armies == 0;
+        let want_army = treasury > ARMY_COST + reserve && (net >= 0.35 || existential) && (!threats.is_empty() || roll < 0.45);
+        let lane_trouble = self.lanes.iter().any(|l| l.owner == pid && l.throughput < 0.75);
+        let trade = self.polities[pid].trade_income;
+        // Escort duty: a trading realm keeps at least one squadron, and more
+        // while its lanes are being choked.
+        let escort = (my_fleets == 0 && trade > 0.4) || (lane_trouble && my_fleets < my_ports.len());
+        let fleet_funds = treasury > FLEET_COST + 0.4 * reserve;
+        let want_fleet = !my_ports.is_empty() && (net > 0.8 || (escort && net > 0.1)) && roll < 0.65;
+        let mut built = false;
+        // An unescorted merchant marine comes first (unless the realm has no
+        // army left to face a threat): save up for it.
+        let fleet_first = escort && want_fleet && !existential && (my_armies > 0 || threats.is_empty());
+        if fleet_first && fleet_funds {
+            if let Some((la, lo)) = self.ai_launch_port(snap, pid) {
+                built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
             }
-        } else if !my_ports.is_empty() && my_fleets < my_ports.len().min(3) && treasury > FLEET_COST + reserve && roll < 0.65 {
-            // Prefer the port whose lanes are least secure.
-            let port = self
-                .ports
-                .iter()
-                .filter(|p| p.owner == pid)
-                .max_by(|a, b| a.blockade.total_cmp(&b.blockade))
-                .map(|p| (p.land_lat, p.land_lon));
-            if let Some((la, lo)) = port {
-                let _ = self.try_build_fleet(world, pid, la, lo);
+        }
+        let want_army = want_army && !(fleet_first && !built && self.ai_launch_port(snap, pid).is_some());
+        if !built && want_army {
+            if let Some((la, lo)) = self.ai_muster_site(world, snap, pid, threats.first().map(|t| (t.0, t.1))) {
+                built = self.try_raise_army(world, snap, pid, la, lo).is_ok();
             }
+        }
+        if !built && want_fleet && fleet_funds && !fleet_first {
+            if let Some((la, lo)) = self.ai_launch_port(snap, pid) {
+                built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
+            }
+        }
+        if built || (fleet_first && !fleet_funds) {
+            // Done for this turn (or saving up for an escort squadron).
         } else if treasury > CITY_COST + reserve && my_cities.len() < 12 && roll < 0.85 {
             if let Some((la, lo)) = self.ai_city_site(world, snap, pid, &my_cities) {
                 let _ = self.found_city(world, snap, pid, la, lo);
@@ -2043,7 +2816,7 @@ impl Campaign {
             .armies
             .iter()
             .filter(|a| a.owner == pid && a.waypoints.is_empty() && !a.in_combat && a.landing_penalty_days <= 0.0)
-            .map(|a| (a.id, a.lat, a.lon, a.strength))
+            .map(|a| (a.id, a.lat, a.lon, a.men_k))
             .collect();
         if let Some(threat) = threats.first().copied() {
             let covered = self
@@ -2061,7 +2834,7 @@ impl Campaign {
             }
         }
         if let Some(&(id, al, ao, st)) = idle.iter().max_by(|a, b| a.3.total_cmp(&b.3)) {
-            if st >= 60.0 && self.sim_days >= AI_CALM_DAYS as f64 {
+            if st >= 0.6 * TARGET_ARMY_LEVY_K && self.sim_days >= AI_CALM_DAYS as f64 {
                 // Push a contested marchland or raid a weakly held site; strongly
                 // held heartlands are left alone unless they lie in our marches.
                 let mut best: Option<(f32, f32, f32)> = None;
@@ -2089,9 +2862,9 @@ impl Campaign {
                         .armies
                         .iter()
                         .filter(|a| a.owner == owner && great_circle_km(a.lat, a.lon, sl, so) < 250.0)
-                        .map(|a| a.strength / 100.0)
+                        .map(|a| a.men_k / TARGET_ARMY_LEVY_K)
                         .sum();
-                    if guard > 0.8 * st / 100.0 {
+                    if guard > 0.8 * st / TARGET_ARMY_LEVY_K {
                         continue;
                     }
                     let score = d / 600.0 + 1.6 * guard + 1.2 * hold + cap - 0.4 * self.rand();
@@ -2114,14 +2887,127 @@ impl Campaign {
         self.ai_fleet_order(world, pid);
     }
 
+    /// Merge one battered (< 6k) remnant into a nearby friendly army.
+    fn ai_merge_remnants(&mut self, pid: usize) -> bool {
+        let remnant = self
+            .armies
+            .iter()
+            .filter(|a| a.owner == pid && !a.embarked && !a.in_combat && a.men_k < 6.0)
+            .map(|a| a.id)
+            .find_map(|id| {
+                let partner = self
+                    .merge_candidates(id)
+                    .into_iter()
+                    .filter_map(|o| self.army(o).map(|b| (o, b.men_k)))
+                    .filter(|&(_, m)| m < MAX_CORPS_MEN_K - 0.5)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))?;
+                Some((partner.0, id))
+            });
+        match remnant {
+            Some((into, other)) => self.merge_army(into, other).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Broke and unthreatened: demobilize the weakest idle army on friendly
+    /// land (keeping at least one), else decommission the weakest docked fleet.
+    fn ai_disband_one(&mut self, snap: &FieldSnapshot, pid: usize) -> bool {
+        let armies = self.armies.iter().filter(|a| a.owner == pid).count();
+        if armies > 1 {
+            let weakest = self
+                .armies
+                .iter()
+                .filter(|a| a.owner == pid && a.waypoints.is_empty())
+                .filter(|a| self.disband_army_preview(snap, a.id).is_ok_and(|k| k > 0.0))
+                .min_by(|a, b| a.men_k.total_cmp(&b.men_k))
+                .map(|a| a.id);
+            if let Some(id) = weakest {
+                return self.disband_army(snap, id).is_ok();
+            }
+        }
+        let fleet = self
+            .fleets
+            .iter()
+            .filter(|f| f.owner == pid)
+            .filter(|f| self.disband_fleet_preview(f.id).is_ok_and(|(port, _)| port.is_some()))
+            .min_by(|a, b| a.strength.total_cmp(&b.strength))
+            .map(|f| f.id);
+        match fleet {
+            Some(id) => self.disband_fleet(snap, id).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Friendly City / Port with the deepest recruitment basin (>= 14k men, or
+    /// >= 9k when answering a threat, where nearness to the threat also counts).
+    fn ai_muster_site(&self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, threat: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        let need = if threat.is_some() { 9.0 } else { 14.0 };
+        let sites = self
+            .cities
+            .iter()
+            .filter(|c| c.owner == pid)
+            .map(|c| (c.lat, c.lon))
+            .chain(self.ports.iter().filter(|p| p.owner == pid).map(|p| (p.land_lat, p.land_lon)));
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for (la, lo) in sites {
+            let Some(at) = world.nearest_land_near(la, lo, self.era, 3) else { continue };
+            let b = self.basin_manpower(snap, pid, at.0, at.1, LEVY_RADIUS_KM);
+            if b.available_k < need {
+                continue;
+            }
+            let near = threat.map_or(0.0, |(tl, to)| great_circle_km(la, lo, tl, to) / 40.0);
+            let score = b.available_k.min(60.0) - near;
+            if best.map_or(true, |x| score > x.0) {
+                best = Some((score, (la, lo)));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// A Port that can safely launch a squadron now: idle shipyard, lightly
+    /// blockaded, >= 4k coastal sailors, and no superior enemy squadron
+    /// waiting off the harbour mouth. Prefers ports whose lanes need escorts.
+    fn ai_launch_port(&self, snap: &FieldSnapshot, pid: usize) -> Option<(f32, f32)> {
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for p in self.ports.iter().filter(|p| p.owner == pid) {
+            if p.shipyard_cooldown > 0.0 || p.blockade >= 0.40 {
+                continue;
+            }
+            let hostile: f32 = self
+                .fleets
+                .iter()
+                .filter(|f| f.owner != pid && great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon) < 220.0)
+                .map(|f| f.strength)
+                .sum();
+            if hostile > 1.2 * FLEET_LAUNCH_STRENGTH {
+                continue;
+            }
+            let sailors = self.basin_manpower(snap, pid, p.land_lat, p.land_lon, SAILOR_RADIUS_KM);
+            if sailors.available_k < FLEET_CREW_K {
+                continue;
+            }
+            let lane_need: f32 = self
+                .lanes
+                .iter()
+                .filter(|l| l.owner == pid && (l.from_port_id == p.id || l.to_port_id == p.id))
+                .map(|l| 1.0 - l.throughput)
+                .fold(0.0, f32::max);
+            let score = lane_need + p.blockade + 0.005 * sailors.available_k.min(40.0) - hostile / 400.0;
+            if best.map_or(true, |b| score > b.0) {
+                best = Some((score, (p.land_lat, p.land_lon)));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     fn ai_fleet_order(&mut self, world: &ContinuumWorld, pid: usize) {
-        let idle: Vec<(u32, f32, f32)> = self
+        let idle: Vec<(u32, f32, f32, f32)> = self
             .fleets
             .iter()
             .filter(|f| f.owner == pid && f.waypoints.is_empty() && !f.in_combat)
-            .map(|f| (f.id, f.lat, f.lon))
+            .map(|f| (f.id, f.lat, f.lon, f.strength))
             .collect();
-        let Some(&(id, fl, fo)) = idle.first() else { return };
+        let Some(&(id, fl, fo, fs)) = idle.first() else { return };
         // a) Protect our most threatened lane.
         let own = self
             .lanes
@@ -2139,7 +3025,8 @@ impl Campaign {
         let prey = self
             .fleets
             .iter()
-            .filter(|f| f.owner != pid)
+            // Only hunt squadrons we can plausibly beat.
+            .filter(|f| f.owner != pid && f.strength <= 1.2 * fs)
             .map(|f| (f.lat, f.lon, great_circle_km(fl, fo, f.lat, f.lon)))
             .chain(
                 self.armies
@@ -2251,6 +3138,18 @@ fn bearing(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
     y.atan2(x)
 }
 
+/// Compact troop count: `25k`, `8.5k`, `850`.
+pub fn fmt_men(k: f32) -> String {
+    let k = k.max(0.0);
+    if k >= 9.95 {
+        format!("{k:.0}k")
+    } else if k >= 0.995 {
+        format!("{k:.1}k")
+    } else {
+        format!("{:.0}", k * 1000.0)
+    }
+}
+
 fn ordinal(n: u32) -> String {
     let suffix = match (n % 10, n % 100) {
         (1, 11) | (2, 12) | (3, 13) => "th",
@@ -2284,11 +3183,15 @@ fn build_snap_cells(world: &ContinuumWorld) -> Vec<SnapCell> {
                 }
             }
             let n = (bx * by) as f32;
+            let area = lat.cos().max(0.0);
+            let land_frac = land as f32 / n;
+            let arability = if land > 0 { ar / land as f32 } else { 0.0 };
             out[cy * SNAP_W + cx] = SnapCell {
-                area: lat.cos().max(0.0),
-                land_frac: land as f32 / n,
+                area,
+                land_frac,
                 sea_frac: sea as f32 / n,
-                arability: if land > 0 { ar / land as f32 } else { 0.0 },
+                arability,
+                levy_k: area * land_frac * arability * LEVY_DENSITY,
             };
         }
     }
@@ -2464,11 +3367,12 @@ mod tests {
         let id = a.id;
         a.lat = 24.0_f32.to_radians();
         a.lon = 12.0_f32.to_radians();
-        let before = a.strength;
+        let before = a.men_k;
         c.tick(1.0, w, &snap);
         let a = c.army(id).unwrap();
         assert_eq!(a.supply, SupplyStatus::CutOff);
-        assert!(a.strength < before - 1.0);
+        assert!(a.men_k < before - 0.25, "{} -> {}", before, a.men_k);
+        assert!(c.polities[0].casualties_k > 0.25);
         // Armies at home are supplied.
         let home = c.armies.iter().find(|a| a.owner == 0 && a.id != id).unwrap();
         assert!(matches!(home.supply, SupplyStatus::Supplied(_)), "{:?}", home.supply);
@@ -2511,7 +3415,8 @@ mod tests {
         let (fid, aid) = (c.armies[fr].id, c.armies[at].id);
         c.tick(1.0, w, &snap);
         assert!(c.army(fid).unwrap().in_combat && c.army(aid).unwrap().in_combat);
-        assert!(c.army(fid).unwrap().strength < 100.0 && c.army(aid).unwrap().strength < 100.0);
+        assert!(c.army(fid).unwrap().men_k < TARGET_ARMY_LEVY_K && c.army(aid).unwrap().men_k < TARGET_ARMY_LEVY_K);
+        assert!(c.polities[0].casualties_k > 0.5 && c.polities[2].casualties_k > 0.5);
 
         // An embarked convoy next to an enemy fleet is mauled.
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
@@ -2523,8 +3428,8 @@ mod tests {
         a.waypoints.clear();
         let id = a.id;
         c.tick(1.0, w, &snap);
-        let hit = c.army(id).map_or(0.0, |a| a.strength);
-        assert!(hit < 75.0, "convoy strength {hit}");
+        let hit = c.army(id).map_or(0.0, |a| a.men_k);
+        assert!(hit < 0.75 * TARGET_ARMY_LEVY_K, "convoy men {hit}k");
     }
 
     #[test]
@@ -2553,12 +3458,12 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
         // Armies muster at cities; fleets at ports.
         let paris = c.cities.iter().find(|x| x.name == "Paris").unwrap().clone();
-        assert!(c.try_raise_army(w, 0, paris.lat, paris.lon).is_ok());
+        assert!(c.try_raise_army(w, &snap, 0, paris.lat, paris.lon).is_ok());
         let (la, lo) = p(46.0, 2.0);
-        assert!(c.try_raise_army(w, 0, la, lo).is_err());
+        assert!(c.try_raise_army(w, &snap, 0, la, lo).is_err());
         let marseille = c.ports.iter().find(|x| x.name == "Marseille").unwrap().clone();
         c.polities[0].treasury = 500.0;
-        let fid = c.try_build_fleet(w, 0, marseille.land_lat, marseille.land_lon).unwrap();
+        let fid = c.try_build_fleet(w, &snap, 0, marseille.land_lat, marseille.land_lon).unwrap();
         let f = c.fleet(fid).unwrap();
         assert!(w.is_navigable_water(f.lat, f.lon, c.era));
     }
@@ -2625,5 +3530,295 @@ mod tests {
         let marseille = c.ports.iter().find(|p| p.name == "Marseille").unwrap().clone();
         c.order_army(w, aid, marseille.land_lat, marseille.land_lon)
             .expect("Army on captured Malta should embark back to mainland");
+    }
+
+
+    /// A snapshot where polity `pid` holds every land and sea cell outright.
+    fn sole_owner_snapshot(pid: usize) -> FieldSnapshot {
+        let mut s = FieldSnapshot::new();
+        for cell in s.land.iter_mut().chain(s.sea.iter_mut()) {
+            cell[pid] = 1.2;
+        }
+        s
+    }
+
+    fn city(c: &Campaign, name: &str) -> City {
+        c.cities.iter().find(|x| x.name == name).unwrap().clone()
+    }
+
+    #[test]
+    fn levy_basins_follow_fertility_and_cities() {
+        let w = world();
+        let c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let fake = fake_snapshot(&c);
+        for name in ["Paris", "Vienna", "Madrid"] {
+            let ci = city(&c, name);
+            let b = c.basin_manpower(&fake, ci.owner, ci.lat, ci.lon, LEVY_RADIUS_KM);
+            println!("{name}: {:.1}k / {:.1}k", b.available_k, b.max_k);
+            assert!((30.0..=95.0).contains(&b.available_k), "{name} basin {:.1}k", b.available_k);
+            assert_eq!(b.available_k, b.max_k, "fresh basin is fully healthy");
+            assert!((b.avg_health - 1.0).abs() < 1e-6);
+        }
+        // Even holding every cell outright, a desert-coast outpost musters little.
+        let full = sole_owner_snapshot(0);
+        let r = |d: f32| d.to_radians();
+        let libya = c.basin_manpower(&full, 0, r(31.0), r(18.0), LEVY_RADIUS_KM);
+        let paris = c.basin_manpower(&full, 0, r(48.86), r(2.35), LEVY_RADIUS_KM);
+        println!("full-share: Libya {:.1}k  Paris {:.1}k", libya.max_k, paris.max_k);
+        assert!(libya.max_k < 10.0, "Libyan coast {:.1}k", libya.max_k);
+        assert!(paris.max_k > 5.0 * libya.max_k);
+        // Rivals' land counts for nothing.
+        let rival = c.basin_manpower(&fake, 0, city(&c, "Vienna").lat, city(&c, "Vienna").lon, 150.0);
+        assert!(rival.max_k < 3.0, "France around Vienna: {:.1}k", rival.max_k);
+    }
+
+    #[test]
+    fn raising_an_army_drains_the_basin_and_the_harvest() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+        let harvest_before = c.polities[0].harvest_income;
+        let levies_before = c.polities[0].manpower_avail_k;
+        let paris = city(&c, "Paris");
+        assert_eq!(c.manpower_health_at(paris.lat, paris.lon), 1.0);
+        let plan = c.can_raise_army(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        assert_eq!(plan.site, "Paris");
+        let basin_before = c.basin_manpower(&snap, 0, plan.at.0, plan.at.1, LEVY_RADIUS_KM);
+        assert_eq!(plan.basin, basin_before);
+        assert!((plan.men_k - TARGET_ARMY_LEVY_K).abs() < 1e-3, "rich basin musters a full corps");
+        let id = c.try_raise_army(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        let men = c.army(id).unwrap().men_k;
+        assert!((men - TARGET_ARMY_LEVY_K).abs() < 0.01, "{men}k");
+        let basin_after = c.basin_manpower(&snap, 0, plan.at.0, plan.at.1, LEVY_RADIUS_KM);
+        assert!((basin_before.available_k - basin_after.available_k - men).abs() < 0.05);
+        assert!(c.manpower_health_at(paris.lat, paris.lon) < 0.8, "Paris cell drained");
+        c.on_snapshot(&snap);
+        let p = &c.polities[0];
+        assert!(p.harvest_income < 0.98 * harvest_before, "harvest {harvest_before:.3} -> {:.3}", p.harvest_income);
+        assert!((levies_before - p.manpower_avail_k - men).abs() < 0.5);
+        // The corps' pay scales with its men.
+        let a = c.army(id).unwrap();
+        assert!((a.upkeep() - ARMY_UPKEEP_PER_K * men).abs() < 1e-4);
+        c.tick(0.5, w, &snap);
+        assert!(c.polities[0].soldiers_in_arms_k >= men + 2.0 * TARGET_ARMY_LEVY_K - 1.0);
+    }
+
+    #[test]
+    fn depleted_basins_refuse_while_core_basins_have_no_cap() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        c.polities[0].treasury = 10_000.0;
+        let paris = city(&c, "Paris");
+        let mut at_paris = 0;
+        let err = loop {
+            match c.try_raise_army(w, &snap, 0, paris.lat, paris.lon) {
+                Ok(_) => at_paris += 1,
+                Err(e) => break e,
+            }
+            assert!(at_paris < 20);
+        };
+        assert!(at_paris >= 2, "a core basin raises several corps ({at_paris})");
+        assert!(err.contains("Basin manpower too low") && err.contains("need 8k"), "{err}");
+        let left = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        assert!(left < MIN_ARMY_LEVY_K, "{left:.1}k left");
+        // Other basins of the realm still muster: no hard army cap.
+        let sites: Vec<(f32, f32)> = c
+            .cities
+            .iter()
+            .filter(|x| x.owner == 0)
+            .map(|x| (x.lat, x.lon))
+            .chain(c.ports.iter().filter(|p| p.owner == 0).map(|p| (p.land_lat, p.land_lon)))
+            .collect();
+        for (la, lo) in sites {
+            while c.try_raise_army(w, &snap, 0, la, lo).is_ok() {}
+        }
+        let total = c.armies.iter().filter(|a| a.owner == 0).count();
+        assert!(total > 6, "France fields {total} armies (old cap was 6)");
+        assert!(c.armies.iter().filter(|a| a.owner == 0).all(|a| a.men_k >= MIN_ARMY_LEVY_K * 0.95 && a.men_k <= TARGET_ARMY_LEVY_K + 1e-3));
+        // ~800 days of peace refill the basin.
+        c.regrow_manpower(MANPOWER_RECOVERY_DAYS);
+        assert!(c.manpower_grid().iter().all(|&h| (h - 1.0).abs() < 1e-6));
+        assert!(c.can_raise_army(w, &snap, 0, paris.lat, paris.lon).is_ok());
+    }
+
+    #[test]
+    fn reinforcement_draws_real_levies() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        let paris = city(&c, "Paris");
+        let id = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == id).unwrap();
+            a.lat = paris.lat;
+            a.lon = paris.lon;
+            a.waypoints.clear();
+            a.men_k = 12.0;
+        }
+        let before = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        for _ in 0..10 {
+            c.tick(1.0, w, &snap);
+        }
+        let gained = c.army(id).unwrap().men_k - 12.0;
+        let after = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        assert!(gained > 2.0, "reinforced by {gained:.2}k");
+        // Drafts came out of the basin (regrowth adds back a sliver).
+        assert!(before - after > 0.8 * gained, "basin {before:.1} -> {after:.1}, gained {gained:.2}");
+        // A bled-dry basin stalls replacements.
+        for h in c.manpower_health.iter_mut() {
+            *h = 0.0;
+        }
+        let m = c.army(id).unwrap().men_k;
+        c.tick(1.0, w, &snap);
+        assert!(c.army(id).unwrap().men_k - m < 0.01);
+    }
+
+    #[test]
+    fn disbanding_returns_men_home() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        let paris = city(&c, "Paris");
+        let id = c.try_raise_army(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        let (men, al, ao) = c.army(id).map(|a| (a.men_k, a.lat, a.lon)).unwrap();
+        let drained = c.basin_manpower(&snap, 0, al, ao, LEVY_RADIUS_KM).available_k;
+        assert!((c.disband_army_preview(&snap, id).unwrap() - 0.8 * men).abs() < 1e-3);
+        let home = c.disband_army(&snap, id).unwrap();
+        assert!((home - DISBAND_RETURN_FRAC * men).abs() < 1e-3);
+        assert!(c.army(id).is_none());
+        let back = c.basin_manpower(&snap, 0, al, ao, LEVY_RADIUS_KM).available_k;
+        assert!((back - drained - 0.8 * men).abs() < 0.05, "basin {drained:.1} -> {back:.1} (+{:.1} expected)", 0.8 * men);
+        assert_eq!(c.polities[0].units_disbanded(), 1);
+        assert!(c.log.last().unwrap().text.contains("return home"));
+        // Behind enemy lines the men scatter; in combat or at sea it is refused.
+        let other = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == other).unwrap();
+            a.lat = 24.0_f32.to_radians();
+            a.lon = 12.0_f32.to_radians();
+        }
+        assert_eq!(c.disband_army_preview(&snap, other), Ok(0.0));
+        c.armies.iter_mut().find(|a| a.id == other).unwrap().in_combat = true;
+        assert!(c.disband_army(&snap, other).unwrap_err().contains("combat"));
+        c.armies.iter_mut().find(|a| a.id == other).unwrap().in_combat = false;
+        assert_eq!(c.disband_army(&snap, other), Ok(0.0));
+    }
+
+    #[test]
+    fn merging_respects_the_corps_cap() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let ids: Vec<u32> = c.armies.iter().filter(|a| a.owner == 0).map(|a| a.id).take(2).collect();
+        let (a, b) = (ids[0], ids[1]);
+        let paris = city(&c, "Paris");
+        for (k, &id) in ids.iter().enumerate() {
+            let x = c.armies.iter_mut().find(|x| x.id == id).unwrap();
+            x.lat = paris.lat;
+            x.lon = paris.lon + (0.4 * k as f32).to_radians();
+            x.men_k = 25.0;
+        }
+        assert_eq!(c.merge_candidates(a), vec![b]);
+        // 25k + 25k: the first fills to 45k, 5k stay behind.
+        assert_eq!(c.merge_army(a, b), Ok(MAX_CORPS_MEN_K));
+        assert!((c.army(b).unwrap().men_k - 5.0).abs() < 1e-3);
+        assert!(c.merge_army(a, b).unwrap_err().contains("full corps"));
+        // A combined force under the cap folds cleanly into one army.
+        c.armies.iter_mut().find(|x| x.id == a).unwrap().men_k = 30.0;
+        assert_eq!(c.merge_army(a, b), Ok(35.0));
+        assert!(c.army(b).is_none());
+        assert_eq!(c.polities[0].armies_merged(), 2);
+        // Too far, foreign, or at sea: refused.
+        let far = c.armies.iter().find(|x| x.owner == 0 && x.id != a).map(|x| x.id);
+        if let Some(f) = far {
+            c.armies.iter_mut().find(|x| x.id == f).unwrap().lon = paris.lon + 5.0_f32.to_radians();
+            assert!(c.merge_army(a, f).unwrap_err().contains("km away"));
+        }
+        let foreign = c.armies.iter().find(|x| x.owner != 0).unwrap().id;
+        assert!(c.merge_army(a, foreign).is_err());
+        c.armies.iter_mut().find(|x| x.id == a).unwrap().embarked = true;
+        assert!(c.merge_candidates(a).is_empty());
+    }
+
+    #[test]
+    fn fleets_need_sailors_and_a_free_unblockaded_shipyard() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.fleets.retain(|f| f.owner == 0);
+        let snap = fake_snapshot(&c);
+        c.polities[0].treasury = 1_000.0;
+        let m = c.ports.iter().find(|p| p.name == "Marseille").unwrap().clone();
+        c.on_snapshot(&snap);
+        c.economy(0.0);
+        let sailors_before = c.basin_manpower(&snap, 0, m.land_lat, m.land_lon, SAILOR_RADIUS_KM).available_k;
+        assert!(sailors_before >= FLEET_CREW_K);
+        let plan = c.can_build_fleet(&snap, 0, m.land_lat, m.land_lon).unwrap();
+        assert_eq!(plan.port, "Marseille");
+        let upkeep_before = c.polities[0].upkeep;
+        let fid = c.try_build_fleet(w, &snap, 0, m.land_lat, m.land_lon).unwrap();
+        let f = c.fleet(fid).unwrap().clone();
+        assert!(w.is_navigable_water(f.lat, f.lon, c.era));
+        assert!((f.crew_k() - FLEET_CREW_K).abs() < 0.01, "crew {:.2}k", f.crew_k());
+        let sailors_after = c.basin_manpower(&snap, 0, m.land_lat, m.land_lon, SAILOR_RADIUS_KM).available_k;
+        assert!((sailors_before - sailors_after - FLEET_CREW_K).abs() < 0.05);
+        let port = c.ports.iter().find(|p| p.id == m.id).unwrap();
+        assert_eq!(port.shipyard_cooldown, shipyard_days(Era::Napoleonic));
+        // Heavier naval upkeep (~0.95/day per full squadron).
+        c.economy(0.0);
+        let added = c.polities[0].upkeep - upkeep_before;
+        assert!((added - f.upkeep()).abs() < 1e-3 && f.upkeep() > 0.9, "naval upkeep +{added:.3}");
+        // Slipways busy: no second squadron until the cooldown runs out.
+        let e = c.can_build_fleet(&snap, 0, m.land_lat, m.land_lon).unwrap_err();
+        assert!(e.contains("busy"), "{e}");
+        for _ in 0..30 {
+            c.tick(2.0, w, &snap);
+        }
+        assert_eq!(c.ports.iter().find(|p| p.id == m.id).unwrap().shipyard_cooldown, 0.0);
+        // (Refits after skirmishes also draw on Marseille's sailors; let them regrow.)
+        c.regrow_manpower(MANPOWER_RECOVERY_DAYS);
+        let r = c.can_build_fleet(&snap, 0, m.land_lat, m.land_lon);
+        assert!(r.is_ok(), "{r:?}");
+        // A heavy blockade refuses launches and freezes the shipyard.
+        {
+            let p = c.ports.iter_mut().find(|p| p.id == m.id).unwrap();
+            p.blockade = 0.7;
+            p.shipyard_cooldown = 10.0;
+        }
+        c.tick(2.0, w, &snap);
+        let p = c.ports.iter().find(|p| p.id == m.id).unwrap();
+        assert_eq!(p.shipyard_cooldown, 10.0, "blockade halts the shipyard");
+        assert!(p.shipyard_halted());
+        c.ports.iter_mut().find(|p| p.id == m.id).unwrap().shipyard_cooldown = 0.0;
+        let e = c.can_build_fleet(&snap, 0, m.land_lat, m.land_lon).unwrap_err();
+        assert!(e.contains("blockaded"), "{e}");
+        // Decommissioning near the port sends 80% of the crew home.
+        let (home_port, k) = c.disband_fleet_preview(fid).unwrap();
+        assert_eq!(home_port.as_deref(), Some("Marseille"));
+        assert!((k - 0.8 * c.fleet(fid).unwrap().crew_k()).abs() < 1e-3);
+        assert!(c.draw_basin_manpower(&snap, 0, m.land_lat, m.land_lon, SAILOR_RADIUS_KM, 6.0) > 5.99);
+        let before = c.basin_manpower(&snap, 0, m.land_lat, m.land_lon, SAILOR_RADIUS_KM).available_k;
+        assert!((c.disband_fleet(&snap, fid).unwrap() - k).abs() < 1e-4);
+        assert!(c.fleet(fid).is_none());
+        let after = c.basin_manpower(&snap, 0, m.land_lat, m.land_lon, SAILOR_RADIUS_KM).available_k;
+        assert!((after - before - k).abs() < 0.05, "sailors {before:.2} -> {after:.2} (+{k:.2})");
+    }
+
+    #[test]
+    fn manpower_grid_saves_sparsely() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        let paris = city(&c, "Paris");
+        c.try_raise_army(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        let v = serde_json::to_value(&c).unwrap();
+        let sparse = v["manpower_health"].as_array().unwrap();
+        let depleted = c.manpower_grid().iter().filter(|&&h| h < 0.995).count();
+        assert!(!sparse.is_empty() && sparse.len() == depleted && depleted < 200, "{} saved cells", sparse.len());
+        let mut back: Campaign = serde_json::from_value(v).unwrap();
+        back.restore_after_load(w);
+        for (a, b) in c.manpower_grid().iter().zip(back.manpower_grid()) {
+            assert!((a - b).abs() <= 0.5 / 255.0 + 0.005);
+        }
     }
 }

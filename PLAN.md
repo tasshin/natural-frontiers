@@ -23,13 +23,14 @@ Implemented (`src/telemetry.rs`, `examples/soak_sim.rs`, `src/main.rs`, `src/gpu
 4. **Debug pixel inspector (`F9`):** Live exact GPU pixel readout (`px`, `water_class`, `land_component`, `land_cond`, `arability`, `river_rank`, raw 8-polity land/sea values) + frame timing.
 5. **Headless balance soak runner (`examples/soak_sim.rs`):** Fast AI-vs-AI multi-hundred-day balance scorecard (`~120 days/s`).
 
-### Phase 1 — Local Manpower, Levies & Real War Costs *(Next)*
-Replace free border-village army spam with real demographic gravity:
-- Regional population / manpower pool tied to fertile basins and city size, regenerating slowly over years.
-- Raising an army draws tens of thousands of soldiers out of the surrounding basin (frontier outposts cannot raise grand armies — troops must muster in core regions and march or ship to the front).
-- Mobilization and casualties visibly reduce local harvest output until population recovers.
-- Add **Disband / Demobilize** so surviving soldiers return to the local pool instead of encouraging throwaway armies.
-- Smarter AI fleet launches (cooldown + blockade check so AI stops feeding fresh squadrons straight into superior blockading fleets).
+### Phase 1 — Local Manpower, Levies & Real War Costs *(Done, uncommitted)*
+Implemented (`src/campaign.rs`, `src/main.rs`, `src/telemetry.rs`, `examples/soak_sim.rs`):
+- **Demographic grid:** `manpower_health` (0..1) on the `240×120` snapshot grid; levy capacity `area × land_frac × arability × LEVY_DENSITY` plus city/harbour bonuses. Saved sparsely (`(cell, h×255)` for depleted cells only); Phase 0 saves load at full health.
+- **Real troops:** `Army.men_k` (standard corps 25k, min muster 8k, max 45k). Musters, replacements and fleet refits draw from local basins (heartland cells first); drained cells cut harvest labor (`0.35 + 0.65 × health`) and regrow over ~800 days. Upkeep 0.025/k-man/day; casualties tracked as `casualties_k`.
+- **No hard caps:** `MAX_ARMIES` / `MAX_FLEETS` removed. Disband (80% of men return home on friendly land) and merge (within 110 km, up to 45k).
+- **Naval regime:** 4k-sailor crews from the port's 280 km coastal basin, era-scaled shipyard cooldown (frozen when blockade > 60%, launches refused at ≥ 55%), 0.95/day squadron upkeep, refits only near friendly ports.
+- **AI:** fiscal-headroom gating, deepest-basin muster sites, remnant merging, disband when broke, escort-first fleet saving, launch only from open ports with no superior enemy squadron within 220 km, no hunting much stronger fleets.
+- **HUD:** troop-count badges, manpower readout, live Raise/Build validation tooltips, Disband/Merge/Decommission buttons (`X`), basin/sailor/shipyard readouts, F9 `manpower_health`.
 
 ### Phase 2 — Economy, Infrastructure (Roads & Walls) & Tech Sinks
 Give surplus treasury meaningful long-term strategic tradeoffs:
@@ -60,5 +61,7 @@ Keep raw fluid influence as the living substrate; add diplomacy on top:
 
 ## Known Quirks & Open Notes
 - Nile corridor reads softer than Mississippi/Danube/Ganges due to smoothed desert-edge arability in `bake_continuum.py`.
-- AI early amphibious raids hit undefended coastal ports aggressively; revisit alongside Phase 1 manpower and fleet-launch cooldowns.
+- AI early amphibious raids hit undefended coastal ports aggressively (less churn after Phase 1, but still worth watching).
+- Americas soak still stalls (no captures in the second half), and Peru runs a deficit on thin Andean harvest. Both predate Phase 1.
+- Soak scores use the CPU field approximation, where harvest runs lower than on the GPU field (France: ~1.2–2 vs ~4 gold/day).
 - Keep `runs/` and `saves/` gitignored so local telemetry and saves never pollute commits.

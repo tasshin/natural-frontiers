@@ -17,7 +17,7 @@
 //! Lotka-Volterra term. Shipping-lane security, blockades, supply, the economy
 //! and the AI all read it exactly as they read the real GPU readback.
 
-use natural_frontiers::campaign::Campaign;
+use natural_frontiers::campaign::{army_power, fmt_men, Campaign};
 use natural_frontiers::continuum::{
     latlon_to_uv, uv_to_latlon, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL,
 };
@@ -257,8 +257,8 @@ impl CpuField {
             for p in c.ports.iter().filter(|x| x.owner == pid) {
                 ls.push((Self::cell_of(p.land_lat, p.land_lon), 0.45 + 0.3 * p.incoming_lane_feed.clamp(0.0, 2.0)));
             }
-            for a in c.armies.iter().filter(|a| a.owner == pid && !a.embarked && a.strength > 0.5) {
-                ls.push((Self::cell_of(a.lat, a.lon), 1.25 * (a.strength / 100.0).clamp(0.0, 1.0)));
+            for a in c.armies.iter().filter(|a| a.owner == pid && !a.embarked && a.men_k > 0.2) {
+                ls.push((Self::cell_of(a.lat, a.lon), 1.25 * army_power(a).min(1.3)));
             }
             let mut ss: Vec<(usize, f32)> = Vec::new();
             for p in c.ports.iter().filter(|x| x.owner == pid) {
@@ -301,6 +301,9 @@ struct Track {
     days_with_lanes: f64,
     eliminated_day: Option<f64>,
     peak_treasury: f32,
+    /// Lowest realm-wide levy health seen (after day 30).
+    min_levy: f32,
+    peak_men_k: f32,
 }
 
 fn main() {
@@ -334,7 +337,13 @@ fn main() {
     let mut last_snap_day = c.sim_days;
 
     let n = c.polities.len();
-    let mut track = vec![Track::default(); n];
+    let mut track = vec![
+        Track {
+            min_levy: 1.0,
+            ..Track::default()
+        };
+        n
+    ];
     let marks = [0.25 * args.days, 0.5 * args.days, args.days];
     let mut captures_total = 0u32;
     let mut captures_second_half = 0u32;
@@ -371,6 +380,10 @@ fn main() {
                 t.eliminated_day = Some(c.sim_days);
             }
             t.peak_treasury = t.peak_treasury.max(p.treasury);
+            t.peak_men_k = t.peak_men_k.max(p.soldiers_in_arms_k);
+            if p.alive && c.sim_days > 30.0 && p.manpower_max_k > 1.0 {
+                t.min_levy = t.min_levy.min(p.manpower_health());
+            }
             let lanes: Vec<f32> = c.lanes.iter().filter(|l| l.owner == pid).map(|l| l.throughput).collect();
             if !lanes.is_empty() {
                 t.lane_thr_sum += (lanes.iter().sum::<f32>() / lanes.len() as f32) as f64;
@@ -418,11 +431,34 @@ fn main() {
         captures_total,
         captures_second_half
     );
+    println!(
+        "manpower: {} in arms  {} sailors  {} war dead  |  {} disbanded/decommissioned  {} merges",
+        fmt_men(c.polities.iter().map(|p| p.soldiers_in_arms_k).sum()),
+        fmt_men(c.polities.iter().map(|p| p.sailors_at_sea_k).sum()),
+        fmt_men(c.polities.iter().map(|p| p.casualties_k).sum()),
+        c.polities.iter().map(|p| p.units_disbanded()).sum::<u32>(),
+        c.polities.iter().map(|p| p.armies_merged()).sum::<u32>()
+    );
     println!();
     let pct = |f: f32| (f * 100.0).round() as i32;
     println!(
-        "{:<16} {:>5} {:>6} {:>5} {:>9} {:>9} {:>7} {:>7} {:>7} {:>7} {:>6} {:>8}",
-        "polity", "alive", "cities", "ports", "armies", "fleets", "tr@25%", "tr@50%", "tr@100", "land_k", "sea_k", "lane_thr"
+        "{:<16} {:>5} {:>6} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6} {:>8} {:>6} {:>6} {:>13} {:>6}",
+        "polity",
+        "alive",
+        "cities",
+        "ports",
+        "armies",
+        "fleets",
+        "tr@25%",
+        "tr@50%",
+        "tr@100",
+        "land_k",
+        "sea_k",
+        "lane_thr",
+        "men_k",
+        "peak",
+        "levy avail/max",
+        "dead_k"
     );
     let mut warns: Vec<String> = Vec::new();
     let total_land: f32 = c.polities.iter().map(|p| p.land_mass).sum::<f32>().max(1e-3);
@@ -440,8 +476,14 @@ fn main() {
             Some(d) => format!("d{d:.0}"),
             None => "yes".into(),
         };
+        let levy = format!(
+            "{:.0}/{:.0} {:>3}%",
+            p.manpower_avail_k,
+            p.manpower_max_k,
+            pct(p.manpower_health())
+        );
         println!(
-            "{:<16} {:>5} {:>6} {:>5} {:>9} {:>9} {:>7} {:>7} {:>7} {:>7.0} {:>6.0} {:>8}",
+            "{:<16} {:>5} {:>6} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7.0} {:>6.0} {:>8} {:>6.0} {:>6.0} {:>13} {:>6.0}",
             p.name.chars().take(16).collect::<String>(),
             alive,
             c.cities.iter().filter(|x| x.owner == pid).count(),
@@ -453,8 +495,15 @@ fn main() {
             tr(2),
             p.land_mass,
             p.sea_mass,
-            lane
+            lane,
+            p.soldiers_in_arms_k,
+            t.peak_men_k,
+            levy,
+            p.casualties_k
         );
+        if p.alive && t.min_levy < 0.15 {
+            warns.push(format!("{}: manpower exhausted — levy health fell to {}%", p.name, pct(t.min_levy)));
+        }
 
         if p.armies_raised() > 15 {
             warns.push(format!("{}: army churn — {} armies raised ({} alive)", p.name, p.armies_raised(), armies));
@@ -474,6 +523,21 @@ fn main() {
         if p.alive && p.land_mass / total_land > 0.5 && n > 2 {
             warns.push(format!("{}: snowball — holds {}% of all controlled land", p.name, pct(p.land_mass / total_land)));
         }
+    }
+    println!();
+    println!(
+        "{:<16} {:>8} {:>8} {:>8} {:>8}   (final economy, gold/day)",
+        "polity", "harvest", "trade", "upkeep", "net"
+    );
+    for p in &c.polities {
+        println!(
+            "{:<16} {:>8.2} {:>8.2} {:>8.2} {:>+8.2}",
+            p.name.chars().take(16).collect::<String>(),
+            p.harvest_income,
+            p.trade_income,
+            p.upkeep,
+            p.net_income
+        );
     }
     if c.sim_days >= 200.0 && captures_second_half == 0 {
         warns.push("stalemate — no city or port changed hands in the second half".into());

@@ -27,7 +27,8 @@ The prototype that used an H3 hex grid is preserved at the git tag `hex-v1`.
 | **Scroll** | Zoom |
 | **Left-click** | Select a unit / city / port, or use the active tool |
 | **Right-click** | March the selected Army or sail the selected Fleet there |
-| **1 – 5** | Tools: Command, Found City (55), Build Port (60), Raise Army (45), Build Fleet (50) |
+| **1 – 5** | Tools: Command, Found City (55), Build Port (60), Raise Army (50), Build Fleet (75) |
+| **X** | Disband the selected Army / decommission the selected Fleet |
 | **Esc** | Back to Command, clear the selection |
 
 The top bar has the Era selector (Ancient, Napoleonic, Rail, Modern), the Theater selector (Europe & Med, Eurasia, Americas, Custom Start) and overlay toggles (Sea Control, Shipping Lanes, Rivers, Coastlines, Ref Borders, Ref Cities). In **Custom Start**, click any land on Earth to found your capital; regional AI rivals rise around it.
@@ -38,7 +39,9 @@ The top bar has the Era selector (Ancient, Napoleonic, Rail, Modern), the Theate
 - **Ports** anchor a harbour on land and project naval control into the adjacent waters and straits.
 - **Shipping Lanes** link a power's ports by real sea routes (via Suez from the Rail era, Panama in the Modern era). Trade flowing along a lane pumps its ports' land influence and earns maritime income. Where hostile sea control dominates a lane it throttles; the ribbon dims to amber or red and the choke point is reported. Blockading Gibraltar or the Bosporus with a fleet strangles a rival's overseas ports.
 - **Armies** are mobile power-projection bubbles. They bend frontiers around themselves and leave a wake as they march. Supply comes from friendly influence where the army stands: **Supplied** (≥ 25%, reinforces), **Strained**, or **Cut off** (starving). Orders automatically choose between marching overland and an amphibious route via a friendly port. Embarked convoys are vulnerable to enemy fleets, and landing on an open beach costs days.
-- **Combat** is continuous attrition between rival armies within ~130 km and fleets within ~175 km, weighted by strength, supply, terrain and nearby cities.
+- **Manpower**: every land cell holds levy-eligible men in proportion to its arable area (plus a bonus for cities and harbours). Raising an army drafts up to 25k men from the 350 km basin around the muster City/Port (minimum 8k); replacements come out of the basin around the army. Drained basins farm less (harvest labor falls to 35% when fully drained) and regrow over ~800 days. There is no army or fleet cap: gold and manpower are the limits. Disbanding on friendly land sends 80% of the men home; armies within 110 km can merge (up to 45k).
+- **Fleets** crew 4k sailors from the port's 280 km coastal basin, occupy its shipyard for 30–45 days (frozen while the port is heavily blockaded), cost ~0.95/day upkeep, and refit only within 300 km of a friendly port.
+- **Combat** is continuous attrition between rival armies within ~130 km and fleets within ~175 km, weighted by men (or hull strength), supply, terrain and nearby cities. Casualties are tallied as war dead.
 - **Capture**: an enemy army that overwhelms local influence, or holds an undefended City or Port for ~4 days, takes it. If a capital falls, the capital moves.
 - **Economy**: harvest is the arable land under your fluid, integrated from the GPU field; add maritime trade, subtract upkeep.
 - **Regional AI** founds frontier cities, builds ports and fleets, defends threatened cities, pushes contested marchlands, raids weakly held sites (including amphibious raids), and patrols or blockades shipping lanes.

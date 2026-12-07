@@ -327,11 +327,15 @@ pub fn summarize(state: &SaveState, extra: &str) -> String {
     if !extra.is_empty() {
         let _ = writeln!(s, "{extra}");
     }
-    let _ = writeln!(s, "\n{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8} {:>7} {:>7}", "polity", "alive", "cities", "ports", "armies", "fleets", "treasury", "land_k", "sea_k");
+    let _ = writeln!(
+        s,
+        "\n{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8} {:>7} {:>7} {:>7} {:>6} {:>6} {:>7}",
+        "polity", "alive", "cities", "ports", "armies", "fleets", "treasury", "land_k", "sea_k", "men_k", "levy_k", "levy%", "dead_k"
+    );
     for p in &c.polities {
         let _ = writeln!(
             s,
-            "{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8.0} {:>7.0} {:>7.0}",
+            "{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8.0} {:>7.0} {:>7.0} {:>7.1} {:>6.0} {:>5.0}% {:>7.1}",
             truncate(&p.name, 18),
             if p.alive { "yes" } else { "no" },
             c.cities.iter().filter(|x| x.owner == p.id).count(),
@@ -340,7 +344,11 @@ pub fn summarize(state: &SaveState, extra: &str) -> String {
             c.fleets.iter().filter(|x| x.owner == p.id).count(),
             p.treasury,
             p.land_mass,
-            p.sea_mass
+            p.sea_mass,
+            p.soldiers_in_arms_k,
+            p.manpower_avail_k,
+            p.manpower_health() * 100.0,
+            p.casualties_k
         );
     }
     let _ = writeln!(s, "\nrecent log:");
@@ -585,6 +593,15 @@ mod tests {
         // Give an army standing orders so waypoints round-trip too.
         let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
         c.order_army(w, aid, 47.3_f32.to_radians(), 0.7_f32.to_radians()).unwrap();
+        // Phase 1 state: a bled basin around Paris, a battered corps, a busy shipyard.
+        let mut france = FieldSnapshot::new();
+        for cell in france.land.iter_mut() {
+            cell[0] = 1.2;
+        }
+        let drawn = c.draw_basin_manpower(&france, 0, 48.86_f32.to_radians(), 2.35_f32.to_radians(), 350.0, 30.0);
+        assert!(drawn > 29.9);
+        c.armies.iter_mut().find(|a| a.id == aid).unwrap().men_k = 17.25;
+        c.ports[0].shipyard_cooldown = 12.5;
         SaveState {
             version: SAVE_VERSION,
             saved_at_unix: unix_now(),
@@ -639,13 +656,30 @@ mod tests {
             assert_eq!(x.samples.len(), y.samples.len(), "lane samples rebuilt");
             assert_eq!(x.waypoints, y.waypoints);
         }
+        // The demographic grid saves sparsely and restores within a 1/255 step.
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let sparse = v["campaign"]["manpower_health"].as_array().unwrap();
+        assert!(!sparse.is_empty() && sparse.len() < 300, "{} depleted cells saved", sparse.len());
+        let army0 = v["campaign"]["armies"][0].as_object().unwrap();
+        assert!(army0.contains_key("men_k") && !army0.contains_key("strength"), "armies save men_k, not strength");
+        for (x, y) in a.manpower_grid().iter().zip(b.manpower_grid()) {
+            assert!((x - y).abs() <= 0.5 / 255.0 + 1e-6);
+        }
+        assert!(b.manpower_grid().iter().any(|&h| h < 0.9));
+        assert_eq!(b.ports[0].shipyard_cooldown, 12.5);
+        for (x, y) in a.ports.iter().zip(&b.ports) {
+            assert_eq!(x.shipyard_cooldown, y.shipyard_cooldown);
+        }
+        assert!(b.armies.iter().any(|x| x.men_k == 17.25));
         for (x, y) in a.armies.iter().zip(&b.armies) {
-            assert_eq!((x.id, x.owner, x.lat, x.lon, x.strength), (y.id, y.owner, y.lat, y.lon, y.strength));
+            assert_eq!((x.id, x.owner, x.lat, x.lon, x.men_k), (y.id, y.owner, y.lat, y.lon, y.men_k));
             assert_eq!(x.waypoints, y.waypoints);
             assert_eq!(x.supply, y.supply);
         }
         for (x, y) in a.polities.iter().zip(&b.polities) {
             assert_eq!(x.treasury, y.treasury);
+            assert_eq!(x.casualties_k, y.casualties_k);
+            assert_eq!(x.manpower_avail_k, y.manpower_avail_k);
             assert_eq!(x.armies_raised(), y.armies_raised());
             assert_eq!(x.fleets_launched(), y.fleets_launched());
         }
@@ -661,6 +695,48 @@ mod tests {
         assert_eq!(a.sim_days, b.sim_days);
         assert_eq!(a.armies.len(), b.armies.len());
         assert_eq!(a.polities[0].treasury, b.polities[0].treasury);
+    }
+
+    #[test]
+    fn phase0_saves_still_load() {
+        let w = world();
+        let state = live_state();
+        // Rewrite the save as Phase 0 wrote it: abstract army `strength`, no
+        // manpower grid, shipyards or manpower stats.
+        let mut v = serde_json::to_value(&state).unwrap();
+        let camp = v["campaign"].as_object_mut().unwrap();
+        camp.remove("manpower_health");
+        for a in camp["armies"].as_array_mut().unwrap() {
+            let a = a.as_object_mut().unwrap();
+            a.remove("men_k");
+            a.insert("strength".into(), serde_json::json!(60.0));
+        }
+        for p in camp["ports"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("shipyard_cooldown");
+        }
+        for p in camp["polities"].as_array_mut().unwrap() {
+            let p = p.as_object_mut().unwrap();
+            for k in ["manpower_avail_k", "manpower_max_k", "soldiers_in_arms_k", "sailors_at_sea_k", "casualties_k", "disbanded", "merged"] {
+                p.remove(k);
+            }
+        }
+        let old = serde_json::to_string(&v).unwrap();
+        assert!(!old.contains("men_k") && !old.contains("manpower_health") && !old.contains("shipyard_cooldown"));
+        let mut back: SaveState = serde_json::from_str(&old).expect("Phase 0 save loads");
+        back.campaign.restore_after_load(w);
+        let c = &mut back.campaign;
+        assert_eq!(c.armies.len(), state.campaign.armies.len());
+        assert!(c.armies.iter().all(|a| (a.men_k - 15.0).abs() < 1e-4), "strength 60 -> 15k men");
+        assert_eq!(c.manpower_grid().len(), crate::gpu_sim::SNAP_W * crate::gpu_sim::SNAP_H);
+        assert!(c.manpower_grid().iter().all(|&h| h == 1.0));
+        assert!(c.ports.iter().all(|p| p.shipyard_cooldown == 0.0));
+        // ...and it keeps simulating, and re-saves in the new format.
+        let snap = FieldSnapshot::new();
+        for _ in 0..4 {
+            c.tick(0.5, w, &snap);
+        }
+        let resaved = serde_json::to_string(&back).unwrap();
+        assert!(resaved.contains("\"men_k\"") && resaved.contains("\"manpower_health\""));
     }
 
     #[test]

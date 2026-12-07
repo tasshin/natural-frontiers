@@ -8,8 +8,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    warmup_substeps, Campaign, SupplyStatus, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, MAX_ARMIES,
-    MAX_FLEETS, PORT_COST, THEATERS, WARMUP_DT, WARMUP_SUBSTEPS,
+    fmt_men, warmup_substeps, Campaign, SupplyStatus, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST,
+    FLEET_CREW_K, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, PORT_COST, SAILOR_RADIUS_KM, TARGET_ARMY_LEVY_K, THEATERS, WARMUP_DT,
+    WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     great_circle_km, latlon_to_unit, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -72,10 +73,19 @@ impl Tool {
             Tool::Command => "Left-click selects; right-click orders the selected Army / Fleet.",
             Tool::FoundCity => "Click fertile land inside your influence (>= 16%), 180 km from other cities.",
             Tool::BuildPort => "Click a coast inside your influence (>= 14%), 140 km from other ports.",
-            Tool::RaiseArmy => "Click near one of your Cities or Ports (within 120 km).",
-            Tool::BuildFleet => "Click near one of your Ports (within 120 km).",
+            Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
+            Tool::BuildFleet => "Click near your Port (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
         }
     }
+}
+
+/// Inspector / hotkey unit commands (applied after the UI borrow ends).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitAction {
+    DisbandArmy(u32),
+    DisbandFleet(u32),
+    /// `(into, other)`
+    Merge(u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -864,6 +874,7 @@ impl App {
         }
         let mut deselect = false;
         let mut report = false;
+        let mut disband = false;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) {
                 self.paused = !self.paused;
@@ -884,7 +895,15 @@ impl App {
                 }
             }
             deselect = i.key_pressed(egui::Key::Escape);
+            disband = i.key_pressed(egui::Key::X);
         });
+        if disband {
+            match self.selection {
+                Selection::Army(id) => self.apply_unit_action(UnitAction::DisbandArmy(id)),
+                Selection::Fleet(id) => self.apply_unit_action(UnitAction::DisbandFleet(id)),
+                _ => {}
+            }
+        }
         if deselect {
             self.tool = Tool::Command;
             self.selection = Selection::None;
@@ -917,7 +936,7 @@ impl App {
             .armies
             .iter()
             .filter(|a| !a.embarked && a.owner != owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
-            .map(|a| (a.owner, a.strength))
+            .map(|a| (a.owner, a.men_k))
             .collect();
         let defenders = self
             .campaign
@@ -1191,13 +1210,15 @@ impl App {
                     .build_port(&self.world, &self.snapshot, me, la, lo)
                     .map(|_| "Port opened".to_string())
             }
-            Tool::RaiseArmy => self.campaign.try_raise_army(&self.world, me, lat, lon).map(|id| {
+            Tool::RaiseArmy => self.campaign.try_raise_army(&self.world, &self.snapshot, me, lat, lon).map(|id| {
                 self.selection = Selection::Army(id);
-                "Army raised".to_string()
+                let a = self.campaign.army(id).unwrap();
+                format!("{} raised: {} men", a.name, fmt_men(a.men_k))
             }),
-            Tool::BuildFleet => self.campaign.try_build_fleet(&self.world, me, lat, lon).map(|id| {
+            Tool::BuildFleet => self.campaign.try_build_fleet(&self.world, &self.snapshot, me, lat, lon).map(|id| {
                 self.selection = Selection::Fleet(id);
-                "Fleet launched".to_string()
+                let f = self.campaign.fleet(id).unwrap();
+                format!("{} launched: {} sailors", f.name, fmt_men(f.crew_k()))
             }),
             Tool::Command => return,
         };
@@ -1251,6 +1272,66 @@ impl App {
         self.log_action(action, Some((lat, lon)), &r);
         match r {
             Ok(m) => {
+                self.ribbons_dirty = true;
+                self.set_toast(m, true);
+            }
+            Err(e) => self.set_toast(e, false),
+        }
+    }
+
+    /// Disband / decommission / merge, logged to `events.jsonl`.
+    fn apply_unit_action(&mut self, act: UnitAction) {
+        let me = self.player();
+        let snap = &self.snapshot;
+        let (action, at, r) = match act {
+            UnitAction::DisbandArmy(id) => {
+                let at = self.campaign.army(id).map(|a| (a.lat, a.lon));
+                let r = match self.campaign.army(id) {
+                    Some(a) if a.owner != me => Err("That army is not yours".to_string()),
+                    Some(a) => {
+                        let name = a.name.clone();
+                        self.campaign
+                            .disband_army(snap, id)
+                            .map(|k| if k > 0.0 { format!("{name} disbanded: ~{} men return home", fmt_men(k)) } else { format!("{name} disbanded behind enemy lines") })
+                    }
+                    None => Err("No such army".to_string()),
+                };
+                ("disband_army", at, r)
+            }
+            UnitAction::DisbandFleet(id) => {
+                let at = self.campaign.fleet(id).map(|f| (f.lat, f.lon));
+                let r = match self.campaign.fleet(id) {
+                    Some(f) if f.owner != me => Err("That fleet is not yours".to_string()),
+                    Some(f) => {
+                        let name = f.name.clone();
+                        self.campaign
+                            .disband_fleet(snap, id)
+                            .map(|k| if k > 0.0 { format!("{name} decommissioned: ~{} sailors return home", fmt_men(k)) } else { format!("{name} scuttled far from port") })
+                    }
+                    None => Err("No such fleet".to_string()),
+                };
+                ("disband_fleet", at, r)
+            }
+            UnitAction::Merge(into, other) => {
+                let at = self.campaign.army(into).map(|a| (a.lat, a.lon));
+                let r = match (self.campaign.army(into), self.campaign.army(other)) {
+                    (Some(a), Some(_)) if a.owner != me => Err("That army is not yours".to_string()),
+                    (Some(a), Some(b)) => {
+                        let (an, bn) = (a.name.clone(), b.name.clone());
+                        self.campaign.merge_army(into, other).map(|k| format!("{bn} merged into {an}: {} men", fmt_men(k)))
+                    }
+                    _ => Err("No such army".to_string()),
+                };
+                ("merge_army", at, r)
+            }
+        };
+        self.log_action(action, at, &r);
+        match r {
+            Ok(m) => {
+                if matches!(act, UnitAction::DisbandArmy(_) | UnitAction::DisbandFleet(_)) {
+                    self.selection = Selection::None;
+                }
+                self.sources_dirty = true;
                 self.ribbons_dirty = true;
                 self.set_toast(m, true);
             }
@@ -1408,6 +1489,11 @@ impl App {
                                     w.land_cond[i] as f32 / 255.0,
                                     w.river_rank[i]
                                 )));
+                                ui.label(mono(format!(
+                                    "manpower_health {:.1}%  (snap cell {})",
+                                    c.manpower_health_at(lat, lon) * 100.0,
+                                    natural_frontiers::campaign::snap_cell_of(lat, lon)
+                                )));
                                 let (land, sea, src) = match &self.probe {
                                     Some(p) if p.px == (x, y) => (p.land, p.sea, "gpu px fp32"),
                                     _ => (self.snapshot.sample_land(lat, lon), self.snapshot.sample_sea(lat, lon), "snapshot 240x120"),
@@ -1532,6 +1618,44 @@ impl App {
                 .small()
                 .color(TEXT_DIM),
         );
+        // Manpower: levies at home vs. under arms (and the war's toll).
+        let health = p.manpower_health();
+        let hcol = if health > 0.75 {
+            GOOD
+        } else if health > 0.45 {
+            WARN
+        } else {
+            BAD
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Manpower").color(TEXT_DIM));
+            ui.label(
+                RichText::new(format!(
+                    "Levies {} / {} ({:.0}%)",
+                    fmt_men(p.manpower_avail_k),
+                    fmt_men(p.manpower_max_k),
+                    health * 100.0
+                ))
+                .color(hcol),
+            );
+        });
+        let mut arms = format!("In arms {}", fmt_men(p.soldiers_in_arms_k));
+        if p.sailors_at_sea_k > 0.05 {
+            arms.push_str(&format!("  •  Sailors {}", fmt_men(p.sailors_at_sea_k)));
+        }
+        if p.casualties_k > 0.05 {
+            arms.push_str(&format!("  •  War dead {}", fmt_men(p.casualties_k)));
+        }
+        ui.label(RichText::new(arms).small());
+        let labor_loss = 0.65 * (1.0 - health);
+        if labor_loss > 0.02 {
+            ui.label(
+                RichText::new(format!("Harvest labor −{:.0}% (fields short of hands)", labor_loss * 100.0))
+                    .small()
+                    .color(WARN),
+            );
+        }
     }
 
     fn tools_section(&mut self, ui: &mut egui::Ui) {
@@ -1542,10 +1666,10 @@ impl App {
         for t in Tool::ALL {
             let mut text = t.label();
             if t == Tool::RaiseArmy {
-                text.push_str(&format!("  {armies}/{MAX_ARMIES}"));
+                text.push_str(&format!("  {armies} active"));
             }
             if t == Tool::BuildFleet {
-                text.push_str(&format!("  {fleets}/{MAX_FLEETS}"));
+                text.push_str(&format!("  {fleets} active"));
             }
             if ui.selectable_label(self.tool == t, RichText::new(text).monospace()).clicked() {
                 self.tool = t;
@@ -1558,12 +1682,14 @@ impl App {
         ui.label(RichText::new("SELECTED").small().strong().color(TEXT_DIM));
         let me = self.player();
         let c = &self.campaign;
+        let snap = &self.snapshot;
+        let mut action: Option<UnitAction> = None;
         let tint = |owner: usize| c32(lighten(c.polities[owner].color, 0.3), 1.0);
         match self.selection {
             Selection::Army(id) => {
                 let Some(a) = c.army(id) else { return };
                 ui.label(RichText::new(format!("{} — {}", a.name, c.polity_name(a.owner))).strong().color(tint(a.owner)));
-                strength_bar(ui, a.strength);
+                men_bar(ui, a.men_k);
                 supply_line(ui, &a.supply);
                 let mut status = Vec::new();
                 if a.embarked {
@@ -1585,8 +1711,44 @@ impl App {
                     status.push(format!("{}{km:.0} km to go", if sea { "Amphibious • " } else { "" }));
                 }
                 ui.label(RichText::new(status.join("  •  ")).small());
+                let mut pay = format!("Upkeep −{:.2}/day", a.upkeep() + a.reinforce_k_per_day);
+                if a.reinforce_k_per_day > 0.0 {
+                    pay.push_str(&format!("  •  Drafting {:.2}k/day", a.reinforce_k_per_day));
+                } else if a.men_k < TARGET_ARMY_LEVY_K - 0.05 && matches!(a.supply, SupplyStatus::Supplied(_)) && !a.in_combat && !a.embarked {
+                    pay.push_str("  •  Basin bled dry: no replacements");
+                }
+                ui.label(RichText::new(pay).small().color(TEXT_DIM));
                 if a.owner == me {
                     ui.label(RichText::new("Right-click the globe to march (or ship) there.").small().color(TEXT_DIM));
+                    ui.horizontal_wrapped(|ui| {
+                        match c.disband_army_preview(snap, id) {
+                            Ok(k) => {
+                                let label = if k > 0.0 {
+                                    format!("Disband (return ~{})  [X]", fmt_men(k))
+                                } else {
+                                    "Disband (men scatter: hostile land)  [X]".to_string()
+                                };
+                                if ui.button(RichText::new(label).small()).clicked() {
+                                    action = Some(UnitAction::DisbandArmy(id));
+                                }
+                            }
+                            Err(e) => {
+                                ui.add_enabled(false, egui::Button::new(RichText::new("Disband  [X]").small()))
+                                    .on_disabled_hover_text(e);
+                            }
+                        }
+                        for other in c.merge_candidates(id) {
+                            let Some(b) = c.army(other) else { continue };
+                            let total = (a.men_k + b.men_k).min(MAX_CORPS_MEN_K);
+                            let label = format!("Merge with {} ({}) → {}", b.name, fmt_men(b.men_k), fmt_men(total));
+                            let full = a.men_k >= MAX_CORPS_MEN_K - 0.05;
+                            let resp = ui.add_enabled(!full, egui::Button::new(RichText::new(label).small()));
+                            if resp.clicked() {
+                                action = Some(UnitAction::Merge(id, other));
+                            }
+                            resp.on_disabled_hover_text(format!("Already at the {MAX_CORPS_MEN_K:.0}k corps cap"));
+                        }
+                    });
                 }
             }
             Selection::Fleet(id) => {
@@ -1594,6 +1756,15 @@ impl App {
                 ui.label(RichText::new(format!("{} — {}", f.name, c.polity_name(f.owner))).strong().color(tint(f.owner)));
                 strength_bar(ui, f.strength);
                 supply_line(ui, &f.supply);
+                ui.label(
+                    RichText::new(format!(
+                        "Crew {} sailors (full {}k)  •  Upkeep −{:.2}/day",
+                        fmt_men(f.crew_k()),
+                        FLEET_CREW_K,
+                        f.upkeep()
+                    ))
+                    .small(),
+                );
                 let mut s = if f.in_combat { "ENGAGED  •  ".to_string() } else { String::new() };
                 if f.waypoints.is_empty() {
                     s.push_str("On station");
@@ -1606,10 +1777,28 @@ impl App {
                 ui.label(RichText::new(s).small());
                 if f.owner == me {
                     ui.label(
-                        RichText::new("Right-click water to sail; park on a rival lane to blockade it.")
+                        RichText::new("Right-click water to sail; park on a rival lane to blockade it. Refits within 300 km of your Port.")
                             .small()
                             .color(TEXT_DIM),
                     );
+                    match c.disband_fleet_preview(id) {
+                        Ok((Some(port), k)) => {
+                            let resp = ui.button(RichText::new(format!("Decommission (return ~{} sailors)  [X]", fmt_men(k))).small());
+                            if resp.on_hover_text(format!("Crews go home to {port}'s coastal basin; upkeep stops")).clicked() {
+                                action = Some(UnitAction::DisbandFleet(id));
+                            }
+                        }
+                        Ok((None, _)) => {
+                            let resp = ui.button(RichText::new("Scuttle (far from port: crews lost)  [X]").small());
+                            if resp.on_hover_text("Sail within 300 km of your Port to bring the crews home").clicked() {
+                                action = Some(UnitAction::DisbandFleet(id));
+                            }
+                        }
+                        Err(e) => {
+                            ui.add_enabled(false, egui::Button::new(RichText::new("Decommission  [X]").small()))
+                                .on_disabled_hover_text(e);
+                        }
+                    }
                 }
             }
             Selection::City(id) => {
@@ -1625,6 +1814,17 @@ impl App {
                     ))
                     .small(),
                 );
+                let b = c.basin_manpower(snap, ci.owner, ci.lat, ci.lon, LEVY_RADIUS_KM);
+                ui.label(
+                    RichText::new(format!(
+                        "Basin levies: {} / {} ({:.0}% healthy)",
+                        fmt_men(b.available_k),
+                        fmt_men(b.max_k),
+                        b.avg_health * 100.0
+                    ))
+                    .small()
+                    .color(health_color(b.avg_health)),
+                );
                 let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
                 render_site_attack_panel(ui, c, atk);
             }
@@ -1635,12 +1835,29 @@ impl App {
                     RichText::new(format!("Lane feed {:.2}  •  Blockade {:.0}%", p.incoming_lane_feed, p.blockade * 100.0))
                         .small(),
                 );
+                let b = c.basin_manpower(snap, p.owner, p.land_lat, p.land_lon, SAILOR_RADIUS_KM);
+                ui.label(
+                    RichText::new(format!("Coastal sailors: {} ({:.0}% healthy)", fmt_men(b.available_k), b.avg_health * 100.0))
+                        .small()
+                        .color(health_color(b.avg_health)),
+                );
+                let (yard, col) = if p.shipyard_halted() {
+                    (format!("Shipyard: Halted by blockade ({:.0} d left)", p.shipyard_cooldown.ceil()), BAD)
+                } else if p.shipyard_cooldown > 0.0 {
+                    (format!("Shipyard: Building — {:.0} d left", p.shipyard_cooldown.ceil()), WARN)
+                } else {
+                    ("Shipyard: Ready".to_string(), GOOD)
+                };
+                ui.label(RichText::new(yard).small().color(col));
                 let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
                 render_site_attack_panel(ui, c, atk);
             }
             Selection::None => {
                 ui.label(RichText::new("Nothing selected. Click a unit, city or port.").small().color(TEXT_DIM));
             }
+        }
+        if let Some(act) = action {
+            self.apply_unit_action(act);
         }
         self.nearby_stack_chips(ui);
     }
@@ -1671,7 +1888,7 @@ impl App {
             if great_circle_km(lat, lon, a.lat, a.lon) <= radius_km {
                 items.push((
                     Selection::Army(a.id),
-                    format!("{} ({:.0})", a.name, a.strength),
+                    format!("{} ({})", a.name, fmt_men(a.men_k)),
                     self.campaign.polities[a.owner].color,
                 ));
             }
@@ -1958,7 +2175,7 @@ impl App {
                     painter.text(
                         sp + egui::vec2(0.0, -2.0),
                         Align2::CENTER_CENTER,
-                        format!("{:.0}", a.strength),
+                        fmt_men(a.men_k),
                         FontId::proportional(10.0),
                         Color32::WHITE,
                     );
@@ -2351,10 +2568,10 @@ impl App {
                         let col = c32(lighten(c.polities[a.owner].color, 0.35), 1.0);
                         lines.push((
                             format!(
-                                "{} ({})  •  Str {:.0}  •  {}",
+                                "{} ({})  •  {} men  •  {}",
                                 a.name,
                                 c.polity_name(a.owner),
-                                a.strength,
+                                fmt_men(a.men_k),
                                 a.supply.label()
                             ),
                             col,
@@ -2366,10 +2583,11 @@ impl App {
                         let col = c32(lighten(c.polities[f.owner].color, 0.35), 1.0);
                         lines.push((
                             format!(
-                                "{} ({})  •  Str {:.0}  •  {}",
+                                "{} ({})  •  Hull {:.0}%  •  {} sailors  •  {}",
                                 f.name,
                                 c.polity_name(f.owner),
                                 f.strength,
+                                fmt_men(f.crew_k()),
                                 f.supply.label()
                             ),
                             col,
@@ -2440,8 +2658,31 @@ impl App {
                         Err(e) => (format!("✖ {e}"), false),
                     })
                 }
-                Tool::RaiseArmy => Some(("Click near your City or Port to raise an Army".into(), true)),
-                Tool::BuildFleet => Some(("Click near your Port to launch a Fleet".into(), true)),
+                Tool::RaiseArmy => Some(match c.can_raise_army(w, &self.snapshot, me, lat, lon) {
+                    Ok(m) => (
+                        format!(
+                            "✔ Muster {} Army at {} (basin: {} / {}, {:.0}%)",
+                            fmt_men(m.men_k),
+                            m.site,
+                            fmt_men(m.basin.available_k),
+                            fmt_men(m.basin.max_k),
+                            m.basin.avg_health * 100.0
+                        ),
+                        true,
+                    ),
+                    Err(e) => (format!("✖ {e}"), false),
+                }),
+                Tool::BuildFleet => Some(match c.can_build_fleet(&self.snapshot, me, lat, lon) {
+                    Ok(l) => (
+                        format!(
+                            "✔ Launch Squadron at {} ({FLEET_CREW_K:.0}k sailors; basin {}; slipway ready)",
+                            l.port,
+                            fmt_men(l.sailors.available_k)
+                        ),
+                        true,
+                    ),
+                    Err(e) => (format!("✖ {e}"), false),
+                }),
                 Tool::Command => None,
             }
         };
@@ -2568,6 +2809,41 @@ fn render_site_attack_panel(ui: &mut egui::Ui, c: &Campaign, atk: SiteAttackStat
     }
 }
 
+fn health_color(h: f32) -> Color32 {
+    if h > 0.75 {
+        GOOD
+    } else if h > 0.45 {
+        WARN
+    } else {
+        BAD
+    }
+}
+
+/// Troop bar against the standard 25k corps (overfull corps up to 45k show in gold).
+fn men_bar(ui: &mut egui::Ui, men_k: f32) {
+    let frac = (men_k / TARGET_ARMY_LEVY_K).clamp(0.0, 1.0);
+    let col = if men_k > TARGET_ARMY_LEVY_K + 0.05 {
+        Color32::from_rgb(245, 214, 120)
+    } else if frac > 0.6 {
+        GOOD
+    } else if frac > 0.3 {
+        WARN
+    } else {
+        BAD
+    };
+    ui.add(
+        egui::ProgressBar::new(frac)
+            .desired_width(260.0)
+            .fill(col.gamma_multiply(0.75))
+            .text(format!(
+                "{} men  (standard {}k / max {}k)",
+                fmt_men(men_k),
+                TARGET_ARMY_LEVY_K,
+                MAX_CORPS_MEN_K
+            )),
+    );
+}
+
 fn strength_bar(ui: &mut egui::Ui, strength: f32) {
     let frac = (strength / 100.0).clamp(0.0, 1.0);
     let col = if frac > 0.6 {
@@ -2581,7 +2857,7 @@ fn strength_bar(ui: &mut egui::Ui, strength: f32) {
         egui::ProgressBar::new(frac)
             .desired_width(260.0)
             .fill(col.gamma_multiply(0.75))
-            .text(format!("Strength {strength:.0}")),
+            .text(format!("Hull {strength:.0}%")),
     );
 }
 

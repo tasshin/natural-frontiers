@@ -40,6 +40,8 @@ pub const FIELD_MAX: f32 = 1.5;
 pub const MIN_PRESENCE: f32 = 0.02;
 
 const SRC_TEX_W: i32 = (MAX_SOURCES * 2) as i32;
+/// Magic of the compact binary [`FieldSnapshot`] sidecar (`*.field`).
+pub const FIELD_SNAPSHOT_MAGIC: &[u8; 8] = b"NFRS0001";
 const SEA_SRC_BASE: i32 = MAX_SOURCES as i32;
 
 // ---------------------------------------------------------------------------
@@ -194,6 +196,81 @@ impl FieldSnapshot {
 
     pub fn dominant_sea(&self, lat_rad: f32, lon_rad: f32) -> Option<(usize, f32, f32)> {
         Self::dominant(&self.sample_sea(lat_rad, lon_rad))
+    }
+
+    /// Compact binary sidecar: `NFRS0001`, `width: u32`, `height: u32`,
+    /// `sim_days: f64` (all little-endian), then `width*height*8` land bytes and
+    /// as many sea bytes, each `round(value / FIELD_MAX * 255)`. A 240x120
+    /// snapshot is ~460 KB. Quantization error is at most `FIELD_MAX / 510`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.width * self.height;
+        let mut out = Vec::with_capacity(24 + n * MAX_POLITIES * 2);
+        out.extend_from_slice(FIELD_SNAPSHOT_MAGIC);
+        out.extend_from_slice(&(self.width as u32).to_le_bytes());
+        out.extend_from_slice(&(self.height as u32).to_le_bytes());
+        out.extend_from_slice(&self.sim_days.to_le_bytes());
+        let q = |v: f32| (v / FIELD_MAX * 255.0).round().clamp(0.0, 255.0) as u8;
+        for data in [&self.land, &self.sea] {
+            for i in 0..n {
+                let px = data.get(i).copied().unwrap_or([0.0; MAX_POLITIES]);
+                out.extend(px.iter().map(|&v| q(v)));
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`FieldSnapshot::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 24 || &bytes[..8] != FIELD_SNAPSHOT_MAGIC {
+            return Err("not a field snapshot (bad magic)".into());
+        }
+        let width = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let height = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let sim_days = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let n = width
+            .checked_mul(height)
+            .filter(|&n| n > 0 && n <= SIM_W * SIM_H)
+            .ok_or_else(|| format!("field snapshot has invalid size {width}x{height}"))?;
+        let body = &bytes[24..];
+        if body.len() != n * MAX_POLITIES * 2 {
+            return Err(format!(
+                "field snapshot body is {} bytes, expected {} for {width}x{height}",
+                body.len(),
+                n * MAX_POLITIES * 2
+            ));
+        }
+        let scale = FIELD_MAX / 255.0;
+        let decode = |chunk: &[u8]| -> Vec<[f32; MAX_POLITIES]> {
+            chunk
+                .chunks_exact(MAX_POLITIES)
+                .map(|c| std::array::from_fn(|k| c[k] as f32 * scale))
+                .collect()
+        };
+        let (land, sea) = body.split_at(n * MAX_POLITIES);
+        Ok(Self {
+            width,
+            height,
+            land: decode(land),
+            sea: decode(sea),
+            sim_days,
+        })
+    }
+
+    /// RGBA8 texel data for the four field attachments (land 0..3, land 4..7,
+    /// sea 0..3, sea 4..7), `value / FIELD_MAX` quantized, row 0 = north.
+    pub fn attachment_bytes(&self) -> [Vec<u8>; 4] {
+        let n = self.width * self.height;
+        let q = |v: f32| (v / FIELD_MAX * 255.0).round().clamp(0.0, 255.0) as u8;
+        std::array::from_fn(|att| {
+            let data = if att < 2 { &self.land } else { &self.sea };
+            let off = (att % 2) * 4;
+            let mut out = Vec::with_capacity(n * 4);
+            for i in 0..n {
+                let px = data.get(i).copied().unwrap_or([0.0; MAX_POLITIES]);
+                out.extend((0..4).map(|c| q(px[off + c])));
+            }
+            out
+        })
     }
 }
 
@@ -442,6 +519,7 @@ pub struct GpuFieldSim {
     sim_program: glow::Program,
     splat_program: glow::Program,
     down_program: glow::Program,
+    seed_program: glow::Program,
     vao: glow::VertexArray,
     land_src_count: usize,
     sea_src_count: usize,
@@ -555,6 +633,8 @@ impl GpuFieldSim {
                 .map_err(|e| format!("splat program: {e}"))?;
             let down_program = compile_program(gl, FULLSCREEN_VERT_SHADER, DOWNSAMPLE_FRAG_SHADER)
                 .map_err(|e| format!("downsample program: {e}"))?;
+            let seed_program = compile_program(gl, FULLSCREEN_VERT_SHADER, SEED_FRAG_SHADER)
+                .map_err(|e| format!("seed program: {e}"))?;
 
             gl.use_program(Some(sim_program));
             for (name, unit) in [
@@ -577,6 +657,10 @@ impl GpuFieldSim {
             for (i, name) in ["u_f0", "u_f1", "u_f2", "u_f3"].iter().enumerate() {
                 set_sampler(gl, down_program, name, i as i32);
             }
+            gl.use_program(Some(seed_program));
+            for (i, name) in ["u_s0", "u_s1", "u_s2", "u_s3", "u_meta"].iter().enumerate() {
+                set_sampler(gl, seed_program, name, i as i32);
+            }
 
             let vao = gl.create_vertex_array()?;
 
@@ -592,6 +676,7 @@ impl GpuFieldSim {
                 sim_program,
                 splat_program,
                 down_program,
+                seed_program,
                 vao,
                 land_src_count: 0,
                 sea_src_count: 0,
@@ -620,6 +705,7 @@ impl GpuFieldSim {
             gl.delete_program(self.sim_program);
             gl.delete_program(self.splat_program);
             gl.delete_program(self.down_program);
+            gl.delete_program(self.seed_program);
             gl.delete_vertex_array(self.vao);
         }
     }
@@ -789,6 +875,76 @@ impl GpuFieldSim {
         }
     }
 
+    /// Restore both ping-pong states from a saved [`FieldSnapshot`] (typically
+    /// the 240x120 readback stored in a `.field` sidecar): the snapshot is
+    /// uploaded into temporary `GL_LINEAR` textures and drawn, bilinearly
+    /// upsampled and masked to land / navigable water, into both 1440x720
+    /// fp32 targets. Follow with a short [`GpuFieldSim::seed_burst`] settle so
+    /// the terrain-shaped edges re-sharpen (the snapshot is max-pooled).
+    pub fn seed_from_snapshot(&mut self, gl: &glow::Context, snap: &FieldSnapshot) -> Result<(), String> {
+        let n = snap.width * snap.height;
+        if n == 0 || snap.land.len() != n || snap.sea.len() != n {
+            return Err(format!(
+                "snapshot {}x{} has {} land / {} sea cells",
+                snap.width,
+                snap.height,
+                snap.land.len(),
+                snap.sea.len()
+            ));
+        }
+        let planes = snap.attachment_bytes();
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            let mut tex = Vec::with_capacity(4);
+            for plane in &planes {
+                match create_texture(
+                    gl,
+                    snap.width,
+                    snap.height,
+                    glow::RGBA8,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::LINEAR,
+                    Some(plane),
+                ) {
+                    Ok(t) => tex.push(t),
+                    Err(e) => {
+                        for t in tex {
+                            gl.delete_texture(t);
+                        }
+                        saved.restore(gl);
+                        return Err(e);
+                    }
+                }
+            }
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.use_program(Some(self.seed_program));
+            gl.bind_vertex_array(Some(self.vao));
+            set_f32(gl, self.seed_program, "u_max", FIELD_MAX);
+            for (i, &t) in tex.iter().enumerate() {
+                bind_tex(gl, i as u32, Some(t));
+            }
+            bind_tex(gl, 4, Some(self.meta_tex));
+            for target in &self.fields {
+                target.bind_draw(gl);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            for unit in 0..5 {
+                bind_tex(gl, unit, None);
+            }
+            for t in tex {
+                gl.delete_texture(t);
+            }
+            saved.restore(gl);
+        }
+        self.cur = 0;
+        self.sim_days = snap.sim_days;
+        Ok(())
+    }
+
     /// Bloom starting territories: `substeps` steps at a coarse `dt`.
     pub fn seed_burst(&mut self, gl: &glow::Context, params: &GpuSimParams, substeps: u32) {
         let mut burst = *params;
@@ -849,6 +1005,38 @@ impl GpuFieldSim {
             out.sim_days = self.sim_days;
             saved.restore(gl);
         }
+    }
+
+    /// Exact fp32 `(land, sea)` field values of raster pixel `(x, y)` (row 0 =
+    /// north). Four 1-texel reads: cheap, but they sync the GPU queue, so call
+    /// at a few Hz (debug inspector), not per substep.
+    pub fn read_pixel(&self, gl: &glow::Context, x: usize, y: usize) -> ([f32; MAX_POLITIES], [f32; MAX_POLITIES]) {
+        let (x, y) = (x.min(SIM_W - 1) as i32, y.min(SIM_H - 1) as i32);
+        let mut land = [0.0; MAX_POLITIES];
+        let mut sea = [0.0; MAX_POLITIES];
+        let mut px = [0.0f32; 4];
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fields[self.cur].fbo));
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            for (att, &attachment) in DRAW_BUFFERS.iter().enumerate() {
+                gl.read_buffer(attachment);
+                gl.read_pixels(
+                    x,
+                    y,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::FLOAT,
+                    glow::PixelPackData::Slice(bytemuck::cast_slice_mut(&mut px)),
+                );
+                let dst = if att < 2 { &mut land } else { &mut sea };
+                let off = (att % 2) * 4;
+                dst[off..off + 4].copy_from_slice(&px);
+            }
+            saved.restore(gl);
+        }
+        (land, sea)
     }
 
     /// Read the current fields back at full 1440x720 resolution (slow: for
@@ -1245,9 +1433,77 @@ void main() {
 }
 "#;
 
+/// Bilinear upsample of a saved snapshot into the full-resolution fields,
+/// masked so land influence never starts on open water and sea control never
+/// starts on land (the PDE would zero those on its first pass anyway).
+const SEED_FRAG_SHADER: &str = r#"#version 330 core
+uniform sampler2D u_s0;
+uniform sampler2D u_s1;
+uniform sampler2D u_s2;
+uniform sampler2D u_s3;
+uniform sampler2D u_meta;
+uniform float u_max;
+
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+
+void main() {
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    vec2 uv = gl_FragCoord.xy / vec2(textureSize(u_meta, 0));
+    int wc = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
+    float land_ok = (wc == 1 || wc == 3 || wc == 4) ? 0.0 : 1.0;
+    float sea_ok = (wc == 0) ? 0.0 : 1.0;
+    o0 = texture(u_s0, uv) * u_max * land_ok;
+    o1 = texture(u_s1, uv) * u_max * land_ok;
+    o2 = texture(u_s2, uv) * u_max * sea_ok;
+    o3 = texture(u_s3, uv) * u_max * sea_ok;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_snapshot_binary_round_trip() {
+        let mut s = FieldSnapshot::new();
+        s.sim_days = 123.25;
+        for (i, px) in s.land.iter_mut().enumerate() {
+            px[i % MAX_POLITIES] = (i % 97) as f32 / 96.0 * FIELD_MAX;
+        }
+        for (i, px) in s.sea.iter_mut().enumerate() {
+            px[(i + 3) % MAX_POLITIES] = (i % 53) as f32 / 52.0;
+        }
+        let bytes = s.to_bytes();
+        assert_eq!(&bytes[..8], FIELD_SNAPSHOT_MAGIC);
+        assert_eq!(bytes.len(), 24 + SNAP_W * SNAP_H * MAX_POLITIES * 2);
+        assert!(bytes.len() < 470_000);
+        let r = FieldSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!((r.width, r.height, r.sim_days), (SNAP_W, SNAP_H, 123.25));
+        let tol = FIELD_MAX / 255.0 * 0.51;
+        for (a, b) in s.land.iter().zip(&r.land).chain(s.sea.iter().zip(&r.sea)) {
+            for k in 0..MAX_POLITIES {
+                assert!((a[k] - b[k]).abs() <= tol, "{} vs {}", a[k], b[k]);
+            }
+        }
+        // Corruption is rejected, not mis-read.
+        assert!(FieldSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        assert!(FieldSnapshot::from_bytes(b"NFRC0001xxxxxxxxxxxxxxxx").is_err());
+    }
+
+    #[test]
+    fn seed_attachment_planes_pack_polities() {
+        let mut s = FieldSnapshot::new();
+        s.land[5][6] = FIELD_MAX;
+        s.sea[7][1] = FIELD_MAX * 0.5;
+        let planes = s.attachment_bytes();
+        assert!(planes.iter().all(|p| p.len() == SNAP_W * SNAP_H * 4));
+        assert_eq!(planes[1][5 * 4 + 2], 255); // land polity 6 -> attachment 1, channel 2
+        assert_eq!(planes[2][7 * 4 + 1], 128); // sea polity 1 -> attachment 2, channel 1
+        assert_eq!(planes[0].iter().map(|&b| b as u32).sum::<u32>(), 0);
+    }
 
     #[test]
     fn params_follow_era_rules() {

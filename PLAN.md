@@ -15,21 +15,15 @@ Real Earth geography drives power projection, logistics, and conflict on a smoot
 
 ## Roadmap
 
-### Phase 0 — Iteration, Telemetry & Bug-Report Foundation *(Next)*
-Build fast feedback loops before adding deeper simulation layers:
-1. **Live session logs (`runs/latest/`):**
-   - Append-only `events.jsonl` recording player actions, failed orders/placements (with exact reason and coordinates), battles, sieges, captures, blockades, and AI decisions.
-   - Periodic atomic `state.json` snapshot (every ~5 sim-days, on pause, and on exit) readable directly by agents and tools.
-2. **One-key bug report bundle (`F12` / HUD button):**
-   - Captures `screenshot.png`, frozen `state.json` (including camera pose, selection, and cursor lat/lon), and `recent_events.jsonl` into `runs/latest/reports/day_XXXX/` so any bug or balance surprise reproduces effortlessly.
-3. **Full Save / Load (`saves/*.json`):**
-   - Serialize complete campaign state (plus optional downsampled fluid seed for near-instant exact resume). Any bug report `state.json` also loads cleanly as a repro save.
-4. **Inspector / Debug Overlay (`F9`):**
-   - Live terrain/pixel diagnostics under cursor (`px`, `water_class`, `land_component`, `land_cond`, `arability`, `river_rank`, raw 8-polity land/sea field values) + GPU timing.
-5. **Headless balance soak runner (`examples/soak_sim.rs`):**
-   - Fast AI-vs-AI multi-hundred-day simulation emitting a compact balance scorecard (treasury curves, army/fleet churn, lane uptime, city counts, stalemate/snowball checks).
+### Phase 0 — Iteration, Telemetry & Bug-Report Foundation *(Done)*
+Implemented (`src/telemetry.rs`, `examples/soak_sim.rs`, `src/main.rs`, `src/gpu_sim.rs`):
+1. **Live session logs (`runs/latest/`):** Append-only `events.jsonl` + periodic atomic `state.json` (every 5 sim-days, on pause, on exit).
+2. **One-key bug report bundle (`F12` / HUD `Report` button):** Saves `screenshot.png`, frozen `state.json`, `state.field`, `recent_events.jsonl`, and `summary.txt` into `runs/latest/reports/day_XXXX_YY/`.
+3. **Full Save / Load (`saves/*.json` + `--load` / HUD `Load` menu):** Complete `serde_json` state plus 450 KB `.field` sidecar with ~2 ms GPU fluid restore via `seed_from_snapshot`.
+4. **Debug pixel inspector (`F9`):** Live exact GPU pixel readout (`px`, `water_class`, `land_component`, `land_cond`, `arability`, `river_rank`, raw 8-polity land/sea values) + frame timing.
+5. **Headless balance soak runner (`examples/soak_sim.rs`):** Fast AI-vs-AI multi-hundred-day balance scorecard (`~120 days/s`).
 
-### Phase 1 — Local Manpower, Levies & Real War Costs
+### Phase 1 — Local Manpower, Levies & Real War Costs *(Next)*
 Replace free border-village army spam with real demographic gravity:
 - Regional population / manpower pool tied to fertile basins and city size, regenerating slowly over years.
 - Raising an army draws tens of thousands of soldiers out of the surrounding basin (frontier outposts cannot raise grand armies — troops must muster in core regions and march or ship to the front).

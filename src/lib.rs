@@ -7,9 +7,11 @@
 //! * [`continuum_globe`]: the displaced-relief globe renderer, overlays and ribbons.
 //! * [`pathfind`]: continuous land / sea / amphibious A* routing on the raster.
 //! * [`campaign`]: cities, ports, shipping lanes, armies, fleets, economy and AI.
+//! * [`telemetry`]: session logs (`runs/`), save / load (`saves/`) and bug-report bundles.
 
 pub mod campaign;
 pub mod continuum;
 pub mod continuum_globe;
 pub mod gpu_sim;
 pub mod pathfind;
+pub mod telemetry;

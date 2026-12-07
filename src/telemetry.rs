@@ -1,0 +1,753 @@
+//! Live session telemetry, save / load and one-key bug-report bundles.
+//!
+//! Layout on disk (both directories are gitignored):
+//!
+//! ```text
+//! runs/
+//!   latest -> 20261207_142233_europe_med        (relative symlink)
+//!   20261207_142233_europe_med/
+//!     events.jsonl                               append-only, one JSON object per line
+//!     state.json                                 atomic live snapshot (every ~5 sim-days, on pause, on exit)
+//!     reports/day_0123_01/                       F12 bundle
+//!       screenshot.png  state.json  state.field  recent_events.jsonl  summary.txt
+//! saves/
+//!   20261207_143001_europe_med_d0123.json        SaveState
+//!   20261207_143001_europe_med_d0123.field       optional FieldSnapshot sidecar
+//! ```
+//!
+//! Every `state.json` (live, report or save) is a [`SaveState`], so any of
+//! them loads as a repro save (`--load <path>` / `NF_LOAD=<path>`).
+
+use crate::campaign::Campaign;
+use crate::continuum::Era;
+use crate::gpu_sim::FieldSnapshot;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SAVE_VERSION: u32 = 1;
+/// Recent `events.jsonl` lines kept in memory for instant bug reports.
+pub const RECENT_EVENTS_CAP: usize = 150;
+pub const RUNS_DIR: &str = "runs";
+pub const SAVES_DIR: &str = "saves";
+
+// ---------------------------------------------------------------------------
+// SaveState
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedCamera {
+    pub lat_rad: f32,
+    pub lon_rad: f32,
+    pub distance: f32,
+}
+
+/// Everything needed to reproduce what the player was looking at.
+#[derive(Serialize, Deserialize)]
+pub struct SaveState {
+    pub version: u32,
+    pub saved_at_unix: u64,
+    pub theater: String,
+    pub era: Era,
+    pub camera: SavedCamera,
+    pub paused: bool,
+    pub speed: f32,
+    /// `"None"`, `"Army(3)"`, `"Fleet(7)"`, `"City(1)"`, `"Port(12)"`.
+    pub selection: String,
+    /// Cursor `(lat_deg, lon_deg)` on the globe, if any.
+    pub hover_deg: Option<(f32, f32)>,
+    pub fps: f32,
+    pub last_substeps: u32,
+    pub campaign: Campaign,
+}
+
+// ---------------------------------------------------------------------------
+// Time / naming helpers
+// ---------------------------------------------------------------------------
+
+pub fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn unix_now_f64() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// UTC `YYYYMMDD_HHMMSS` for a unix timestamp (proleptic Gregorian).
+pub fn utc_stamp(unix: u64) -> String {
+    let days = (unix / 86_400) as i64;
+    let secs = unix % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}_{:02}{:02}{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+/// `"Europe & Med"` -> `"europe_med"`.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let out = out.trim_end_matches('_').to_string();
+    if out.is_empty() {
+        "campaign".into()
+    } else {
+        out
+    }
+}
+
+/// `saves/<YYYYMMDD_HHMMSS>_<theater>_d<day>.json`
+pub fn default_save_path(theater: &str, sim_day: f64) -> PathBuf {
+    Path::new(SAVES_DIR).join(format!(
+        "{}_{}_d{:04}.json",
+        utc_stamp(unix_now()),
+        slug(theater),
+        sim_day.max(0.0).floor() as u64
+    ))
+}
+
+/// The `.field` sidecar next to a `.json` save (`state.json` -> `state.field`).
+pub fn sidecar_path(json_path: &Path) -> PathBuf {
+    json_path.with_extension("field")
+}
+
+// ---------------------------------------------------------------------------
+// Atomic file IO
+// ---------------------------------------------------------------------------
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Write `bytes` to `path.tmp`, then rename over `path` (readers never see a
+/// half-written file).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = tmp_path(path);
+    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
+
+/// Pretty-printed JSON, written atomically.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(value).map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    write_atomic(path, &json)
+}
+
+/// Save `state` to `path` (JSON) plus the optional `<stem>.field` sidecar.
+pub fn save_game(path: &Path, state: &SaveState, snap: Option<&FieldSnapshot>) -> Result<(), String> {
+    write_json_atomic(path, state)?;
+    let side = sidecar_path(path);
+    match snap {
+        Some(s) => write_atomic(&side, &s.to_bytes())?,
+        // Never pair a fresh save with a stale sidecar from an older save.
+        None => {
+            let _ = fs::remove_file(&side);
+        }
+    }
+    Ok(())
+}
+
+/// Load a [`SaveState`] JSON plus its `.field` sidecar if one exists. The
+/// returned campaign still needs [`Campaign::restore_after_load`].
+pub fn load_game(path: &Path) -> Result<(SaveState, Option<FieldSnapshot>), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let state: SaveState = serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if state.version > SAVE_VERSION {
+        return Err(format!(
+            "{} is save version {} (this build reads <= {SAVE_VERSION})",
+            path.display(),
+            state.version
+        ));
+    }
+    let side = sidecar_path(path);
+    let snap = if side.exists() {
+        let b = fs::read(&side).map_err(|e| format!("read {}: {e}", side.display()))?;
+        Some(FieldSnapshot::from_bytes(&b).map_err(|e| format!("{}: {e}", side.display()))?)
+    } else {
+        None
+    };
+    Ok((state, snap))
+}
+
+/// Saves in `saves/*.json` and bug-report repros in
+/// `runs/latest/reports/*/state.json`, newest first.
+pub fn list_saves() -> Vec<PathBuf> {
+    list_saves_in(Path::new(SAVES_DIR), &Path::new(RUNS_DIR).join("latest"))
+}
+
+/// [`list_saves`] with explicit roots (`session_dir` holds `reports/`).
+pub fn list_saves_in(saves_dir: &Path, session_dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+    if let Ok(rd) = fs::read_dir(saves_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                found.push((mtime(&p), p));
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(session_dir.join("reports")) {
+        for e in rd.flatten() {
+            let p = e.path().join("state.json");
+            if p.is_file() {
+                found.push((mtime(&p), p));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// `true` for a bug-report bundle's `state.json`.
+pub fn is_report_state(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "state.json")
+        && path
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|r| r.file_name())
+            .is_some_and(|n| n == "reports")
+}
+
+/// Menu label: `[Save] 20261207_..._d0123` or `[Report] day_0123_01`.
+pub fn save_label(path: &Path) -> String {
+    if is_report_state(path) {
+        let dir = path.parent().and_then(|d| d.file_name()).map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        format!("[Report] {dir}")
+    } else {
+        let stem = path.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        format!("[Save] {stem}")
+    }
+}
+
+/// Encode an 8-bit PNG; `pixels` is tightly packed RGBA or RGB.
+pub fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
+    let n = width as usize * height as usize;
+    let color = if pixels.len() == n * 4 {
+        png::ColorType::Rgba
+    } else if pixels.len() == n * 3 {
+        png::ColorType::Rgb
+    } else {
+        return Err(format!("{} bytes is neither RGB nor RGBA for {width}x{height}", pixels.len()));
+    };
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, width, height);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut w = enc.write_header().map_err(|e| format!("png header: {e}"))?;
+        w.write_image_data(pixels).map_err(|e| format!("png data: {e}"))?;
+    }
+    write_atomic(path, &buf)
+}
+
+/// Write a bug-report bundle's data files into `dir` (the screenshot is
+/// written separately once the frame capture arrives).
+pub fn write_report_files(
+    dir: &Path,
+    state: &SaveState,
+    snap: &FieldSnapshot,
+    recent_events: &[String],
+    summary_txt: &str,
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    save_game(&dir.join("state.json"), state, Some(snap))?;
+    let mut ev = String::with_capacity(recent_events.iter().map(|l| l.len() + 1).sum());
+    for l in recent_events {
+        ev.push_str(l);
+        ev.push('\n');
+    }
+    write_atomic(&dir.join("recent_events.jsonl"), ev.as_bytes())?;
+    write_atomic(&dir.join("summary.txt"), summary_txt.as_bytes())
+}
+
+/// Human / agent-readable one-page summary of a [`SaveState`].
+pub fn summarize(state: &SaveState, extra: &str) -> String {
+    use std::fmt::Write as _;
+    let c = &state.campaign;
+    let mut s = String::new();
+    let _ = writeln!(s, "Natural Frontiers bug report");
+    let _ = writeln!(s, "saved_at   {} UTC ({})", utc_stamp(state.saved_at_unix), state.saved_at_unix);
+    let _ = writeln!(s, "theater    {}  |  era {:?}  |  day {:.2}", state.theater, state.era, c.sim_days);
+    let _ = writeln!(
+        s,
+        "camera     lat {:.2}°  lon {:.2}°  dist {:.2}",
+        state.camera.lat_rad.to_degrees(),
+        state.camera.lon_rad.to_degrees(),
+        state.camera.distance
+    );
+    let hover = state.hover_deg.map_or_else(|| "-".to_string(), |(a, b)| format!("{a:.3}°, {b:.3}°"));
+    let _ = writeln!(s, "cursor     {hover}  |  selection {}", state.selection);
+    let _ = writeln!(
+        s,
+        "sim        paused={} speed={}x  fps={:.0}  substeps/frame={}",
+        state.paused, state.speed, state.fps, state.last_substeps
+    );
+    let _ = writeln!(
+        s,
+        "entities   {} cities  {} ports  {} lanes  {} armies  {} fleets",
+        c.cities.len(),
+        c.ports.len(),
+        c.lanes.len(),
+        c.armies.len(),
+        c.fleets.len()
+    );
+    if let Some(g) = &c.game_over {
+        let _ = writeln!(s, "GAME OVER  {g}");
+    }
+    if !extra.is_empty() {
+        let _ = writeln!(s, "{extra}");
+    }
+    let _ = writeln!(s, "\n{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8} {:>7} {:>7}", "polity", "alive", "cities", "ports", "armies", "fleets", "treasury", "land_k", "sea_k");
+    for p in &c.polities {
+        let _ = writeln!(
+            s,
+            "{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8.0} {:>7.0} {:>7.0}",
+            truncate(&p.name, 18),
+            if p.alive { "yes" } else { "no" },
+            c.cities.iter().filter(|x| x.owner == p.id).count(),
+            c.ports.iter().filter(|x| x.owner == p.id).count(),
+            c.armies.iter().filter(|x| x.owner == p.id).count(),
+            c.fleets.iter().filter(|x| x.owner == p.id).count(),
+            p.treasury,
+            p.land_mass,
+            p.sea_mass
+        );
+    }
+    let _ = writeln!(s, "\nrecent log:");
+    for e in c.log.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+        let _ = writeln!(s, "  d{:<6.1} {}", e.day, e.text);
+    }
+    s
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+// ---------------------------------------------------------------------------
+// SessionRecorder
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct EventLine<'a> {
+    t_unix: f64,
+    day: f32,
+    kind: &'a str,
+    data: &'a serde_json::Value,
+}
+
+/// One play session's telemetry folder (`runs/<stamp>_<theater>/`).
+pub struct SessionRecorder {
+    root: PathBuf,
+    dir: PathBuf,
+    name: String,
+    events: Option<File>,
+    recent: VecDeque<String>,
+    report_seq: u32,
+    /// Highest campaign log `seq` already written to `events.jsonl`.
+    pub flushed_log_seq: u64,
+    /// Last write error (surfaced once in the HUD, then cleared).
+    pub last_error: Option<String>,
+}
+
+impl SessionRecorder {
+    /// Start a session under `runs/`.
+    pub fn start(theater: &str) -> Result<Self, String> {
+        Self::start_in(Path::new(RUNS_DIR), theater)
+    }
+
+    /// Start a session under `root`, pointing `root/latest` at it.
+    pub fn start_in(root: &Path, theater: &str) -> Result<Self, String> {
+        fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
+        let base = format!("{}_{}", utc_stamp(unix_now()), slug(theater));
+        let mut name = base.clone();
+        let mut k = 2;
+        // Two restarts within one second must not share a folder.
+        while root.join(&name).exists() {
+            name = format!("{base}_{k}");
+            k += 1;
+        }
+        let dir = root.join(&name);
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let events = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .map_err(|e| format!("open events.jsonl: {e}"))?;
+        let rec = Self {
+            root: root.to_path_buf(),
+            dir,
+            name,
+            events: Some(events),
+            recent: VecDeque::with_capacity(RECENT_EVENTS_CAP),
+            report_seq: 0,
+            flushed_log_seq: 0,
+            last_error: None,
+        };
+        rec.update_latest_link()?;
+        Ok(rec)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `runs/latest` (or the session dir itself where symlinks are unsupported).
+    pub fn latest_dir(&self) -> PathBuf {
+        let l = self.root.join("latest");
+        if l.exists() {
+            l
+        } else {
+            self.dir.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    fn update_latest_link(&self) -> Result<(), String> {
+        let link = self.root.join("latest");
+        if let Ok(meta) = fs::symlink_metadata(&link) {
+            if !meta.file_type().is_symlink() {
+                return Err(format!("{} exists and is not a symlink; leaving it alone", link.display()));
+            }
+        }
+        let tmp = self.root.join(format!(".latest.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(&self.name, &tmp).map_err(|e| format!("symlink {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &link).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("rename {} -> {}: {e}", tmp.display(), link.display())
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn update_latest_link(&self) -> Result<(), String> {
+        write_atomic(&self.root.join("LATEST"), self.name.as_bytes())
+    }
+
+    /// Append one `{"t_unix","day","kind","data"}` line to `events.jsonl`
+    /// (flushed immediately) and remember it for bug reports.
+    pub fn log_event(&mut self, sim_day: f32, kind: &str, data: serde_json::Value) {
+        let line = EventLine {
+            t_unix: (unix_now_f64() * 1000.0).round() / 1000.0,
+            day: if sim_day.is_finite() { sim_day } else { -1.0 },
+            kind,
+            data: &data,
+        };
+        let Ok(json) = serde_json::to_string(&line) else { return };
+        if let Some(f) = self.events.as_mut() {
+            let res = f.write_all(json.as_bytes()).and_then(|_| f.write_all(b"\n")).and_then(|_| f.flush());
+            if let Err(e) = res {
+                self.last_error = Some(format!("events.jsonl write failed: {e}"));
+                self.events = None;
+            }
+        }
+        if self.recent.len() == RECENT_EVENTS_CAP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(json);
+    }
+
+    /// Flush campaign log entries newer than [`Self::flushed_log_seq`] as
+    /// `campaign_event`s; reports evicted entries as a `log_gap`.
+    pub fn flush_campaign_log(&mut self, campaign: &Campaign) {
+        if campaign.log_seq() <= self.flushed_log_seq {
+            return;
+        }
+        let mut expect = self.flushed_log_seq + 1;
+        let fresh: Vec<_> = campaign.log_since(self.flushed_log_seq).cloned().collect();
+        for e in fresh {
+            if e.seq > expect {
+                self.log_event(
+                    e.day,
+                    "log_gap",
+                    serde_json::json!({ "missing_from_seq": expect, "missing_to_seq": e.seq - 1 }),
+                );
+            }
+            let polity = e.polity.map(|p| campaign.polity_name(p).to_string());
+            self.log_event(
+                e.day,
+                "campaign_event",
+                serde_json::json!({ "seq": e.seq, "polity_id": e.polity, "polity": polity, "text": e.text }),
+            );
+            expect = e.seq + 1;
+        }
+        self.flushed_log_seq = campaign.log_seq();
+    }
+
+    pub fn recent_events(&self) -> Vec<String> {
+        self.recent.iter().cloned().collect()
+    }
+
+    /// Atomically replace `state.json` in the session folder.
+    pub fn write_live_state(&self, state: &SaveState) -> Result<(), String> {
+        write_json_atomic(&self.dir.join("state.json"), state)
+    }
+
+    /// Create `reports/day_{day:04}_{seq:02}/` and return its path.
+    pub fn create_report_dir(&mut self, sim_day: f32) -> Result<PathBuf, String> {
+        let day = sim_day.max(0.0).floor() as u64;
+        loop {
+            self.report_seq += 1;
+            let dir = self.dir.join("reports").join(format!("day_{day:04}_{:02}", self.report_seq));
+            if !dir.exists() {
+                fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+                return Ok(dir);
+            }
+        }
+    }
+
+    /// `dir` as seen through `runs/latest` (for HUD toasts).
+    pub fn display_path(&self, dir: &Path) -> String {
+        match dir.strip_prefix(&self.dir) {
+            Ok(rel) => self.root.join("latest").join(rel).display().to_string(),
+            Err(_) => dir.display().to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::continuum::ContinuumWorld;
+    use std::sync::OnceLock;
+
+    fn world() -> &'static ContinuumWorld {
+        static W: OnceLock<ContinuumWorld> = OnceLock::new();
+        W.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+            ContinuumWorld::load_dir(&dir).expect("load continuum + overlays")
+        })
+    }
+
+    /// Unique temp dir, removed on drop.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let p = std::env::temp_dir().join(format!("nf_{tag}_{}_{nanos}", std::process::id()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn live_state() -> SaveState {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.rebuild_lanes(w);
+        let snap = FieldSnapshot::new();
+        c.on_snapshot(&snap);
+        for _ in 0..8 {
+            c.tick(0.5, w, &snap);
+        }
+        // Give an army standing orders so waypoints round-trip too.
+        let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        c.order_army(w, aid, 47.3_f32.to_radians(), 0.7_f32.to_radians()).unwrap();
+        SaveState {
+            version: SAVE_VERSION,
+            saved_at_unix: unix_now(),
+            theater: c.theater.clone(),
+            era: c.era,
+            camera: SavedCamera { lat_rad: 0.8, lon_rad: 0.2, distance: 2.1 },
+            paused: true,
+            speed: 2.0,
+            selection: format!("Army({aid})"),
+            hover_deg: Some((48.5, 2.25)),
+            fps: 118.0,
+            last_substeps: 3,
+            campaign: c,
+        }
+    }
+
+    #[test]
+    fn utc_stamp_and_slug() {
+        assert_eq!(utc_stamp(0), "19700101_000000");
+        assert_eq!(utc_stamp(951_782_400), "20000229_000000"); // leap day
+        assert_eq!(utc_stamp(1_796_655_753), "20261207_150233");
+        assert_eq!(slug("Europe & Med"), "europe_med");
+        assert_eq!(slug("Custom Start"), "custom_start");
+        assert_eq!(slug("  &&  "), "campaign");
+    }
+
+    #[test]
+    fn save_state_json_round_trip() {
+        let w = world();
+        let state = live_state();
+        let json = serde_json::to_string_pretty(&state).unwrap();
+        // Agent-readable: named fields, not tuple blobs.
+        assert!(json.contains("\"campaign\"") && json.contains("\"armies\"") && json.contains("\"throughput\""));
+        assert!(json.contains("\"era\": \"Napoleonic\""));
+        let mut back: SaveState = serde_json::from_str(&json).unwrap();
+        back.campaign.restore_after_load(w);
+        let (a, b) = (&state.campaign, &back.campaign);
+        assert_eq!(back.selection, state.selection);
+        assert_eq!(back.camera, state.camera);
+        assert_eq!(back.hover_deg, state.hover_deg);
+        assert_eq!(a.sim_days, b.sim_days);
+        assert_eq!(a.polities.len(), b.polities.len());
+        assert_eq!(a.cities.len(), b.cities.len());
+        assert_eq!(a.ports.len(), b.ports.len());
+        assert_eq!(a.lanes.len(), b.lanes.len());
+        assert!(!b.lanes.is_empty());
+        assert_eq!(a.armies.len(), b.armies.len());
+        assert_eq!(a.fleets.len(), b.fleets.len());
+        assert_eq!(a.log.len(), b.log.len());
+        assert_eq!(a.log_seq(), b.log_seq());
+        for (x, y) in a.lanes.iter().zip(&b.lanes) {
+            assert_eq!(x.samples.len(), y.samples.len(), "lane samples rebuilt");
+            assert_eq!(x.waypoints, y.waypoints);
+        }
+        for (x, y) in a.armies.iter().zip(&b.armies) {
+            assert_eq!((x.id, x.owner, x.lat, x.lon, x.strength), (y.id, y.owner, y.lat, y.lon, y.strength));
+            assert_eq!(x.waypoints, y.waypoints);
+            assert_eq!(x.supply, y.supply);
+        }
+        for (x, y) in a.polities.iter().zip(&b.polities) {
+            assert_eq!(x.treasury, y.treasury);
+            assert_eq!(x.armies_raised(), y.armies_raised());
+            assert_eq!(x.fleets_launched(), y.fleets_launched());
+        }
+        // The loaded campaign keeps simulating deterministically alongside the original.
+        let snap = FieldSnapshot::new();
+        let mut a = serde_json::from_str::<SaveState>(&json).unwrap().campaign;
+        a.restore_after_load(w);
+        let mut b = back.campaign;
+        for _ in 0..20 {
+            a.tick(0.5, w, &snap);
+            b.tick(0.5, w, &snap);
+        }
+        assert_eq!(a.sim_days, b.sim_days);
+        assert_eq!(a.armies.len(), b.armies.len());
+        assert_eq!(a.polities[0].treasury, b.polities[0].treasury);
+    }
+
+    #[test]
+    fn save_and_load_game_with_sidecar() {
+        let tmp = TempDir::new("save");
+        let state = live_state();
+        let mut snap = FieldSnapshot::new();
+        snap.land[1234][2] = 0.9;
+        snap.sea[777][5] = 1.1;
+        let path = tmp.0.join("saves").join("test_d0004.json");
+        save_game(&path, &state, Some(&snap)).unwrap();
+        assert!(path.exists() && sidecar_path(&path).exists());
+        assert!(!tmp_path(&path).exists(), "no stray .tmp");
+        let (back, side) = load_game(&path).unwrap();
+        assert_eq!(back.campaign.cities.len(), state.campaign.cities.len());
+        let side = side.expect("sidecar");
+        assert!((side.land[1234][2] - 0.9).abs() < 0.01 && (side.sea[777][5] - 1.1).abs() < 0.01);
+        // Re-saving without a snapshot drops the stale sidecar.
+        save_game(&path, &state, None).unwrap();
+        assert!(!sidecar_path(&path).exists());
+        assert!(load_game(&path).unwrap().1.is_none());
+        assert!(load_game(&tmp.0.join("missing.json")).is_err());
+    }
+
+    #[test]
+    fn session_recorder_writes_events_state_reports_and_latest() {
+        let tmp = TempDir::new("session");
+        let root = tmp.0.join("runs");
+        let state = live_state();
+
+        let mut rec = SessionRecorder::start_in(&root, "Europe & Med").unwrap();
+        assert!(rec.name().ends_with("_europe_med"));
+        let latest = root.join("latest");
+        assert!(fs::symlink_metadata(&latest).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&latest).unwrap(), PathBuf::from(rec.name()));
+
+        rec.log_event(3.5, "player_action", serde_json::json!({ "action": "found_city", "ok": false, "error": "too close" }));
+        rec.flush_campaign_log(&state.campaign);
+        let n_log = state.campaign.log.len();
+        rec.flush_campaign_log(&state.campaign); // idempotent
+        let ev = fs::read_to_string(rec.dir().join("events.jsonl")).unwrap();
+        let lines: Vec<&str> = ev.lines().collect();
+        assert_eq!(lines.len(), 1 + n_log);
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["kind"], "player_action");
+        assert_eq!(first["day"], 3.5);
+        assert_eq!(first["data"]["error"], "too close");
+        assert!(first["t_unix"].as_f64().unwrap() > 1.0e9);
+        assert!(lines[1].contains("\"campaign_event\""));
+        assert_eq!(rec.recent_events().len(), lines.len());
+
+        rec.write_live_state(&state).unwrap();
+        assert!(rec.dir().join("state.json").exists());
+        assert!(!rec.dir().join("state.json.tmp").exists());
+        let (live, _) = load_game(&latest.join("state.json")).unwrap();
+        assert_eq!(live.selection, state.selection);
+
+        let dir = rec.create_report_dir(123.7).unwrap();
+        assert!(dir.ends_with("reports/day_0123_01"));
+        let dir2 = rec.create_report_dir(123.9).unwrap();
+        assert!(dir2.ends_with("reports/day_0123_02"));
+        assert_eq!(rec.display_path(&dir), root.join("latest/reports/day_0123_01").display().to_string());
+        let summary = summarize(&state, "");
+        assert!(summary.contains("France") && summary.contains("selection Army("));
+        write_report_files(&dir, &state, &FieldSnapshot::new(), &rec.recent_events(), &summary).unwrap();
+        write_png(&dir.join("screenshot.png"), 2, 2, &[255u8; 16]).unwrap();
+        assert!(write_png(&dir.join("bad.png"), 2, 2, &[0u8; 5]).is_err());
+        for f in ["state.json", "state.field", "recent_events.jsonl", "summary.txt", "screenshot.png"] {
+            assert!(dir.join(f).is_file(), "{f}");
+        }
+        let png_bytes = fs::read(dir.join("screenshot.png")).unwrap();
+        assert_eq!(&png_bytes[1..4], b"PNG");
+        let (rep, rep_snap) = load_game(&dir.join("state.json")).unwrap();
+        assert!(rep_snap.is_some());
+        assert_eq!(rep.campaign.armies.len(), state.campaign.armies.len());
+
+        // A save plus the report show up in the Load menu, labeled.
+        let saves = tmp.0.join("saves");
+        save_game(&saves.join("a_d0001.json"), &state, None).unwrap();
+        let listed = list_saves_in(&saves, &latest);
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.iter().any(|p| save_label(p) == "[Report] day_0123_01"));
+        assert!(listed.iter().any(|p| save_label(p) == "[Save] a_d0001"));
+
+        // A second session in the same second gets its own folder and takes over `latest`.
+        let rec2 = SessionRecorder::start_in(&root, "Europe & Med").unwrap();
+        assert_ne!(rec2.dir(), rec.dir());
+        assert_eq!(fs::read_link(&latest).unwrap(), PathBuf::from(rec2.name()));
+    }
+}

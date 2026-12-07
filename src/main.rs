@@ -16,7 +16,9 @@ use natural_frontiers::continuum::{
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
-use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams};
+use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams, SIM_H, SIM_W};
+use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +36,14 @@ const SOURCE_PERIOD: f32 = 0.1;
 const BLOOM_SUBSTEPS_PER_FRAME: u32 = 10;
 /// Screen-space pick radius for markers (px).
 const PICK_PX: f32 = 18.0;
+/// Write `runs/<session>/state.json` at least this often (simulated days).
+const LIVE_STATE_PERIOD_DAYS: f64 = 5.0;
+/// Settle sweeps after restoring the fluid from a saved `.field` sidecar.
+const LOAD_SETTLE_SUBSTEPS: u32 = 20;
+/// Give up waiting for a bug-report screenshot after this long (real seconds).
+const REPORT_SHOT_TIMEOUT: f32 = 3.0;
+/// Debug inspector GPU pixel probe period (real seconds).
+const PROBE_PERIOD: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
@@ -75,6 +85,36 @@ enum Selection {
     Fleet(u32),
     City(u32),
     Port(u32),
+}
+
+impl Selection {
+    /// Inverse of the `Debug` form stored in saves (`"Army(3)"`, `"None"`).
+    fn parse(s: &str) -> Selection {
+        let Some((kind, rest)) = s.split_once('(') else { return Selection::None };
+        let Ok(id) = rest.trim_end_matches(')').trim().parse::<u32>() else { return Selection::None };
+        match kind.trim() {
+            "Army" => Selection::Army(id),
+            "Fleet" => Selection::Fleet(id),
+            "City" => Selection::City(id),
+            "Port" => Selection::Port(id),
+            _ => Selection::None,
+        }
+    }
+}
+
+/// A bug report whose data files are written and whose screenshot is pending.
+struct PendingReport {
+    dir: PathBuf,
+    display: String,
+    requested_at: Instant,
+    sim_day: f32,
+}
+
+/// Exact GPU field values at one raster pixel (debug inspector).
+struct DebugProbe {
+    px: (usize, usize),
+    land: [f32; MAX_POLITIES],
+    sea: [f32; MAX_POLITIES],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +190,24 @@ struct App {
     autoshot: Option<(PathBuf, f32, bool)>,
     /// Smoothed frame time (s) for the status line.
     frame_time: f32,
+    /// Live session telemetry (`runs/<session>/`); `None` with `NF_NO_TELEMETRY=1`.
+    recorder: Option<SessionRecorder>,
+    telemetry_enabled: bool,
+    /// Sim day of the last `state.json` write.
+    last_state_day: f64,
+    prev_paused: bool,
+    prev_speed: f32,
+    pending_report: Option<PendingReport>,
+    /// Fluid snapshot from a loaded save, seeded into the GPU on the next frame.
+    pending_seed: Option<FieldSnapshot>,
+    /// F9 pixel & GPU diagnostics panel.
+    debug: bool,
+    probe: Option<DebugProbe>,
+    since_probe: f32,
+    /// Smoothed CPU time spent in `gpu_frame` (ms).
+    gpu_ms: f32,
+    /// `NF_AUTO_REPORT=<secs>`: trigger one F12 report automatically (smoke tests).
+    auto_report: Option<(f32, bool)>,
 }
 
 fn c32(c: [f32; 3], a: f32) -> Color32 {
@@ -185,7 +243,7 @@ const WARN: Color32 = Color32::from_rgb(250, 190, 80);
 const BAD: Color32 = Color32::from_rgb(250, 120, 100);
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, world: ContinuumWorld) -> Result<Self, String> {
+    fn new(cc: &eframe::CreationContext<'_>, world: ContinuumWorld, load: Option<PathBuf>) -> Result<Self, String> {
         let gl = cc.gl.as_ref().ok_or("eframe glow context missing")?;
         let sim = GpuFieldSim::new(gl, &world)?;
         let globe = ContinuumGlobeRenderer::new(gl, &world)?;
@@ -233,6 +291,18 @@ impl App {
                 let after = std::env::var("NF_SCREENSHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
                 (PathBuf::from(p), after, false)
             }),
+            recorder: None,
+            telemetry_enabled: std::env::var("NF_NO_TELEMETRY").map_or(true, |v| v.is_empty() || v == "0"),
+            last_state_day: 0.0,
+            prev_paused: false,
+            prev_speed: 1.0,
+            pending_report: None,
+            pending_seed: None,
+            debug: std::env::var("NF_DEBUG").is_ok_and(|v| !v.is_empty() && v != "0"),
+            probe: None,
+            since_probe: 0.0,
+            gpu_ms: 0.0,
+            auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
         })
         .map(|mut app: Self| {
             if let Some(s) = std::env::var("NF_SPEED").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -251,24 +321,279 @@ impl App {
                     app.selection = Selection::Army(a.id);
                 }
             }
+            if app.recorder.is_none() {
+                app.start_session();
+            }
+            if let Some(path) = load {
+                if let Err(e) = app.load_from(&path) {
+                    eprintln!("--load {}: {e}", path.display());
+                    app.set_toast(format!("Load failed: {e}"), false);
+                }
+            }
+            app.prev_paused = app.paused;
+            app.prev_speed = app.speed;
             app
         })
     }
 
-    /// Opt-in automated screenshot (see `autoshot`).
-    fn autoshot(&mut self, ctx: &egui::Context) {
-        let Some((path, after, requested)) = self.autoshot.clone() else { return };
-        if !requested && self.start.elapsed().as_secs_f32() >= after {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
-            self.autoshot = Some((path.clone(), after, true));
+    // ---- Telemetry, save / load, bug reports --------------------------------
+
+    /// Start a fresh `runs/<stamp>_<theater>/` session (unless disabled).
+    fn start_session(&mut self) {
+        self.recorder = None;
+        if !self.telemetry_enabled {
+            return;
         }
+        match SessionRecorder::start(&self.theater) {
+            Ok(rec) => {
+                self.recorder = Some(rec);
+                let (era, theater) = (self.era, self.theater.clone());
+                self.log_event("campaign_start", json!({ "theater": theater, "era": era }));
+            }
+            Err(e) => {
+                eprintln!("telemetry disabled: {e}");
+                self.set_toast(format!("Telemetry disabled: {e}"), false);
+            }
+        }
+        self.last_state_day = self.campaign.sim_days;
+    }
+
+    fn log_event(&mut self, kind: &str, data: serde_json::Value) {
+        let day = self.campaign.sim_days as f32;
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.log_event(day, kind, data);
+        }
+    }
+
+    /// Log a player click / order / build attempt with its exact outcome.
+    fn log_action(&mut self, action: &str, at: Option<(f32, f32)>, result: &Result<String, String>) {
+        let (ok, msg) = match result {
+            Ok(m) => (true, m.as_str()),
+            Err(e) => (false, e.as_str()),
+        };
+        let (lat_deg, lon_deg) = at.map_or((None, None), |(a, b)| (Some(a.to_degrees()), Some(b.to_degrees())));
+        let data = json!({
+            "action": action,
+            "ok": ok,
+            "message": if ok { Some(msg) } else { None },
+            "error": if ok { None } else { Some(msg) },
+            "lat_deg": lat_deg,
+            "lon_deg": lon_deg,
+            "tool": format!("{:?}", self.tool),
+            "selection": format!("{:?}", self.selection),
+        });
+        self.log_event("player_action", data);
+    }
+
+    fn flush_campaign_log(&mut self) {
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.flush_campaign_log(&self.campaign);
+        }
+    }
+
+    /// Everything a repro needs, frozen now.
+    fn save_state(&self) -> SaveState {
+        SaveState {
+            version: telemetry::SAVE_VERSION,
+            saved_at_unix: telemetry::unix_now(),
+            theater: self.theater.clone(),
+            era: self.era,
+            camera: SavedCamera {
+                lat_rad: self.camera.lat,
+                lon_rad: self.camera.lon,
+                distance: self.camera.distance,
+            },
+            paused: self.paused,
+            speed: self.speed,
+            selection: format!("{:?}", self.selection),
+            hover_deg: self.hover.map(|(a, b)| (a.to_degrees(), b.to_degrees())),
+            fps: 1.0 / self.frame_time.max(1e-3),
+            last_substeps: self.last_substeps,
+            campaign: self.campaign.clone(),
+        }
+    }
+
+    /// Atomically refresh `runs/<session>/state.json`.
+    fn write_live_state(&mut self) {
+        self.last_state_day = self.campaign.sim_days;
+        if self.recorder.is_none() {
+            return;
+        }
+        self.flush_campaign_log();
+        let state = self.save_state();
+        if let Some(Err(e)) = self.recorder.as_ref().map(|r| r.write_live_state(&state)) {
+            eprintln!("live state: {e}");
+            self.set_toast(format!("state.json write failed: {e}"), false);
+        }
+    }
+
+    fn save_now(&mut self) {
+        let path = telemetry::default_save_path(&self.theater, self.campaign.sim_days);
+        let state = self.save_state();
+        match telemetry::save_game(&path, &state, Some(&self.snapshot)) {
+            Ok(()) => {
+                self.log_event("save", json!({ "path": path.display().to_string() }));
+                self.set_toast(format!("Saved: {}", path.display()), true);
+            }
+            Err(e) => {
+                self.log_event("save_failed", json!({ "path": path.display().to_string(), "error": e }));
+                self.set_toast(format!("Save failed: {e}"), false);
+            }
+        }
+    }
+
+    /// Load a save or bug-report `state.json` (plus `.field` sidecar) into the
+    /// live window. Loads start paused so the frozen moment can be inspected.
+    fn load_from(&mut self, path: &Path) -> Result<(), String> {
+        let (state, snap) = telemetry::load_game(path)?;
+        let mut campaign = state.campaign;
+        campaign.restore_after_load(&self.world);
+        self.era = campaign.era;
+        self.theater = state.theater;
+        self.campaign = campaign;
+        self.camera.lat = state.camera.lat_rad.clamp(-1.48, 1.48);
+        self.camera.lon = state.camera.lon_rad;
+        if state.camera.distance.is_finite() && state.camera.distance > 1.0 {
+            self.camera.distance = state.camera.distance;
+        }
+        if state.speed.is_finite() && state.speed > 0.0 {
+            self.speed = state.speed;
+        }
+        self.paused = true;
+        self.prev_paused = true;
+        self.prev_speed = self.speed;
+        self.selection = Selection::parse(&state.selection);
+        self.tool = Tool::Command;
+        let seeded = snap.is_some();
+        self.snapshot = snap.clone().unwrap_or_default();
+        self.pending_seed = snap;
+        self.needs_warmup = true;
+        self.sources_dirty = true;
+        self.ribbons_dirty = true;
+        self.last_state_day = self.campaign.sim_days;
+        let seq = self.campaign.log_seq();
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.flushed_log_seq = seq;
+        }
+        let (theater, era, day) = (self.theater.clone(), self.era, self.campaign.sim_days);
+        self.log_event(
+            "load",
+            json!({ "path": path.display().to_string(), "theater": theater, "era": era, "day": day, "field_sidecar": seeded }),
+        );
+        self.set_toast(
+            format!(
+                "Loaded {} (day {:.0}{}) — paused, Space resumes",
+                telemetry::save_label(path),
+                day,
+                if seeded { ", fluid restored" } else { ", re-blooming fluid" }
+            ),
+            true,
+        );
+        Ok(())
+    }
+
+    /// F12: write state / fluid / recent events / summary now, then grab the
+    /// screenshot on the next frame.
+    fn request_report(&mut self, ctx: &egui::Context) {
+        if self.pending_report.is_some() {
+            self.set_toast("A bug report is already being captured", false);
+            return;
+        }
+        if self.recorder.is_none() {
+            // An explicit report is always honoured, even with passive telemetry off.
+            match SessionRecorder::start(&self.theater) {
+                Ok(rec) => self.recorder = Some(rec),
+                Err(e) => {
+                    self.set_toast(format!("Report failed: {e}"), false);
+                    return;
+                }
+            }
+        }
+        self.flush_campaign_log();
+        let state = self.save_state();
+        let sim_day = self.campaign.sim_days as f32;
+        let extra = format!(
+            "frame      {:.1} ms  |  gpu_frame cpu {:.2} ms  |  bloom_left {}",
+            self.frame_time * 1000.0,
+            self.gpu_ms,
+            self.bloom_left
+        );
+        let summary = telemetry::summarize(&state, &extra);
+        let Some(rec) = self.recorder.as_mut() else { return };
+        let res = rec.create_report_dir(sim_day).and_then(|dir| {
+            telemetry::write_report_files(&dir, &state, &self.snapshot, &rec.recent_events(), &summary).map(|_| dir)
+        });
+        match res {
+            Ok(dir) => {
+                let display = rec.display_path(&dir);
+                self.pending_report = Some(PendingReport {
+                    dir,
+                    display,
+                    requested_at: Instant::now(),
+                    sim_day,
+                });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            }
+            Err(e) => {
+                self.log_event("bug_report_failed", json!({ "error": e }));
+                self.set_toast(format!("Report failed: {e}"), false);
+            }
+        }
+    }
+
+    fn finish_report(&mut self, p: PendingReport, image: Option<&egui::ColorImage>) {
+        let shot = image.map(|img| {
+            let [w, h] = img.size;
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for px in &img.pixels {
+                rgb.extend_from_slice(&[px.r(), px.g(), px.b()]);
+            }
+            let path = p.dir.join("screenshot.png");
+            // PNG-encode a retina frame off the UI thread.
+            std::thread::spawn(move || {
+                if let Err(e) = telemetry::write_png(&path, w as u32, h as u32, &rgb) {
+                    eprintln!("report screenshot: {e}");
+                }
+            });
+            [w, h]
+        });
+        self.log_event(
+            "bug_report",
+            json!({
+                "dir": p.dir.display().to_string(),
+                "report_day": p.sim_day,
+                "screenshot": shot.map(|[w, h]| format!("screenshot.png ({w}x{h})")),
+            }),
+        );
+        println!("bug report: {}", p.display);
+        let note = if shot.is_some() { "" } else { " (no screenshot)" };
+        self.set_toast(format!("Saved report: {}{note}", p.display), true);
+    }
+
+    /// Route `egui::Event::Screenshot` to the pending bug report and / or the
+    /// `NF_SCREENSHOT` autoshot (one capture can satisfy both).
+    fn handle_screenshots(&mut self, ctx: &egui::Context) {
         let shot = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
                 egui::Event::Screenshot { image, .. } => Some(image.clone()),
                 _ => None,
             })
         });
-        if let Some(img) = shot {
+        let Some(img) = shot else {
+            if self
+                .pending_report
+                .as_ref()
+                .is_some_and(|p| p.requested_at.elapsed().as_secs_f32() > REPORT_SHOT_TIMEOUT)
+            {
+                let p = self.pending_report.take().unwrap();
+                self.finish_report(p, None);
+            }
+            return;
+        };
+        if let Some(p) = self.pending_report.take() {
+            self.finish_report(p, Some(&img));
+        }
+        if let Some((path, _, true)) = self.autoshot.clone() {
             let [w, h] = img.size;
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             for px in &img.pixels {
@@ -279,6 +604,39 @@ impl App {
                 Err(e) => eprintln!("screenshot failed: {e}"),
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Per-frame telemetry: tail the campaign log, note pause / speed changes,
+    /// refresh `state.json` every few sim-days and on pause.
+    fn telemetry_frame(&mut self) {
+        self.flush_campaign_log();
+        if self.speed != self.prev_speed {
+            let (from, to) = (self.prev_speed, self.speed);
+            self.prev_speed = self.speed;
+            self.log_event("speed", json!({ "from": from, "to": to }));
+        }
+        if self.paused != self.prev_paused {
+            self.prev_paused = self.paused;
+            let paused = self.paused;
+            self.log_event("pause", json!({ "paused": paused }));
+            if paused {
+                self.write_live_state();
+            }
+        }
+        if self.campaign.sim_days - self.last_state_day >= LIVE_STATE_PERIOD_DAYS {
+            self.write_live_state();
+        }
+    }
+
+    /// Opt-in automated screenshot (see `autoshot`); the capture itself is
+    /// written by [`App::handle_screenshots`]. Waits for a pending bug report so
+    /// the window never closes before the report's own capture lands.
+    fn autoshot(&mut self, ctx: &egui::Context) {
+        let Some((path, after, requested)) = self.autoshot.clone() else { return };
+        if !requested && self.pending_report.is_none() && self.start.elapsed().as_secs_f32() >= after {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            self.autoshot = Some((path, after, true));
         }
     }
 
@@ -304,14 +662,18 @@ impl App {
             self.camera.distance = self.camera.distance.min(2.2);
         }
         self.set_toast(format!("New campaign: {theater}"), true);
+        // A restart is a new session folder (the old one keeps its final events).
+        self.start_session();
     }
 
     fn set_era(&mut self, era: Era) {
         if era == self.era {
             return;
         }
+        let from = self.era;
         self.era = era;
         self.campaign.set_era(&self.world, era);
+        self.log_event("era_change", json!({ "from": from, "to": era }));
         self.sources_dirty = true;
         self.ribbons_dirty = true;
         self.set_toast(format!("Era: {}", era.label()), true);
@@ -332,7 +694,21 @@ impl App {
             gpu.sim.reset(gl);
             gpu.sim.set_sources(gl, &land, &sea);
             self.bloom_left = 0;
-            if !land.is_empty() {
+            // A loaded save restores its fluid directly, then settles briefly.
+            let seeded = match self.pending_seed.take() {
+                Some(snap) => match gpu.sim.seed_from_snapshot(gl, &snap) {
+                    Ok(()) => {
+                        gpu.sim.seed_burst(gl, &GpuSimParams::from_era(self.era, WARMUP_DT), LOAD_SETTLE_SUBSTEPS);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("fluid seed failed, re-blooming: {e}");
+                        false
+                    }
+                },
+                None => false,
+            };
+            if !seeded && !land.is_empty() {
                 gpu.sim.seed_burst(gl, &GpuSimParams::from_era(self.era, WARMUP_DT), WARMUP_SUBSTEPS);
                 self.bloom_left = warmup_substeps(self.era).saturating_sub(WARMUP_SUBSTEPS);
             }
@@ -388,6 +764,19 @@ impl App {
             let (land, sea) = self.campaign.build_gpu_sources();
             gpu.sim.set_sources(gl, &land, &sea);
             self.sources_dirty = false;
+        }
+
+        // F9 inspector: exact fp32 field values under the cursor, a few times a second.
+        self.since_probe += real_dt;
+        if !self.debug {
+            self.probe = None;
+        } else if self.since_probe >= PROBE_PERIOD {
+            self.since_probe = 0.0;
+            self.probe = self.hover.map(|(lat, lon)| {
+                let (x, y) = self.world.latlon_to_px(lat, lon);
+                let (land, sea) = gpu.sim.read_pixel(gl, x, y);
+                DebugProbe { px: (x, y), land, sea }
+            });
         }
 
         if self.ribbons_dirty {
@@ -474,10 +863,15 @@ impl App {
             return;
         }
         let mut deselect = false;
+        let mut report = false;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) {
                 self.paused = !self.paused;
             }
+            if i.key_pressed(egui::Key::F9) {
+                self.debug = !self.debug;
+            }
+            report = i.key_pressed(egui::Key::F12);
             for (k, t) in [
                 (egui::Key::Num1, Tool::Command),
                 (egui::Key::Num2, Tool::FoundCity),
@@ -495,6 +889,9 @@ impl App {
             self.tool = Tool::Command;
             self.selection = Selection::None;
             self.ribbons_dirty = true;
+        }
+        if report {
+            self.request_report(ctx);
         }
     }
 
@@ -758,8 +1155,13 @@ impl App {
         let me = self.player();
         if self.campaign.awaiting_capital {
             if let Some((lat, lon)) = self.hover {
-                match self.campaign.found_custom_capital(&self.world, lat, lon) {
-                    Ok(()) => {
+                let r = self
+                    .campaign
+                    .found_custom_capital(&self.world, lat, lon)
+                    .map(|()| "Capital founded".to_string());
+                self.log_action("found_capital", Some((lat, lon)), &r);
+                match r {
+                    Ok(_) => {
                         self.needs_warmup = true;
                         self.ribbons_dirty = true;
                         self.set_toast("Your capital is founded. Rivals rise around you!", true);
@@ -772,6 +1174,8 @@ impl App {
         if self.tool == Tool::Command {
             self.selection = self.pick(pos, rect);
             self.ribbons_dirty = true;
+            let r = Ok(format!("{:?}", self.selection));
+            self.log_action("select", self.hover, &r);
             return;
         }
         let Some((lat, lon)) = self.hover else { return };
@@ -797,6 +1201,14 @@ impl App {
             }),
             Tool::Command => return,
         };
+        let action = match self.tool {
+            Tool::FoundCity => "found_city",
+            Tool::BuildPort => "build_port",
+            Tool::RaiseArmy => "raise_army",
+            Tool::BuildFleet => "build_fleet",
+            Tool::Command => "command",
+        };
+        self.log_action(action, Some((lat, lon)), &r);
         match r {
             Ok(msg) => {
                 self.sources_dirty = true;
@@ -831,6 +1243,12 @@ impl App {
             Selection::Army(_) | Selection::Fleet(_) => Err("That unit is not yours to command".into()),
             _ => Err("Select one of your Armies or Fleets first (tool [1])".into()),
         };
+        let action = match self.selection {
+            Selection::Army(_) => "order_army",
+            Selection::Fleet(_) => "order_fleet",
+            _ => "order",
+        };
+        self.log_action(action, Some((lat, lon)), &r);
         match r {
             Ok(m) => {
                 self.ribbons_dirty = true;
@@ -843,6 +1261,9 @@ impl App {
     // ---- UI -----------------------------------------------------------------
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let mut do_save = false;
+        let mut do_report = false;
+        let mut load_path: Option<PathBuf> = None;
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
@@ -894,6 +1315,32 @@ impl App {
                         self.start_campaign(t);
                     }
                     ui.separator();
+                    if ui.button("Save").on_hover_text("Save campaign + fluid to saves/").clicked() {
+                        do_save = true;
+                    }
+                    ui.menu_button("Load", |ui| {
+                        let saves = telemetry::list_saves();
+                        if saves.is_empty() {
+                            ui.label(RichText::new("No saves or reports yet").color(TEXT_DIM));
+                        }
+                        for p in saves.iter().take(30) {
+                            if ui.button(telemetry::save_label(p)).on_hover_text(p.display().to_string()).clicked() {
+                                load_path = Some(p.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.button("Report").on_hover_text("Save screenshot + state + events bundle (F12)").clicked() {
+                        do_report = true;
+                    }
+                    if ui
+                        .selectable_label(self.debug, "Debug")
+                        .on_hover_text("Toggle pixel & GPU diagnostics (F9)")
+                        .clicked()
+                    {
+                        self.debug = !self.debug;
+                    }
+                    ui.separator();
                     ui.checkbox(&mut self.overlays.sea, "Sea Control");
                     if ui.checkbox(&mut self.overlays.lanes, "Shipping Lanes").changed() {
                         self.ribbons_dirty = true;
@@ -903,6 +1350,113 @@ impl App {
                     ui.checkbox(&mut self.overlays.borders, "Ref Borders");
                     ui.checkbox(&mut self.overlays.ref_cities, "Ref Cities");
                 });
+            });
+        if do_save {
+            self.save_now();
+        }
+        if do_report {
+            self.request_report(ctx);
+        }
+        if let Some(p) = load_path {
+            if let Err(e) = self.load_from(&p) {
+                self.log_event("load_failed", json!({ "path": p.display().to_string(), "error": e }));
+                self.set_toast(format!("Load failed: {e}"), false);
+            }
+        }
+    }
+
+    // ---- F9 debug inspector ---------------------------------------------------
+
+    fn debug_panel(&self, ctx: &egui::Context) {
+        if !self.debug {
+            return;
+        }
+        let mono = |s: String| RichText::new(s).monospace().size(11.0);
+        egui::Area::new(egui::Id::new("debug_inspector"))
+            .anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(8, 12, 20, 232))
+                    .show(ui, |ui| {
+                        ui.set_max_width(340.0);
+                        ui.label(RichText::new("DEBUG INSPECTOR (F9)").small().strong().color(TEXT_HEAD));
+                        let w = &self.world;
+                        let c = &self.campaign;
+                        match self.hover {
+                            Some((lat, lon)) => {
+                                let (x, y) = w.latlon_to_px(lat, lon);
+                                let i = w.idx(x, y);
+                                let wc = w.water_class[i];
+                                ui.label(mono(format!("px ({x}, {y}) of {SIM_W}x{SIM_H}  {}", fmt_latlon(lat, lon, 2))));
+                                ui.label(mono(format!("water_class {wc} {}", water_class_name(wc))));
+                                ui.label(mono(format!(
+                                    "land_comp {}  sea_comp {}",
+                                    w.land_component(x, y, self.era),
+                                    w.sea_component(x, y, self.era)
+                                )));
+                                ui.label(mono(format!(
+                                    "elev_m {:.0}  rugged {:.2}  arab {:.2}",
+                                    w.elev_m[i],
+                                    w.ruggedness[i] as f32 / 255.0,
+                                    w.arability[i] as f32 / 255.0
+                                )));
+                                let [fx, fy] = w.river_flow[i];
+                                ui.label(mono(format!(
+                                    "land_cond {:.2}  river_rank {}  flow ({fx}, {fy})",
+                                    w.land_cond[i] as f32 / 255.0,
+                                    w.river_rank[i]
+                                )));
+                                let (land, sea, src) = match &self.probe {
+                                    Some(p) if p.px == (x, y) => (p.land, p.sea, "gpu px fp32"),
+                                    _ => (self.snapshot.sample_land(lat, lon), self.snapshot.sample_sea(lat, lon), "snapshot 240x120"),
+                                };
+                                ui.label(RichText::new(format!("FIELDS ({src})")).small().color(TEXT_DIM));
+                                let mut any = false;
+                                for (kind, vals) in [("land", land), ("sea ", sea)] {
+                                    for (pid, &v) in vals.iter().enumerate() {
+                                        if v > 0.0005 {
+                                            any = true;
+                                            let col = c.polities.get(pid).map_or(TEXT_DIM, |p| c32(lighten(p.color, 0.35), 1.0));
+                                            ui.label(mono(format!("{kind} P{pid} {:<14} {v:.3}", truncate(c.polity_name(pid), 14))).color(col));
+                                        }
+                                    }
+                                }
+                                if !any {
+                                    ui.label(mono("(no polity fields here)".into()).color(TEXT_DIM));
+                                }
+                            }
+                            None => {
+                                ui.label(mono("hover the globe for pixel data".into()).color(TEXT_DIM));
+                            }
+                        }
+                        ui.separator();
+                        ui.label(mono(format!(
+                            "FPS {:.0}  frame {:.1} ms  gpu_frame {:.2} ms",
+                            1.0 / self.frame_time.max(1e-3),
+                            self.frame_time * 1000.0,
+                            self.gpu_ms
+                        )));
+                        let (ls, ss) = self.gpu.lock().map_or((0, 0), |g| g.sim.source_counts());
+                        ui.label(mono(format!(
+                            "PDE substeps/frame {}  sources L{ls} S{ss}  bloom {}",
+                            self.last_substeps, self.bloom_left
+                        )));
+                        ui.label(mono(format!(
+                            "cities {} ports {} lanes {} armies {} fleets {}",
+                            c.cities.len(),
+                            c.ports.len(),
+                            c.lanes.len(),
+                            c.armies.len(),
+                            c.fleets.len()
+                        )));
+                        let session = self.recorder.as_ref().map_or_else(
+                            || "telemetry off (NF_NO_TELEMETRY)".to_string(),
+                            |r| format!("runs/latest -> {}", r.name()),
+                        );
+                        ui.label(mono(session).color(TEXT_DIM));
+                    });
             });
     }
 
@@ -1922,6 +2476,23 @@ impl App {
     }
 }
 
+fn water_class_name(wc: u8) -> &'static str {
+    match wc {
+        WATER_LAND => "land",
+        WATER_LAKE => "lake",
+        WATER_COASTAL => "coastal",
+        WATER_OPEN_OCEAN => "open_ocean",
+        WATER_SEA_ICE => "sea_ice",
+        WATER_SUEZ => "suez",
+        WATER_PANAMA => "panama",
+        _ => "?",
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
 /// Ten points alternating outer / inner radius, starting at the top.
 fn star(c: Pos2, r_out: f32, r_in: f32) -> Vec<Pos2> {
     (0..10)
@@ -2029,9 +2600,12 @@ impl eframe::App for App {
         let real_dt = frame_dt.min(0.1);
         self.last_frame = now;
         self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
+        self.handle_screenshots(ctx);
         self.handle_keys(ctx);
         if let Some(gl) = frame.gl().cloned() {
+            let t = Instant::now();
             self.gpu_frame(&gl, real_dt);
+            self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
         }
         // Keep the selection valid (units die, cities flip).
         match self.selection {
@@ -2042,6 +2616,14 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.left_panel(ctx);
         self.central(ctx);
+        self.debug_panel(ctx);
+        if let Some((after, false)) = self.auto_report {
+            if self.bloom_left == 0 && self.start.elapsed().as_secs_f32() >= after {
+                self.auto_report = Some((after, true));
+                self.request_report(ctx);
+            }
+        }
+        self.telemetry_frame();
         self.autoshot(ctx);
         if (self.paused || self.campaign.awaiting_capital || self.campaign.game_over.is_some()) && self.bloom_left == 0 {
             // Keep lane pulses and sea sheen animating, at a gentler rate.
@@ -2052,6 +2634,11 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if let Some(p) = self.pending_report.take() {
+            self.finish_report(p, None);
+        }
+        self.log_event("exit", json!({ "day": self.campaign.sim_days }));
+        self.write_live_state();
         if let (Some(gl), Ok(g)) = (gl, self.gpu.lock()) {
             g.sim.destroy(gl);
             g.globe.destroy(gl);
@@ -2067,7 +2654,22 @@ fn data_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("data")
 }
 
+/// `--load <path>` (or `--load=<path>`), else `NF_LOAD=<path>`.
+fn load_arg() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--load" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(p) = a.strip_prefix("--load=") {
+            return Some(PathBuf::from(p));
+        }
+    }
+    std::env::var("NF_LOAD").ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 fn main() -> eframe::Result<()> {
+    let load = load_arg();
     let dir = data_dir();
     let world = ContinuumWorld::load_dir(&dir).unwrap_or_else(|e| {
         eprintln!("Could not load Earth data from {}: {e}", dir.display());
@@ -2091,7 +2693,7 @@ fn main() -> eframe::Result<()> {
         "Natural Frontiers",
         options,
         Box::new(move |cc| {
-            let app = App::new(cc, world).map_err(|e| format!("GPU init failed: {e}"))?;
+            let app = App::new(cc, world, load).map_err(|e| format!("GPU init failed: {e}"))?;
             Ok(Box::new(app))
         }),
     )

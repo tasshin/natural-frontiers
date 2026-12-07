@@ -248,6 +248,71 @@ impl Smoke {
         println!("  lanes healthy at start: {healthy}/{}", self.campaign.lanes.len());
     }
 
+    /// Save / load fluid restore: readback -> `.field` bytes -> seed both
+    /// ping-pong targets -> readback again must reproduce the territories.
+    fn phase_d(&mut self, gl: &glow::Context, g: &mut Gpu) {
+        println!("== Phase D: save/load fluid seed round trip ==");
+        let mut before = FieldSnapshot::new();
+        g.sim.readback_snapshot(gl, &mut before);
+        let bytes = before.to_bytes();
+        let loaded = FieldSnapshot::from_bytes(&bytes).expect("sidecar decodes");
+        println!("  .field sidecar {} KB", bytes.len() / 1024);
+        g.sim.reset(gl);
+        unsafe { gl.finish() };
+        let t = Instant::now();
+        let seeded = g.sim.seed_from_snapshot(gl, &loaded);
+        unsafe { gl.finish() };
+        let seed_ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.check(seeded.is_ok(), format!("seed_from_snapshot {seeded:?}"));
+        // The very first run on a machine may add a one-off driver shader compile.
+        self.check(seed_ms < 100.0, format!("seed upload + draw {seed_ms:.1} ms (target < 30 ms warm)"));
+        let compare = |a: &FieldSnapshot, b: &FieldSnapshot| -> (f32, f32) {
+            let (mut sum, mut n, mut max) = (0.0f32, 0u32, 0.0f32);
+            for (x, y) in a.land.iter().zip(&b.land).chain(a.sea.iter().zip(&b.sea)) {
+                for k in 0..x.len() {
+                    if x[k] > 0.01 || y[k] > 0.01 {
+                        let d = (x[k] - y[k]).abs();
+                        sum += d;
+                        n += 1;
+                        max = max.max(d);
+                    }
+                }
+            }
+            (sum / n.max(1) as f32, max)
+        };
+        let capitals = [(48.86f32, 2.35f32, 0usize), (51.51, -0.13, 1), (48.21, 16.37, 2), (41.02, 28.95, 3), (40.42, -3.7, 4), (55.76, 37.62, 5), (30.04, 31.24, 6)];
+        let owned = |s: &FieldSnapshot| {
+            capitals
+                .iter()
+                .filter(|&&(la, lo, want)| s.dominant_land(la.to_radians(), lo.to_radians()).map(|d| d.0) == Some(want))
+                .count()
+        };
+        let mut after = FieldSnapshot::new();
+        g.sim.readback_snapshot(gl, &mut after);
+        let (mean, max) = compare(&before, &after);
+        // The 240x120 readback is max-pooled, so a bilinear re-seed reads slightly
+        // high at block edges until the settle pass relaxes it.
+        self.check(mean < 0.1, format!("seeded fields match the save: mean |d| {mean:.3}, max {max:.3}"));
+        self.check(owned(&after) == 7, format!("all 7 capitals keep their colour after seeding ({}/7)", owned(&after)));
+        let t = Instant::now();
+        g.sim.seed_burst(gl, &GpuSimParams::from_era(ERA, campaign::WARMUP_DT), 20);
+        unsafe { gl.finish() };
+        let settle_ms = t.elapsed().as_secs_f64() * 1000.0;
+        g.sim.readback_snapshot(gl, &mut after);
+        let (mean, max) = compare(&before, &after);
+        self.check(
+            mean < 0.08 && owned(&after) == 7,
+            format!("after 20-step settle ({settle_ms:.0} ms): mean |d| {mean:.3}, max {max:.3}, capitals {}/7", owned(&after)),
+        );
+        // F9 inspector probe agrees with a full-resolution readback.
+        let full = g.sim.readback_full(gl);
+        let (px, py) = self.world.latlon_to_px(48.86f32.to_radians(), 2.35f32.to_radians());
+        let (pl, ps) = g.sim.read_pixel(gl, px, py);
+        let i = py * full.width + px;
+        let same = pl == full.land[i] && ps == full.sea[i];
+        self.check(same && pl[0] > 0.3, format!("read_pixel({px},{py}) == readback_full (France land {:.3})", pl[0]));
+    }
+
     fn phase_b(&mut self, gl: &glow::Context, g: &mut Gpu) {
         println!("== Phase B: Europe & Med campaign sources ({DAYS:.0} days) ==");
         self.campaign.rebuild_lanes(&self.world);
@@ -388,6 +453,7 @@ impl eframe::App for Smoke {
             self.era_sweep(&gl, &mut g);
             self.phase_b(&gl, &mut g);
             self.phase_c(&gl, &mut g);
+            self.phase_d(&gl, &mut g);
             let lanes: Vec<(Vec<glam::Vec3>, [f32; 4], f32)> = self
                 .campaign
                 .lanes

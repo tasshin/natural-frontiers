@@ -13,6 +13,7 @@
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldSnapshot, FieldSource, SNAP_H, SNAP_W};
 use crate::pathfind::{find_army_route, find_sea_path};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -143,7 +144,7 @@ pub fn fleet_source(f: &Fleet) -> FieldSource {
 // Entities
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SupplyStatus {
     Supplied(f32),
     Strained(f32),
@@ -196,7 +197,7 @@ impl SupplyStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct City {
     pub id: u32,
     pub owner: usize,
@@ -220,7 +221,7 @@ impl City {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Port {
     pub id: u32,
     pub owner: usize,
@@ -237,7 +238,7 @@ pub struct Port {
     pub siege_by: Option<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShippingLane {
     pub owner: usize,
     pub from_port_id: u32,
@@ -248,11 +249,13 @@ pub struct ShippingLane {
     pub throughput: f32,
     /// Worst hostile choke point along the lane, if any.
     pub min_security_pos: Option<(f32, f32)>,
-    /// ~60 km resampling of `waypoints` used for security checks.
+    /// ~60 km resampling of `waypoints` used for security checks (derived:
+    /// not saved, rebuilt by [`Campaign::restore_after_load`]).
+    #[serde(skip)]
     pub samples: Vec<(f32, f32)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Army {
     pub id: u32,
     pub owner: usize,
@@ -269,7 +272,7 @@ pub struct Army {
     pub landing_penalty_days: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fleet {
     pub id: u32,
     pub owner: usize,
@@ -283,7 +286,7 @@ pub struct Fleet {
     pub in_combat: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Polity {
     pub id: usize,
     pub is_player: bool,
@@ -304,7 +307,19 @@ pub struct Polity {
     launched: u32,
 }
 
-#[derive(Clone, Debug)]
+impl Polity {
+    /// Armies ever raised (including the starting forces).
+    pub fn armies_raised(&self) -> u32 {
+        self.raised
+    }
+
+    /// Fleets ever launched (including the starting squadrons).
+    pub fn fleets_launched(&self) -> u32 {
+        self.launched
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BattlePulse {
     pub lat: f32,
     pub lon: f32,
@@ -320,11 +335,15 @@ impl BattlePulse {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogEntry {
     pub day: f32,
     pub polity: Option<usize>,
     pub text: String,
+    /// Monotonic sequence number (1-based) across the whole campaign, so
+    /// consumers (telemetry) can tail new entries even though `log` is capped.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// Per snapshot cell static statistics for the economy integral.
@@ -344,6 +363,7 @@ const SNAP_CELL_KKM2: f32 = 27.8;
 // Campaign
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Campaign {
     pub era: Era,
     pub theater: String,
@@ -361,9 +381,16 @@ pub struct Campaign {
     /// Custom Start before the player picked a capital.
     pub awaiting_capital: bool,
     pub game_over: Option<String>,
+    /// Total log entries ever pushed (the `seq` of the newest entry).
+    #[serde(default)]
+    log_seq: u64,
     next_id: u32,
     rng: u64,
+    /// Derived from the world raster: rebuilt by [`Campaign::restore_after_load`].
+    #[serde(skip)]
     snap_cells: Vec<SnapCell>,
+    /// Pathfinding cache (derived, not saved).
+    #[serde(skip)]
     lane_cache: HashMap<(u32, u32), Option<SeaRoute>>,
     last_snapshot_day: Option<f64>,
     ai_turn_rr: usize,
@@ -649,6 +676,7 @@ impl Campaign {
             lanes_dirty: true,
             awaiting_capital: false,
             game_over: None,
+            log_seq: 0,
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
             snap_cells: build_snap_cells(world),
@@ -810,10 +838,12 @@ impl Campaign {
     }
 
     pub fn push_log(&mut self, polity: Option<usize>, text: String) {
+        self.log_seq += 1;
         self.log.push(LogEntry {
             day: self.sim_days as f32,
             polity,
             text,
+            seq: self.log_seq,
         });
         if self.log.len() > LOG_CAP {
             let drop = self.log.len() - LOG_CAP;
@@ -894,6 +924,35 @@ impl Campaign {
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
         });
+    }
+
+    /// Sequence number of the newest log entry (0 if nothing was logged yet).
+    pub fn log_seq(&self) -> u64 {
+        self.log_seq
+    }
+
+    /// Log entries newer than `seq`, oldest first. Entries already evicted by
+    /// the log cap are gone; compare `seq` gaps to detect that.
+    pub fn log_since(&self, seq: u64) -> impl Iterator<Item = &LogEntry> {
+        self.log.iter().filter(move |e| e.seq > seq)
+    }
+
+    /// Rebuild the derived (non-serialized) state after deserializing a save:
+    /// snapshot-cell statistics, lane security samples and pathfinding caches.
+    pub fn restore_after_load(&mut self, world: &ContinuumWorld) {
+        self.snap_cells = build_snap_cells(world);
+        self.lane_cache.clear();
+        for lane in &mut self.lanes {
+            lane.samples = resample(&lane.waypoints, 60.0);
+        }
+        // Saves written before `seq` existed: renumber so tailing still works.
+        if self.log.iter().any(|e| e.seq == 0) {
+            let base = self.log_seq.saturating_sub(self.log.len() as u64);
+            for (i, e) in self.log.iter_mut().enumerate() {
+                e.seq = base + i as u64 + 1;
+            }
+            self.log_seq = self.log_seq.max(base + self.log.len() as u64);
+        }
     }
 
     // ---- Queries ----------------------------------------------------------

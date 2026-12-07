@@ -8,12 +8,12 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    fmt_men, warmup_substeps, Campaign, SupplyStatus, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST,
+    fmt_men, warmup_substeps, Campaign, SupplyStatus, TradeTrunk, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST,
     FLEET_CREW_K, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, PORT_COST, SAILOR_RADIUS_KM, TARGET_ARMY_LEVY_K, THEATERS, WARMUP_DT,
-    WARMUP_SUBSTEPS,
+    TRUNK_MIN_WEALTH, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
-    great_circle_km, latlon_to_unit, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
+    canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
@@ -227,6 +227,24 @@ fn c32(c: [f32; 3], a: f32) -> Color32 {
         (c[2].clamp(0.0, 1.0) * 255.0) as u8,
         (a.clamp(0.0, 1.0) * 255.0) as u8,
     )
+}
+
+/// Shipping-lane cargo (gold/day) mapped to a 0..1 ribbon volume (sqrt so
+/// mid-sized trunks still read clearly next to the imperial arteries).
+fn lane_volume(cargo_value: f32) -> f32 {
+    (cargo_value.max(0.0) / 1.6).sqrt().min(1.0)
+}
+
+/// `Brest > Greenland > Newfoundland` for a trade trunk (ASCII separator: the
+/// HUD font has no arrow glyph).
+fn trunk_chain(c: &Campaign, t: &TradeTrunk) -> String {
+    let name = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+    std::iter::once(t.from_port_id)
+        .chain(t.via_port_ids.iter().copied())
+        .chain(std::iter::once(t.to_port_id))
+        .map(name)
+        .collect::<Vec<_>>()
+        .join(" > ")
 }
 
 fn lighten(c: [f32; 3], t: f32) -> [f32; 3] {
@@ -792,17 +810,23 @@ impl App {
         if self.ribbons_dirty {
             self.ribbons_dirty = false;
             self.since_ribbons = 0.0;
-            let lanes: Vec<(Vec<Vec3>, [f32; 4], f32)> = if self.overlays.lanes {
+            let lanes: Vec<RibbonPath> = if self.overlays.lanes {
                 self.campaign
                     .lanes
                     .iter()
                     .map(|l| {
-                        let c = lighten(self.campaign.polities[l.owner].color, 0.35);
-                        (
-                            l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect(),
-                            [c[0], c[1], c[2], 0.95],
-                            l.throughput,
-                        )
+                        // Idle feeders draw thin and subtle; trunk arteries bold and bright.
+                        let vol = lane_volume(l.cargo_value);
+                        let c = lighten(self.campaign.polities[l.owner].color, 0.25 + 0.25 * vol);
+                        RibbonPath {
+                            width_scale: 0.55 + 1.30 * vol,
+                            ..RibbonPath::new(
+                                l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect(),
+                                [c[0], c[1], c[2], 0.55 + 0.42 * vol],
+                                l.throughput,
+                                true,
+                            )
+                        }
                     })
                     .collect()
             } else {
@@ -832,21 +856,11 @@ impl App {
                 let p = latlon_to_unit(la, lo);
                 leg.push(p);
                 if sea != leg_sea {
-                    out.push(RibbonPath {
-                        points: std::mem::replace(&mut leg, vec![p]),
-                        color,
-                        throughput: 1.0,
-                        at_sea: leg_sea,
-                    });
+                    out.push(RibbonPath::new(std::mem::replace(&mut leg, vec![p]), color, 1.0, leg_sea));
                     leg_sea = sea;
                 }
             }
-            out.push(RibbonPath {
-                points: leg,
-                color,
-                throughput: 1.0,
-                at_sea: leg_sea,
-            });
+            out.push(RibbonPath::new(leg, color, 1.0, leg_sea));
         }
         for f in &self.campaign.fleets {
             let selected = self.selection == Selection::Fleet(f.id);
@@ -856,12 +870,7 @@ impl App {
             let base = lighten(self.campaign.polities[f.owner].color, 0.55);
             let mut pts = vec![latlon_to_unit(f.lat, f.lon)];
             pts.extend(f.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)));
-            out.push(RibbonPath {
-                points: pts,
-                color: [base[0], base[1], base[2], if selected { 1.0 } else { 0.38 }],
-                throughput: 1.0,
-                at_sea: true,
-            });
+            out.push(RibbonPath::new(pts, [base[0], base[1], base[2], if selected { 1.0 } else { 0.38 }], 1.0, true));
         }
         out
     }
@@ -1831,6 +1840,22 @@ impl App {
             Selection::Port(id) => {
                 let Some(p) = c.ports.iter().find(|x| x.id == id) else { return };
                 ui.label(RichText::new(format!("Port of {} — {}", p.name, c.polity_name(p.owner))).strong().color(tint(p.owner)));
+                if p.is_entrepot() {
+                    ui.label(RichText::new("◆ Waystation / Entrepôt").small().strong().color(GOOD));
+                }
+                let wealth_col = if p.export_wealth >= TRUNK_MIN_WEALTH { TEXT_HEAD } else { TEXT_DIM };
+                ui.label(
+                    RichText::new(format!("Export wealth {:.2}{}", p.export_wealth, if p.export_wealth < TRUNK_MIN_WEALTH { " (too barren to anchor trade)" } else { "" }))
+                        .small()
+                        .color(wealth_col),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Own trade +{:.2}/d  •  Transit cargo +{:.2}/d",
+                        p.own_trade, p.transit_cargo
+                    ))
+                    .small(),
+                );
                 ui.label(
                     RichText::new(format!("Lane feed {:.2}  •  Blockade {:.0}%", p.incoming_lane_feed, p.blockade * 100.0))
                         .small(),
@@ -1922,10 +1947,29 @@ impl App {
     fn lanes_section(&mut self, ui: &mut egui::Ui) {
         let me = self.player();
         let c = &self.campaign;
-        let mine: Vec<_> = c.lanes.iter().filter(|l| l.owner == me).collect();
+        let mut mine: Vec<_> = c.lanes.iter().filter(|l| l.owner == me).collect();
+        mine.sort_by(|a, b| b.cargo_value.total_cmp(&a.cargo_value));
         ui.label(RichText::new(format!("SHIPPING LANES ({})", mine.len())).small().strong().color(TEXT_DIM));
         if mine.is_empty() {
             ui.label(RichText::new("Own two Ports to open a lane.").small().color(TEXT_DIM));
+        }
+        let trunks: Vec<&TradeTrunk> = c.trunks.iter().filter(|t| t.owner == me).collect();
+        if !trunks.is_empty() {
+            ui.label(RichText::new("Trade trunks").small().color(TEXT_DIM));
+            for t in trunks.iter().take(4) {
+                let col = if t.throughput > 0.6 { TEXT_HEAD } else if t.throughput > 0.2 { WARN } else { BAD };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(trunk_chain(c, t)).small().color(col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("+{:.2}/d", t.value)).small().strong().color(GOOD));
+                    });
+                });
+            }
+            if trunks.len() > 4 {
+                let rest: f32 = trunks[4..].iter().map(|t| t.value).sum();
+                ui.label(RichText::new(format!("…{} more  +{rest:.2}/d", trunks.len() - 4)).small().color(TEXT_DIM));
+            }
+            ui.add_space(2.0);
         }
         let name = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
         for l in mine {
@@ -1940,9 +1984,16 @@ impl App {
                 ui.label(RichText::new(format!("{} - {}", name(l.from_port_id), name(l.to_port_id))).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(RichText::new(format!("{:.0}%", l.throughput * 100.0)).small().strong().color(col));
+                    let cargo_col = if l.cargo_value > 0.005 { GOOD } else { TEXT_DIM };
+                    ui.label(RichText::new(format!("+{:.2}/d", l.cargo_value)).small().color(cargo_col));
                 });
             });
             let mut detail = format!("{:.0} km", l.sea_km);
+            if l.trunk_count > 0 {
+                detail.push_str(&format!("  •  {} trunk{}", l.trunk_count, if l.trunk_count == 1 { "" } else { "s" }));
+            } else {
+                detail.push_str("  •  feeder");
+            }
             if let Some((la, lo)) = l.min_security_pos {
                 detail.push_str(&format!("  •  choke {}", fmt_latlon(la, lo, 1)));
             }
@@ -2611,8 +2662,7 @@ impl App {
             WATER_COASTAL => "Coastal waters",
             WATER_OPEN_OCEAN => "Open ocean",
             WATER_SEA_ICE => "Sea ice",
-            WATER_SUEZ => "Suez isthmus / canal",
-            WATER_PANAMA => "Panama isthmus / canal",
+            WATER_SUEZ | WATER_PANAMA => canal_label(wc, self.campaign.era).unwrap_or("Canal"),
             _ => "?",
         };
         let header_col = if lines.is_empty() { TEXT_HEAD } else { Color32::from_rgb(190, 200, 218) };

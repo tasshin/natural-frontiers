@@ -137,7 +137,8 @@ struct LineVertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RibbonVertex {
     pos: [f32; 3],
-    /// Unit side vector (tangent x up); the shader offsets along it.
+    /// Side vector (tangent x up) scaled by the path's `width_scale`; the
+    /// shader offsets along it by `u_half_width`.
     side: [f32; 3],
     color: [f32; 4],
     /// `[distance_along_km / 1000, throughput 0..1, edge -1|+1]`
@@ -154,6 +155,16 @@ pub struct RibbonPath {
     pub throughput: f32,
     /// Sea path: hugs the water surface instead of the terrain.
     pub at_sea: bool,
+    /// Ribbon width multiplier: 1.0 for unit paths; shipping lanes scale with
+    /// cargo (`~0.55` idle feeder .. `~1.85` imperial trunk artery).
+    pub width_scale: f32,
+}
+
+impl RibbonPath {
+    /// A unit-width path.
+    pub fn new(points: Vec<Vec3>, color: [f32; 4], throughput: f32, at_sea: bool) -> Self {
+        Self { points, color, throughput, at_sea, width_scale: 1.0 }
+    }
 }
 
 /// Per-frame render options.
@@ -472,12 +483,13 @@ impl ContinuumGlobeRenderer {
         self.radius_grid.surface_radius(dir)
     }
 
-    /// Shipping lanes: `(points, color, throughput)`. Drawn as elevated arcs
-    /// over water with a hub-to-port pulse; low throughput flickers amber/red.
-    pub fn update_shipping_lanes(&mut self, gl: &glow::Context, lanes: &[(Vec<Vec3>, [f32; 4], f32)]) {
+    /// Shipping lanes, drawn as elevated arcs over water with a hub-to-port
+    /// pulse; low throughput flickers amber/red and `width_scale` follows the
+    /// cargo volume.
+    pub fn update_shipping_lanes(&mut self, gl: &glow::Context, lanes: &[RibbonPath]) {
         let mut verts = Vec::new();
-        for (points, color, throughput) in lanes {
-            build_ribbon(&mut verts, points, *color, *throughput, |_dir, s, total| {
+        for l in lanes {
+            build_ribbon(&mut verts, &l.points, l.color, l.throughput, l.width_scale, |_dir, s, total| {
                 // Gentle arch proportional to lane length, flat at both ends.
                 let arch = (0.018 * (total / 3000.0)).min(0.022);
                 1.004 + arch * (std::f32::consts::PI * s / total.max(1e-3)).sin()
@@ -492,7 +504,7 @@ impl ContinuumGlobeRenderer {
         let grid = &self.radius_grid;
         for p in paths {
             let at_sea = p.at_sea;
-            build_ribbon(&mut verts, &p.points, p.color, p.throughput, |dir, _s, _t| {
+            build_ribbon(&mut verts, &p.points, p.color, p.throughput, p.width_scale, |dir, _s, _t| {
                 if at_sea {
                     1.0035
                 } else {
@@ -651,12 +663,14 @@ fn densify_slerp(points: &[Vec3], max_step_rad: f32) -> Vec<Vec3> {
     out
 }
 
-/// Build a ribbon (two triangles per segment). `radius(dir, s_km, total_km)`.
+/// Build a ribbon (two triangles per segment). `radius(dir, s_km, total_km)`;
+/// `width_scale` multiplies the camera-scaled half-width.
 fn build_ribbon(
     out: &mut Vec<RibbonVertex>,
     points: &[Vec3],
     color: [f32; 4],
     throughput: f32,
+    width_scale: f32,
     radius: impl Fn(Vec3, f32, f32) -> f32,
 ) {
     if points.len() < 2 {
@@ -675,6 +689,7 @@ fn build_ribbon(
     }
     let total = s.max(1e-3);
     let thr = throughput.clamp(0.0, 1.0);
+    let width = width_scale.clamp(0.1, 4.0);
     let n = dense.len();
     let mut pos = Vec::with_capacity(n);
     let mut side = Vec::with_capacity(n);
@@ -684,7 +699,7 @@ fn build_ribbon(
         let next = dense[(i + 1).min(n - 1)];
         let tangent = (next - prev).normalize_or_zero();
         let sd = tangent.cross(d).normalize_or_zero();
-        side.push(sd);
+        side.push(sd * width);
         pos.push(d * radius(d, along[i], total));
     }
     for i in 0..n - 1 {
@@ -998,11 +1013,27 @@ mod tests {
     fn ribbon_builds_two_triangles_per_segment() {
         let pts = vec![latlon_to_unit(0.0, 0.0), latlon_to_unit(0.0, 1.0_f32.to_radians())];
         let mut out = Vec::new();
-        build_ribbon(&mut out, &pts, [1.0; 4], 0.8, |_, _, _| 1.01);
+        build_ribbon(&mut out, &pts, [1.0; 4], 0.8, 1.0, |_, _, _| 1.01);
         assert_eq!(out.len(), 4 * 6); // 1 deg -> 4 segments of 0.25 deg
         let last = out.last().unwrap();
         assert!((last.attr[0] * 1000.0 - 111.2).abs() < 1.0);
         assert!((Vec3::from_array(last.pos).length() - 1.01).abs() < 1e-5);
+        assert!((Vec3::from_array(last.side).length() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ribbon_width_scale_widens_side_offsets() {
+        let pts = vec![latlon_to_unit(0.0, 0.0), latlon_to_unit(0.0, 1.0_f32.to_radians())];
+        let (mut thin, mut bold) = (Vec::new(), Vec::new());
+        build_ribbon(&mut thin, &pts, [1.0; 4], 1.0, 0.55, |_, _, _| 1.0);
+        build_ribbon(&mut bold, &pts, [1.0; 4], 1.0, 1.85, |_, _, _| 1.0);
+        assert_eq!(thin.len(), bold.len());
+        for (t, b) in thin.iter().zip(&bold) {
+            assert_eq!(t.pos, b.pos, "centreline unchanged");
+            let (lt, lb) = (Vec3::from_array(t.side).length(), Vec3::from_array(b.side).length());
+            assert!((lt - 0.55).abs() < 1e-4 && (lb - 1.85).abs() < 1e-4, "{lt} {lb}");
+        }
+        assert!(RibbonPath::new(pts, [1.0; 4], 1.0, true).width_scale == 1.0);
     }
 
     #[test]

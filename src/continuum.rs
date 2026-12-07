@@ -91,7 +91,9 @@ pub struct EraParams {
     pub panama_open: bool,
     pub army_speed_km_per_day: f32,
     pub fleet_speed_km_per_day: f32,
-    /// Max effective shipping-lane reach before distance attenuation gets steep.
+    /// Max *single-leg* sea hop (km) between two ports. Longer voyages must
+    /// relay through intermediate waystation ports (e.g. Brest -> Greenland ->
+    /// Newfoundland in the Napoleonic era); trade trunks chain up to 4 legs.
     pub shipping_max_km: f32,
     /// Baseline land-influence decay (1/day), modulated by arability & conductance.
     pub land_decay: f32,
@@ -119,7 +121,7 @@ impl EraParams {
                 panama_open: false,
                 army_speed_km_per_day: 18.0,
                 fleet_speed_km_per_day: 80.0,
-                shipping_max_km: 1800.0,
+                shipping_max_km: 1200.0,
                 land_decay: 0.036,
                 shelf_land_decay: 0.30,
                 sea_decay: 0.034,
@@ -138,7 +140,7 @@ impl EraParams {
                 panama_open: false,
                 army_speed_km_per_day: 25.0,
                 fleet_speed_km_per_day: 160.0,
-                shipping_max_km: 7000.0,
+                shipping_max_km: 3200.0,
                 land_decay: 0.026,
                 shelf_land_decay: 0.30,
                 sea_decay: 0.026,
@@ -157,7 +159,7 @@ impl EraParams {
                 panama_open: false,
                 army_speed_km_per_day: 120.0,
                 fleet_speed_km_per_day: 380.0,
-                shipping_max_km: 14000.0,
+                shipping_max_km: 6500.0,
                 land_decay: 0.022,
                 shelf_land_decay: 0.28,
                 sea_decay: 0.022,
@@ -176,13 +178,25 @@ impl EraParams {
                 panama_open: true,
                 army_speed_km_per_day: 300.0,
                 fleet_speed_km_per_day: 650.0,
-                shipping_max_km: 20000.0,
+                shipping_max_km: 14000.0,
                 land_decay: 0.018,
                 shelf_land_decay: 0.26,
                 sea_decay: 0.018,
                 compete: 0.25,
             },
         }
+    }
+}
+
+/// Era-aware hover label for a canal pixel (`None` for other water classes).
+pub fn canal_label(water_class: u8, era: Era) -> Option<&'static str> {
+    let p = era.params();
+    match water_class {
+        WATER_SUEZ if p.suez_open => Some("Suez Canal (open)"),
+        WATER_SUEZ => Some("Suez isthmus (canal opens in Railway Age)"),
+        WATER_PANAMA if p.panama_open => Some("Panama Canal (open)"),
+        WATER_PANAMA => Some("Panama isthmus (canal opens in Modern era)"),
+        _ => None,
     }
 }
 
@@ -826,6 +840,21 @@ mod tests {
                 assert!(!w.is_land(la, lo, era), "{name} is land in {era:?}");
             }
         }
+    }
+
+    #[test]
+    fn single_leg_reach_grows_by_era() {
+        let reach: Vec<f32> = Era::ALL.iter().map(|e| e.params().shipping_max_km).collect();
+        assert_eq!(reach, vec![1200.0, 3200.0, 6500.0, 14000.0]);
+    }
+
+    #[test]
+    fn canal_labels_follow_the_era() {
+        assert_eq!(canal_label(WATER_SUEZ, Era::Napoleonic), Some("Suez isthmus (canal opens in Railway Age)"));
+        assert_eq!(canal_label(WATER_SUEZ, Era::Rail), Some("Suez Canal (open)"));
+        assert_eq!(canal_label(WATER_PANAMA, Era::Rail), Some("Panama isthmus (canal opens in Modern era)"));
+        assert_eq!(canal_label(WATER_PANAMA, Era::Modern), Some("Panama Canal (open)"));
+        assert_eq!(canal_label(WATER_COASTAL, Era::Modern), None);
     }
 
     #[test]

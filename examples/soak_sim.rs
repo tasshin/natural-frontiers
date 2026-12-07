@@ -293,6 +293,26 @@ impl CpuField {
 // Scorecard
 // ---------------------------------------------------------------------------
 
+/// One line per port: owner, export wealth, own trade, transit cargo, feed.
+fn port_lines(c: &Campaign) -> Vec<String> {
+    let mut ports: Vec<_> = c.ports.iter().collect();
+    ports.sort_by_key(|p| p.owner);
+    ports
+        .iter()
+        .map(|p| {
+            format!(
+                "{:<10} {:<18} W {:>5.2}  own {:>5.2}  transit {:>5.2}  feed {:>4.2}",
+                c.polities[p.owner].name.chars().take(10).collect::<String>(),
+                p.name.chars().take(18).collect::<String>(),
+                p.export_wealth,
+                p.own_trade,
+                p.transit_cargo,
+                p.incoming_lane_feed
+            )
+        })
+        .collect()
+}
+
 #[derive(Clone, Default)]
 struct Track {
     treasury_marks: [Option<f32>; 3],
@@ -304,6 +324,9 @@ struct Track {
     /// Lowest realm-wide levy health seen (after day 30).
     min_levy: f32,
     peak_men_k: f32,
+    /// Days alive with an empty treasury and a negative net income.
+    broke_days: f64,
+    min_treasury: f32,
 }
 
 fn main() {
@@ -335,6 +358,9 @@ fn main() {
     let mut snap = field.snapshot(&c);
     c.on_snapshot(&snap);
     let mut last_snap_day = c.sim_days;
+    let start_trade: Vec<(String, f32, f32)> =
+        c.polities.iter().map(|p| (p.name.clone(), p.trade_income, p.harvest_income)).collect();
+    let start_ports = port_lines(&c);
 
     let n = c.polities.len();
     let mut track = vec![
@@ -380,6 +406,10 @@ fn main() {
                 t.eliminated_day = Some(c.sim_days);
             }
             t.peak_treasury = t.peak_treasury.max(p.treasury);
+            t.min_treasury = t.min_treasury.min(p.treasury);
+            if p.alive && p.treasury <= 0.0 && p.net_income < 0.0 {
+                t.broke_days += dt as f64;
+            }
             t.peak_men_k = t.peak_men_k.max(p.soldiers_in_arms_k);
             if p.alive && c.sim_days > 30.0 && p.manpower_max_k > 1.0 {
                 t.min_levy = t.min_levy.min(p.manpower_health());
@@ -511,6 +541,12 @@ fn main() {
         if p.fleets_launched() > 15 {
             warns.push(format!("{}: fleet churn — {} fleets launched ({} alive)", p.name, p.fleets_launched(), fleets));
         }
+        if t.broke_days > 60.0 {
+            warns.push(format!(
+                "{}: deficit spiral — {:.0} days broke with negative net (min treasury {:.0})",
+                p.name, t.broke_days, t.min_treasury
+            ));
+        }
         if t.peak_treasury > 5000.0 {
             warns.push(format!("{}: runaway treasury — peak {:.0}, final {:.0}", p.name, t.peak_treasury, p.treasury));
         }
@@ -537,6 +573,38 @@ fn main() {
             p.trade_income,
             p.upkeep,
             p.net_income
+        );
+    }
+    println!();
+    println!(
+        "day-0 trade (harvest): {}",
+        start_trade
+            .iter()
+            .map(|(n, t, h)| format!("{} {t:.2} ({h:.2})", n.chars().take(10).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("  ")
+    );
+    println!("day-0 ports  (export wealth / own trade / transit):");
+    for l in &start_ports {
+        println!("  {l}");
+    }
+    println!("final ports:");
+    for l in port_lines(&c) {
+        println!("  {l}");
+    }
+    println!("top trunks:");
+    let pname = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?".to_string(), |p| p.name.clone());
+    for t in c.trunks.iter().take(8) {
+        let mut chain = vec![pname(t.from_port_id)];
+        chain.extend(t.via_port_ids.iter().map(|&v| pname(v)));
+        chain.push(pname(t.to_port_id));
+        println!(
+            "  {:<10} {:<48} {:>6.0} km  thr {:>3.0}%  +{:.2}/d",
+            c.polities[t.owner].name.chars().take(10).collect::<String>(),
+            chain.join(" → "),
+            t.total_km,
+            t.throughput * 100.0,
+            t.value
         );
     }
     if c.sim_days >= 200.0 && captures_second_half == 0 {

@@ -13,8 +13,9 @@
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldSnapshot, FieldSource, SNAP_H, SNAP_W};
 use crate::pathfind::{find_army_route, find_sea_path};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -100,6 +101,54 @@ pub const CAPTURE_KM: f32 = 85.0;
 pub const CAPTURE_DAYS: f32 = 4.0;
 
 pub const LANE_MIN_KM: f32 = 180.0;
+
+// ---- Sea lanes & maritime trade (Phase 2a) ----
+
+/// Partners each port tries to route a direct sea leg to (nearest first).
+const LANE_CANDIDATES: usize = 6;
+/// Per-port leg budget when adding local legs beyond the spanning forest.
+const LANE_MAX_LEGS: usize = 3;
+/// Ports this close (km, land anchors) share a hinterland ("sister ports").
+pub const LANE_SISTER_KM: f32 = 220.0;
+/// Sister ports may link by a short coastal feeder below [`LANE_MIN_KM`].
+const SISTER_FEEDER_MIN_KM: f32 = 40.0;
+/// Legs longer than this count as long-haul for sister deduplication.
+const LANE_LONG_HAUL_KM: f32 = 600.0;
+/// Shortcut cross-links added per realm when the graph detour is this much
+/// longer than the direct leg.
+const LANE_SHORTCUT_RATIO: f32 = 1.6;
+const LANE_MAX_SHORTCUTS: usize = 2;
+/// Radius (km) of the friendly land basin a Port exports from.
+pub const PORT_HINTERLAND_KM: f32 = 420.0;
+/// Hinterland proximity weight `1 / (1 + (d / HINTERLAND_FALLOFF_KM)^2)`.
+const HINTERLAND_FALLOFF_KM: f32 = 180.0;
+/// Export wealth per unit of labor-weighted arable cell area (same integrand
+/// as the harvest).
+const EXPORT_LAND_RATE: f32 = 1.0;
+/// Export wealth per City `size * (0.4 + 0.6 * arability)`.
+const EXPORT_CITY_RATE: f32 = 0.6;
+/// Both trunk endpoints need at least this export wealth.
+pub const TRUNK_MIN_WEALTH: f32 = 0.12;
+/// Endpoints closer than this (km) share a basin: no domestic trunk.
+pub const TRUNK_MIN_SPAN_KM: f32 = 320.0;
+/// Max sea legs per trunk.
+pub const TRUNK_MAX_HOPS: usize = 4;
+/// Max total trunk length in single-leg reaches.
+const TRUNK_MAX_REACH: f32 = 3.2;
+/// Trunks kept per port (by potential).
+const TRUNKS_PER_PORT: usize = 3;
+/// Gold/day a well-connected port earns per unit of export wealth.
+pub const TRADE_SHARE: f32 = 0.55;
+/// A port's trade budget saturates once its trunks' summed potential reaches
+/// this multiple of its own export wealth.
+const TRADE_SATURATION: f32 = 1.2;
+/// Entrepôt bonus per relay waystation (max [`ENTREPOT_MAX_VIAS`]).
+pub const ENTREPOT_BONUS: f32 = 0.15;
+const ENTREPOT_MAX_VIAS: usize = 2;
+/// `incoming_lane_feed = (own_trade + transit_cargo) / FEED_PER_GOLD` (+ lifeline).
+const FEED_PER_GOLD: f32 = 0.8;
+/// Feed of a port with at least one open lane, even before trade flows.
+const FEED_LIFELINE: f32 = 0.15;
 /// Treasury per day per unit of (area-weighted arable land x labor x control
 /// share). Raised from 0.16 with Phase 1 to offset the labor penalty of
 /// mobilized basins and the heavier per-man army / naval upkeep.
@@ -123,6 +172,14 @@ pub fn warmup_substeps(era: Era) -> u32 {
     let scale = ratio(era) / ratio(Era::Napoleonic);
     ((600.0 * scale).round() as u32).clamp(300, 1200)
 }
+/// Daily surplus the AI keeps after paying for a new standard corps.
+const AI_FISCAL_MARGIN: f32 = 0.30;
+/// Net income (gold/day) the AI needs before raising a non-existential army.
+pub const AI_ARMY_MIN_NET: f32 = TARGET_ARMY_LEVY_K * ARMY_UPKEEP_PER_K + AI_FISCAL_MARGIN;
+/// Net income the AI needs before launching a squadron.
+pub const AI_FLEET_MIN_NET: f32 = FLEET_UPKEEP + AI_FISCAL_MARGIN;
+/// Net income enough to launch an escort for a threatened / unguarded trade network.
+pub const AI_ESCORT_MIN_NET: f32 = 0.45;
 /// AI realms only defend (no offensives) during the opening days.
 pub const AI_CALM_DAYS: f32 = 30.0;
 
@@ -294,7 +351,9 @@ pub struct Port {
     pub land_lon: f32,
     pub water_lat: f32,
     pub water_lon: f32,
-    /// Sum of connected lanes' throughput (0..2).
+    /// Harbour land-influence pump (0..2): the trade actually handled here
+    /// (`own_trade + transit_cargo`) plus a small lifeline while any connected
+    /// lane is open. Drives the port's land source and harbour sailor pool.
     pub incoming_lane_feed: f32,
     /// 0 = open sea lanes, 1 = fully blockaded.
     pub blockade: f32,
@@ -304,9 +363,45 @@ pub struct Port {
     /// the port is heavily blockaded).
     #[serde(default)]
     pub shipyard_cooldown: f32,
+    /// Hinterland export capacity drawn from the owner's surrounding land
+    /// basin (within [`PORT_HINTERLAND_KM`]); sister ports split a shared basin.
+    #[serde(default)]
+    pub export_wealth: f32,
+    /// Gold/day of multi-hop trunk trade relayed *through* this port.
+    #[serde(default)]
+    pub transit_cargo: f32,
+    /// Gold/day of trunk trade originating or terminating here.
+    #[serde(default)]
+    pub own_trade: f32,
 }
 
 impl Port {
+    /// A fresh, idle harbour: `land` / `water` anchors as `(lat, lon)`.
+    pub fn new(id: u32, owner: usize, name: &str, land: (f32, f32), water: (f32, f32)) -> Self {
+        Self {
+            id,
+            owner,
+            name: name.to_string(),
+            land_lat: land.0,
+            land_lon: land.1,
+            water_lat: water.0,
+            water_lon: water.1,
+            incoming_lane_feed: 0.0,
+            blockade: 0.0,
+            siege: 0.0,
+            siege_by: None,
+            shipyard_cooldown: 0.0,
+            export_wealth: 0.0,
+            transit_cargo: 0.0,
+            own_trade: 0.0,
+        }
+    }
+
+    /// Relay hub: more cargo passes through than starts or ends here.
+    pub fn is_entrepot(&self) -> bool {
+        self.transit_cargo > self.own_trade && self.transit_cargo > 0.1
+    }
+
     /// Shipyard frozen by a heavy blockade.
     pub fn shipyard_halted(&self) -> bool {
         self.blockade > SHIPYARD_HALT_BLOCKADE
@@ -328,6 +423,29 @@ pub struct ShippingLane {
     /// not saved, rebuilt by [`Campaign::restore_after_load`]).
     #[serde(skip)]
     pub samples: Vec<(f32, f32)>,
+    /// Gold/day of trunk trade sailing across this physical sea leg.
+    #[serde(default)]
+    pub cargo_value: f32,
+    /// Trade trunks routed over this leg.
+    #[serde(default)]
+    pub trunk_count: u16,
+}
+
+/// A port-to-port trade route over one realm's sea-leg graph (1..=4 legs,
+/// relayed through waystation ports). Rebuilt on every snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TradeTrunk {
+    pub owner: usize,
+    pub from_port_id: u32,
+    pub to_port_id: u32,
+    /// Intermediate relay ports in sailing order (e.g. `[greenland]`).
+    pub via_port_ids: Vec<u32>,
+    /// Total sea distance along the chain.
+    pub total_km: f32,
+    /// Weakest leg's throughput (end-to-end choking).
+    pub throughput: f32,
+    /// Gold/day this trunk earns its owner.
+    pub value: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -538,6 +656,8 @@ struct SnapCell {
     arability: f32,
     /// Rural levy capacity (k men): `area * land_frac * arability * LEVY_DENSITY`.
     levy_k: f32,
+    /// Unit vector of the cell centre (hinterland distance checks).
+    center: Vec3,
 }
 
 /// Equator snapshot cell area in thousand km^2 (1.5 deg x 1.5 deg).
@@ -600,6 +720,9 @@ pub struct Campaign {
     pub cities: Vec<City>,
     pub ports: Vec<Port>,
     pub lanes: Vec<ShippingLane>,
+    /// Active trade trunks over the lane graph (derived each snapshot).
+    #[serde(default)]
+    pub trunks: Vec<TradeTrunk>,
     pub armies: Vec<Army>,
     pub fleets: Vec<Fleet>,
     pub pulses: Vec<BattlePulse>,
@@ -632,10 +755,6 @@ pub struct Campaign {
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
 type SeaRoute = (Vec<(f32, f32)>, f32);
-/// Candidate lane: (partner port index, waypoints, km).
-type LaneCandidate = (usize, Vec<(f32, f32)>, f32);
-/// Accepted lane: (port index a, port index b, waypoints, km).
-type LaneLink = (usize, usize, Vec<(f32, f32)>, f32);
 
 /// Seed data: `(name, lat_deg, lon_deg)`.
 type Site = (&'static str, f32, f32);
@@ -675,7 +794,7 @@ const EUROPE: &[PolitySeed] = &[
         name: "Britain",
         color: C_RED,
         cities: &[("London", 51.51, -0.13), ("Manchester", 53.48, -2.24), ("Edinburgh", 55.95, -3.19), ("Dublin", 53.35, -6.26)],
-        ports: &[("Portsmouth", 50.80, -1.09), ("Gibraltar", 36.14, -5.35), ("Malta", 35.90, 14.51)],
+        ports: &[("Portsmouth", 50.80, -1.09), ("Dublin", 53.34, -6.20), ("Gibraltar", 36.14, -5.35), ("Malta", 35.90, 14.51)],
         armies: &[("Home Army", 51.30, 0.40)],
         fleets: &[("Channel Fleet", 50.40, -1.20), ("Mediterranean Fleet", 36.05, -5.10)],
     },
@@ -889,6 +1008,117 @@ fn resample(points: &[(f32, f32)], step_km: f32) -> Vec<(f32, f32)> {
     out
 }
 
+/// Port land anchors for hinterland export-wealth attribution.
+struct Hinterland {
+    /// `(owner, land anchor unit vector)` per port, in `Campaign::ports` order.
+    ports: Vec<(usize, Vec3)>,
+    /// `cos` of the hinterland radius as an angle.
+    cos_radius: f32,
+}
+
+impl Hinterland {
+    fn new(ports: &[Port]) -> Self {
+        Self {
+            ports: ports.iter().map(|p| (p.owner, latlon_to_unit(p.land_lat, p.land_lon))).collect(),
+            cos_radius: (PORT_HINTERLAND_KM / crate::continuum::EARTH_RADIUS_KM).cos(),
+        }
+    }
+
+    /// Credit `prod` produced at `at` to `owner`'s ports within
+    /// [`PORT_HINTERLAND_KM`]. Each port's proximity weight is
+    /// `w_k = 1 / (1 + (d_k / 180 km)^2)`; the cell exports the fraction its
+    /// *nearest* port can reach (`max w_k`), split among the ports in
+    /// proportion to `w_k`. Sister ports therefore divide a shared basin, and a
+    /// second harbour only adds the coverage it is genuinely closer to.
+    fn spread(&self, owner: usize, at: Vec3, prod: f32, out: &mut [f32]) {
+        if prod <= 0.0 {
+            return;
+        }
+        let mut hits: [(usize, f32); 16] = [(0, 0.0); 16];
+        let (mut n, mut sum, mut reach) = (0usize, 0.0f32, 0.0f32);
+        for (k, &(o, u)) in self.ports.iter().enumerate() {
+            if o != owner {
+                continue;
+            }
+            let dot = at.dot(u);
+            if dot < self.cos_radius {
+                continue;
+            }
+            let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+            let w = 1.0 / (1.0 + (d / HINTERLAND_FALLOFF_KM).powi(2));
+            if n < hits.len() {
+                hits[n] = (k, w);
+                n += 1;
+                sum += w;
+                reach = reach.max(w);
+            }
+        }
+        if sum <= 0.0 {
+            return;
+        }
+        for &(k, w) in &hits[..n] {
+            out[k] += prod * reach * w / sum;
+        }
+    }
+}
+
+/// Cheapest walk (cost `sea_km / max(throughput, 0.1)`) from local node `src`
+/// to every node using at most `max_hops` legs: `Some((nodes, lane indices))`
+/// with `nodes[0] == src`, or `None` when unreachable. `adj[u]` lists
+/// `(neighbour, lane index)`.
+fn hop_limited_paths(
+    src: usize,
+    adj: &[Vec<(usize, usize)>],
+    lanes: &[ShippingLane],
+    max_hops: usize,
+) -> Vec<Option<(Vec<usize>, Vec<usize>)>> {
+    let m = adj.len();
+    // dist[k][v]: best cost reaching v in exactly k legs; pred[k][v] = (u, lane).
+    let mut dist = vec![vec![f32::INFINITY; m]; max_hops + 1];
+    let mut pred = vec![vec![None::<(usize, usize)>; m]; max_hops + 1];
+    dist[0][src] = 0.0;
+    for k in 1..=max_hops {
+        for (u, nbrs) in adj.iter().enumerate() {
+            let du = dist[k - 1][u];
+            if !du.is_finite() {
+                continue;
+            }
+            for &(v, li) in nbrs {
+                let l = &lanes[li];
+                let c = du + l.sea_km / l.throughput.max(0.10);
+                if c < dist[k][v] {
+                    dist[k][v] = c;
+                    pred[k][v] = Some((u, li));
+                }
+            }
+        }
+    }
+    (0..m)
+        .map(|v| {
+            if v == src {
+                return None;
+            }
+            let k = (1..=max_hops).filter(|&k| dist[k][v].is_finite()).min_by(|&a, &b| dist[a][v].total_cmp(&dist[b][v]))?;
+            let (mut nodes, mut legs) = (vec![v], Vec::with_capacity(k));
+            let mut cur = v;
+            for kk in (1..=k).rev() {
+                let (u, li) = pred[kk][cur]?;
+                legs.push(li);
+                nodes.push(u);
+                cur = u;
+            }
+            nodes.reverse();
+            legs.reverse();
+            // A walk that loops back through a port is never cheaper than the
+            // simple path, but guard against ties anyway.
+            let mut seen = nodes.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            (seen.len() == nodes.len()).then_some((nodes, legs))
+        })
+        .collect()
+}
+
 fn ll(lat_deg: f32, lon_deg: f32) -> (f32, f32) {
     (lat_deg.to_radians(), lon_deg.to_radians())
 }
@@ -902,6 +1132,7 @@ impl Campaign {
             cities: Vec::new(),
             ports: Vec::new(),
             lanes: Vec::new(),
+            trunks: Vec::new(),
             armies: Vec::new(),
             fleets: Vec::new(),
             pulses: Vec::new(),
@@ -1116,20 +1347,7 @@ impl Campaign {
         let Some((wl, wo)) = world.nearest_water_near(at.0, at.1, self.era, 6) else { return };
         let (ll_, lo) = world.nearest_land_near(at.0, at.1, self.era, 2).unwrap_or(at);
         let id = self.next_id();
-        self.ports.push(Port {
-            id,
-            owner,
-            name: name.to_string(),
-            land_lat: ll_,
-            land_lon: lo,
-            water_lat: wl,
-            water_lon: wo,
-            incoming_lane_feed: 0.0,
-            blockade: 0.0,
-            siege: 0.0,
-            siege_by: None,
-            shipyard_cooldown: 0.0,
-        });
+        self.ports.push(Port::new(id, owner, name, (ll_, lo), (wl, wo)));
         self.lanes_dirty = true;
     }
 
@@ -1202,6 +1420,9 @@ impl Campaign {
         for lane in &mut self.lanes {
             lane.samples = resample(&lane.waypoints, 60.0);
         }
+        // Re-plan the sea-leg graph with this build's rules (older saves carry
+        // lanes built with a longer era reach); throughputs carry over.
+        self.lanes_dirty = true;
         // Saves written before `seq` existed: renumber so tailing still works.
         if self.log.iter().any(|e| e.seq == 0) {
             let base = self.log_seq.saturating_sub(self.log.len() as u64);
@@ -1522,7 +1743,15 @@ impl Campaign {
         })
     }
 
-    /// Rebuild every polity's port-to-port lane network (cheap when cached).
+    /// Rebuild every polity's sea-leg graph (cheap when routes are cached).
+    ///
+    /// Per realm: route direct legs (`LANE_MIN_KM ..= shipping_max_km`, or a
+    /// shorter coastal feeder between sister ports) to each port's nearest
+    /// partners, keep a Kruskal spanning forest so waystation
+    /// chains (Brest -> Greenland -> Newfoundland) always survive, add local
+    /// legs up to [`LANE_MAX_LEGS`] per port (no triangles, no legs "behind" a
+    /// nearer neighbour, no parallel long hauls from sister ports), then up to
+    /// [`LANE_MAX_SHORTCUTS`] cross-links that cut a long detour.
     pub fn rebuild_lanes(&mut self, world: &ContinuumWorld) {
         self.lanes_dirty = false;
         let max_km = self.era.params().shipping_max_km;
@@ -1534,53 +1763,152 @@ impl Campaign {
         let mut lanes = Vec::new();
         for pid in 0..self.polities.len() {
             let ports: Vec<Port> = self.ports.iter().filter(|p| p.owner == pid).cloned().collect();
-            if ports.len() < 2 {
+            let m = ports.len();
+            if m < 2 {
                 continue;
             }
-            let mut links: Vec<LaneLink> = Vec::new();
-            for i in 0..ports.len() {
-                let mut cands: Vec<(usize, f32)> = (0..ports.len())
-                    .filter(|&j| j != i)
-                    .map(|j| {
-                        (
-                            j,
-                            great_circle_km(ports[i].water_lat, ports[i].water_lon, ports[j].water_lat, ports[j].water_lon),
-                        )
-                    })
-                    .collect();
-                cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-                let mut routed: Vec<LaneCandidate> = Vec::new();
-                for &(j, _) in cands.iter().take(4) {
-                    if let Some((pts, km)) = self.lane_path(world, &ports[i], &ports[j]) {
-                        if (LANE_MIN_KM..=max_km).contains(&km) {
-                            routed.push((j, pts, km));
+            let water_km = |i: usize, j: usize| {
+                great_circle_km(ports[i].water_lat, ports[i].water_lon, ports[j].water_lat, ports[j].water_lon)
+            };
+            let land_km = |i: usize, j: usize| {
+                great_circle_km(ports[i].land_lat, ports[i].land_lon, ports[j].land_lat, ports[j].land_lon)
+            };
+
+            // 1. Routable direct legs, keyed (i < j).
+            let mut routes: HashMap<(usize, usize), SeaRoute> = HashMap::new();
+            for i in 0..m {
+                let mut near: Vec<(usize, f32)> =
+                    (0..m).filter(|&j| j != i).map(|j| (j, water_km(i, j))).filter(|c| c.1 <= max_km).collect();
+                near.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for &(j, _) in near.iter().take(LANE_CANDIDATES) {
+                    let key = (i.min(j), i.max(j));
+                    if routes.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some((pts, km)) = self.lane_path(world, &ports[key.0], &ports[key.1]) {
+                        // Sister ports get a short feeder so one long haul serves the basin.
+                        let min_km = if land_km(i, j) < LANE_SISTER_KM { SISTER_FEEDER_MIN_KM } else { LANE_MIN_KM };
+                        if (min_km..=max_km).contains(&km) {
+                            routes.insert(key, (pts, km));
                         }
-                    }
-                }
-                routed.sort_by(|a, b| a.2.total_cmp(&b.2));
-                let mut taken: Vec<usize> = Vec::new();
-                for (j, pts, km) in routed {
-                    if taken.len() >= 2 {
-                        break;
-                    }
-                    if let Some(&first) = taken.first() {
-                        let first_km = links
-                            .iter()
-                            .find(|l| (l.0 == i && l.1 == first) || (l.0 == first && l.1 == i))
-                            .map_or(km, |l| l.3);
-                        // Second link: a distinct basin, not a triangle edge.
-                        let triangle = links.iter().any(|l| (l.0 == first && l.1 == j) || (l.0 == j && l.1 == first));
-                        if triangle || km > 3.0 * first_km {
-                            continue;
-                        }
-                    }
-                    taken.push(j);
-                    if !links.iter().any(|l| (l.0 == i && l.1 == j) || (l.0 == j && l.1 == i)) {
-                        links.push((i, j, pts, km));
                     }
                 }
             }
-            for (i, j, pts, km) in links {
+            let mut edges: Vec<(usize, usize, f32)> = routes.iter().map(|(&(i, j), r)| (i, j, r.1)).collect();
+            edges.sort_by(|a, b| a.2.total_cmp(&b.2).then((a.0, a.1).cmp(&(b.0, b.1))));
+
+            let mut adj = vec![vec![false; m]; m];
+            let mut deg = vec![0usize; m];
+            let mut chosen: Vec<(usize, usize)> = Vec::new();
+            let link = |adj: &mut Vec<Vec<bool>>, deg: &mut Vec<usize>, chosen: &mut Vec<(usize, usize)>, i: usize, j: usize| {
+                adj[i][j] = true;
+                adj[j][i] = true;
+                deg[i] += 1;
+                deg[j] += 1;
+                chosen.push((i.min(j), i.max(j)));
+            };
+
+            // 2. Spanning forest: connectivity first, so no relay is ever dropped.
+            let mut uf: Vec<usize> = (0..m).collect();
+            fn find(uf: &mut [usize], mut x: usize) -> usize {
+                while uf[x] != x {
+                    uf[x] = uf[uf[x]];
+                    x = uf[x];
+                }
+                x
+            }
+            for &(i, j, _) in &edges {
+                let (ri, rj) = (find(&mut uf, i), find(&mut uf, j));
+                if ri != rj {
+                    uf[ri] = rj;
+                    link(&mut adj, &mut deg, &mut chosen, i, j);
+                }
+            }
+
+            // A sister of `i` (within LANE_SISTER_KM) already sails to `j` or to a sister of `j`.
+            let sister_dup = |adj: &Vec<Vec<bool>>, i: usize, j: usize| {
+                (0..m).any(|k| {
+                    k != i
+                        && k != j
+                        && land_km(i, k) < LANE_SISTER_KM
+                        && (0..m).any(|l| adj[k][l] && (l == j || (l != i && land_km(l, j) < LANE_SISTER_KM)))
+                })
+            };
+
+            // 3. Local legs, shortest first.
+            for i in 0..m {
+                let mut mine: Vec<(usize, f32)> = edges
+                    .iter()
+                    .filter_map(|&(a, b, km)| match (a == i, b == i) {
+                        (true, _) => Some((b, km)),
+                        (_, true) => Some((a, km)),
+                        _ => None,
+                    })
+                    .collect();
+                mine.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let shortest = mine.first().map_or(0.0, |c| c.1);
+                for (j, km) in mine {
+                    if deg[i] >= LANE_MAX_LEGS {
+                        break;
+                    }
+                    if adj[i][j] || deg[j] > LANE_MAX_LEGS || km > 3.0 * shortest {
+                        continue;
+                    }
+                    let triangle = (0..m).any(|k| adj[i][k] && adj[k][j]);
+                    let bearing_ij = bearing(ports[i].water_lat, ports[i].water_lon, ports[j].water_lat, ports[j].water_lon);
+                    // A nearer neighbour on (almost) the same heading already relays this way.
+                    let behind = (0..m).any(|k| {
+                            adj[i][k] && water_km(i, k) < water_km(i, j) && {
+                                let b = bearing(ports[i].water_lat, ports[i].water_lon, ports[k].water_lat, ports[k].water_lon);
+                                let d = (b - bearing_ij).rem_euclid(std::f32::consts::TAU);
+                                d.min(std::f32::consts::TAU - d) < 25.0_f32.to_radians()
+                            }
+                        });
+                    let dup = km > LANE_LONG_HAUL_KM && sister_dup(&adj, i, j);
+                    if !(triangle || behind || dup) {
+                        link(&mut adj, &mut deg, &mut chosen, i, j);
+                    }
+                }
+            }
+
+            // 4. Shortcut cross-links that cut a long detour on the graph.
+            for _ in 0..LANE_MAX_SHORTCUTS {
+                let mut dist = vec![vec![f32::INFINITY; m]; m];
+                for (i, row) in dist.iter_mut().enumerate() {
+                    row[i] = 0.0;
+                }
+                for &(i, j) in &chosen {
+                    let km = routes[&(i, j)].1;
+                    dist[i][j] = km;
+                    dist[j][i] = km;
+                }
+                for k in 0..m {
+                    for i in 0..m {
+                        for j in 0..m {
+                            let via = dist[i][k] + dist[k][j];
+                            if via < dist[i][j] {
+                                dist[i][j] = via;
+                            }
+                        }
+                    }
+                }
+                let best = edges
+                    .iter()
+                    .filter(|&&(i, j, km)| {
+                        !adj[i][j] && dist[i][j].is_finite() && dist[i][j] > LANE_SHORTCUT_RATIO * km
+                            && !(km > LANE_LONG_HAUL_KM && (sister_dup(&adj, i, j) || sister_dup(&adj, j, i)))
+                    })
+                    .max_by(|a, b| (dist[a.0][a.1] / a.2).total_cmp(&(dist[b.0][b.1] / b.2)))
+                    .copied();
+                match best {
+                    Some((i, j, _)) => link(&mut adj, &mut deg, &mut chosen, i, j),
+                    None => break,
+                }
+            }
+
+            chosen.sort_unstable();
+            for (i, j) in chosen {
+                let (pts, km) = routes.remove(&(i, j)).expect("chosen leg was routed");
                 let (a, b) = (ports[i].id, ports[j].id);
                 let thr = old.get(&(a.min(b), a.max(b))).copied().unwrap_or(1.0);
                 lanes.push(ShippingLane {
@@ -1592,6 +1920,8 @@ impl Campaign {
                     sea_km: km,
                     throughput: thr,
                     min_security_pos: None,
+                    cargo_value: 0.0,
+                    trunk_count: 0,
                 });
             }
         }
@@ -1600,7 +1930,8 @@ impl Campaign {
 
     // ---- Snapshot integration ---------------------------------------------
 
-    /// Lane security, port feeds and the economy from a fresh GPU readback.
+    /// Lane security, hinterland export wealth, trade trunks, port feeds and
+    /// the economy from a fresh GPU readback.
     pub fn on_snapshot(&mut self, snap: &FieldSnapshot) {
         let dt = match self.last_snapshot_day {
             Some(d) => (self.sim_days - d).max(0.0) as f32,
@@ -1611,7 +1942,7 @@ impl Campaign {
         let n = self.polities.len().min(MAX_POLITIES);
         let alive: Vec<bool> = self.polities.iter().map(|p| p.alive).collect();
 
-        // Lanes.
+        // Physical sea legs: throughput from naval control along the route.
         for lane in &mut self.lanes {
             let o = lane.owner;
             let mut worst = 0.0f32;
@@ -1632,31 +1963,13 @@ impl Campaign {
             lane.min_security_pos = if worst > 0.05 { worst_pos } else { None };
         }
 
-        // Ports.
-        for port in &mut self.ports {
-            let mut feed = 0.0;
-            let mut count = 0;
-            for l in &self.lanes {
-                if l.from_port_id == port.id || l.to_port_id == port.id {
-                    feed += l.throughput;
-                    count += 1;
-                }
-            }
-            port.incoming_lane_feed = feed.min(2.0);
-            let s = snap.sample_sea(port.water_lat, port.water_lon);
-            let o = port.owner;
-            let hostile = (0..n).filter(|&p| p != o && alive[p]).map(|p| s[p]).fold(0.0, f32::max);
-            let local = smoothstep(0.05, 0.40, hostile - s[o.min(MAX_POLITIES - 1)]);
-            let lane_block = if count > 0 { 1.0 - feed / count as f32 } else { 0.0 };
-            port.blockade = lane_block.max(local).clamp(0.0, 1.0);
-        }
-
         // Cities.
         for c in &mut self.cities {
             c.local_influence = snap.sample_land(c.lat, c.lon)[c.owner.min(MAX_POLITIES - 1)];
         }
 
-        // Economy integral over the 240x120 snapshot.
+        // Economy integral over the 240x120 snapshot; each cell's harvest also
+        // feeds the export wealth of its owners' nearby ports.
         let mut harvest = [0.0f32; MAX_POLITIES];
         let mut land_mass = [0.0f32; MAX_POLITIES];
         let mut sea_mass = [0.0f32; MAX_POLITIES];
@@ -1666,6 +1979,8 @@ impl Campaign {
         for (i, k) in self.urban_levy() {
             urban_cap[i] += k;
         }
+        let hinterland = Hinterland::new(&self.ports);
+        let mut wealth = vec![0.0f32; self.ports.len()];
         for (i, cell) in self.snap_cells.iter().enumerate() {
             if cell.land_frac > 0.0 {
                 let l = &snap.land[i];
@@ -1676,12 +1991,16 @@ impl Campaign {
                     // Fields lie fallow while their men are under arms.
                     let labor_mult = 0.35 + 0.65 * health;
                     let cap = cell.levy_k + urban_cap.get(i).copied().unwrap_or(0.0);
+                    let prod = cell.area * cell.land_frac * cell.arability * labor_mult;
                     for p in 0..n {
                         let share = l[p] / denom;
-                        harvest[p] += cell.area * cell.land_frac * cell.arability * labor_mult * share;
+                        harvest[p] += prod * share;
                         land_mass[p] += cell.area * cell.land_frac * share;
                         levy_max[p] += cap * share;
                         levy_avail[p] += cap * share * health;
+                        if share > 0.01 {
+                            hinterland.spread(p, cell.center, EXPORT_LAND_RATE * prod * share, &mut wealth);
+                        }
                     }
                 }
             }
@@ -1696,20 +2015,219 @@ impl Campaign {
                 }
             }
         }
-        let mut trade = [0.0f32; MAX_POLITIES];
-        for l in &self.lanes {
-            if l.owner < MAX_POLITIES {
-                trade[l.owner] += l.throughput * (0.30 + 0.12 * (l.sea_km / 1000.0).min(5.0));
-            }
+        for c in &self.cities {
+            let prod = EXPORT_CITY_RATE * c.size * (0.4 + 0.6 * c.arability);
+            hinterland.spread(c.owner, latlon_to_unit(c.lat, c.lon), prod, &mut wealth);
         }
+        for (port, w) in self.ports.iter_mut().zip(wealth) {
+            port.export_wealth = w;
+        }
+
+        let trade = self.route_trade();
+
+        // Ports: land pump from the cargo actually handled; blockade from the
+        // connected legs and hostile water at the harbour mouth.
+        for port in &mut self.ports {
+            let (mut thr_sum, mut count, mut open) = (0.0, 0, false);
+            for l in &self.lanes {
+                if l.from_port_id == port.id || l.to_port_id == port.id {
+                    thr_sum += l.throughput;
+                    count += 1;
+                    open |= l.throughput > 0.5;
+                }
+            }
+            let lifeline = if open { FEED_LIFELINE } else { 0.0 };
+            let target = ((port.own_trade + port.transit_cargo) / FEED_PER_GOLD + lifeline).clamp(0.0, 2.0);
+            port.incoming_lane_feed = (port.incoming_lane_feed + (target - port.incoming_lane_feed) * rate).clamp(0.0, 2.0);
+            let s = snap.sample_sea(port.water_lat, port.water_lon);
+            let o = port.owner;
+            let hostile = (0..n).filter(|&p| p != o && alive[p]).map(|p| s[p]).fold(0.0, f32::max);
+            let local = smoothstep(0.05, 0.40, hostile - s[o.min(MAX_POLITIES - 1)]);
+            let lane_block = if count > 0 { 1.0 - thr_sum / count as f32 } else { 0.0 };
+            port.blockade = lane_block.max(local).clamp(0.0, 1.0);
+        }
+
         for p in self.polities.iter_mut().take(MAX_POLITIES) {
             p.harvest_income = HARVEST_RATE * harvest[p.id];
-            p.trade_income = trade[p.id];
+            p.trade_income = trade.get(p.id).copied().unwrap_or(0.0);
             p.land_mass = land_mass[p.id] * SNAP_CELL_KKM2;
             p.sea_mass = sea_mass[p.id] * SNAP_CELL_KKM2;
             p.manpower_avail_k = levy_avail[p.id];
             p.manpower_max_k = levy_max[p.id];
         }
+    }
+
+    /// Route every realm's trade trunks over its sea-leg graph and price them
+    /// (gravity x climate complementarity x distance decay x hop overhead,
+    /// budgeted per endpoint by export wealth, choked by the weakest leg).
+    /// Fills `trunks`, lane `cargo_value` / `trunk_count` and port
+    /// `own_trade` / `transit_cargo`; returns trade income per polity.
+    fn route_trade(&mut self) -> Vec<f32> {
+        let max_km = self.era.params().shipping_max_km;
+        let mut income = vec![0.0f32; self.polities.len()];
+        let mut trunks: Vec<TradeTrunk> = Vec::new();
+        for l in &mut self.lanes {
+            l.cargo_value = 0.0;
+            l.trunk_count = 0;
+        }
+        for p in &mut self.ports {
+            p.own_trade = 0.0;
+            p.transit_cargo = 0.0;
+        }
+
+        struct Cand {
+            a: usize,
+            b: usize,
+            /// Global port indices along the chain, `a` first.
+            nodes: Vec<usize>,
+            legs: Vec<usize>,
+            km: f32,
+            thr: f32,
+            /// Climate complementarity x distance decay x hop overhead.
+            reach: f32,
+            /// `sqrt(w_a * w_b) * reach`: gravity used to rank and split trade.
+            potential: f32,
+        }
+
+        for pid in 0..self.polities.len() {
+            let owned: Vec<usize> = (0..self.ports.len()).filter(|&k| self.ports[k].owner == pid).collect();
+            if owned.len() < 2 {
+                continue;
+            }
+            let local: HashMap<u32, usize> = owned.iter().enumerate().map(|(li, &g)| (self.ports[g].id, li)).collect();
+            // adjacency: local node -> (neighbour local node, lane index)
+            let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); owned.len()];
+            for (li, l) in self.lanes.iter().enumerate() {
+                if l.owner != pid {
+                    continue;
+                }
+                if let (Some(&a), Some(&b)) = (local.get(&l.from_port_id), local.get(&l.to_port_id)) {
+                    adj[a].push((b, li));
+                    adj[b].push((a, li));
+                }
+            }
+            let wealth: Vec<f32> = owned.iter().map(|&g| self.ports[g].export_wealth).collect();
+            // Sister clusters: ports sharing one hinterland count as one basin
+            // when budgeting trade, so splitting a basin across harbours never
+            // mints extra gold.
+            let mut cluster: Vec<usize> = (0..owned.len()).collect();
+            for a in 0..owned.len() {
+                for b in 0..a {
+                    let (pa, pb) = (&self.ports[owned[a]], &self.ports[owned[b]]);
+                    if great_circle_km(pa.land_lat, pa.land_lon, pb.land_lat, pb.land_lon) < LANE_SISTER_KM {
+                        let (ra, rb) = (cluster[a], cluster[b]);
+                        cluster.iter_mut().filter(|c| **c == ra).for_each(|c| *c = rb);
+                    }
+                }
+            }
+            let mut cluster_w = vec![0.0f32; owned.len()];
+            for (p, &cl) in cluster.iter().enumerate() {
+                cluster_w[cl] += wealth[p];
+            }
+            let mut cands: Vec<Cand> = Vec::new();
+            for a in 0..owned.len() {
+                if wealth[a] < TRUNK_MIN_WEALTH {
+                    continue;
+                }
+                let paths = hop_limited_paths(a, &adj, &self.lanes, TRUNK_MAX_HOPS);
+                for b in a + 1..owned.len() {
+                    if wealth[b] < TRUNK_MIN_WEALTH {
+                        continue;
+                    }
+                    let (pa, pb) = (&self.ports[owned[a]], &self.ports[owned[b]]);
+                    if great_circle_km(pa.land_lat, pa.land_lon, pb.land_lat, pb.land_lon) < TRUNK_MIN_SPAN_KM {
+                        continue;
+                    }
+                    let Some((nodes, legs)) = paths[b].clone() else { continue };
+                    let km: f32 = legs.iter().map(|&li| self.lanes[li].sea_km).sum();
+                    if km > TRUNK_MAX_REACH * max_km {
+                        continue;
+                    }
+                    let thr = legs.iter().map(|&li| self.lanes[li].throughput).fold(1.0, f32::min);
+                    let lat_diff_deg = (pa.land_lat - pb.land_lat).abs().to_degrees();
+                    let climate = 1.0 + 0.55 * (lat_diff_deg / 28.0).min(1.0) + 0.35 * (km / 3500.0).min(1.0);
+                    let decay = 1.0 / (1.0 + (km / (1.6 * max_km)).powf(1.4));
+                    let hop_overhead = 0.90_f32.powi(legs.len() as i32 - 1);
+                    cands.push(Cand {
+                        a,
+                        b,
+                        nodes: nodes.iter().map(|&li| owned[li]).collect(),
+                        legs,
+                        km,
+                        thr,
+                        reach: climate * decay * hop_overhead,
+                        potential: (wealth[a] * wealth[b]).sqrt() * climate * decay * hop_overhead,
+                    });
+                }
+            }
+            // Keep each port's strongest trunks; budget each endpoint's trade by
+            // its export wealth so 20 ports don't mean 190 gold-printing pairs.
+            let mut keep = vec![false; cands.len()];
+            for p in 0..owned.len() {
+                let mut mine: Vec<usize> = (0..cands.len()).filter(|&t| cands[t].a == p || cands[t].b == p).collect();
+                mine.sort_by(|&x, &y| cands[y].potential.total_cmp(&cands[x].potential));
+                for &t in mine.iter().take(TRUNKS_PER_PORT) {
+                    keep[t] = true;
+                }
+            }
+            // Each endpoint's budget `TRADE_SHARE * w` fills as partner wealth
+            // times reach accumulates, up to TRADE_SATURATION; it is then split
+            // across its trunks by potential. Fill is linear in partner wealth
+            // and capped per partner *cluster* at the endpoint's own cluster
+            // wealth, so it is invariant to splitting either basin into sisters.
+            let mut pot_sum = vec![0.0f32; owned.len()];
+            // (endpoint, partner cluster) -> (sum partner wealth, sum wealth * reach)
+            let mut by_cluster: BTreeMap<(usize, usize), (f32, f32)> = BTreeMap::new();
+            for c in cands.iter().zip(&keep).filter(|(_, &k)| k).map(|(c, _)| c) {
+                for (p, q) in [(c.a, c.b), (c.b, c.a)] {
+                    pot_sum[p] += c.potential;
+                    let e = by_cluster.entry((p, cluster[q])).or_default();
+                    e.0 += wealth[q];
+                    e.1 += wealth[q] * c.reach;
+                }
+            }
+            let mut fill = vec![0.0f32; owned.len()];
+            for (&(p, _), &(wq, wr)) in &by_cluster {
+                let own = cluster_w[cluster[p]].max(1e-6);
+                fill[p] += wq.min(own) / own * (wr / wq.max(1e-6));
+            }
+            let share = |p: usize, pot: f32| {
+                TRADE_SHARE * wealth[p] * (fill[p] / TRADE_SATURATION).min(1.0) * pot / pot_sum[p].max(1e-6)
+            };
+            for (t, c) in cands.into_iter().enumerate() {
+                if !keep[t] {
+                    continue;
+                }
+                let vias = c.nodes.len().saturating_sub(2);
+                let base = share(c.a, c.potential) + share(c.b, c.potential);
+                let value = base * c.thr * (1.0 + ENTREPOT_BONUS * vias.min(ENTREPOT_MAX_VIAS) as f32);
+                for &li in &c.legs {
+                    self.lanes[li].cargo_value += value;
+                    self.lanes[li].trunk_count = self.lanes[li].trunk_count.saturating_add(1);
+                }
+                let (ga, gb) = (owned[c.a], owned[c.b]);
+                self.ports[ga].own_trade += 0.5 * value;
+                self.ports[gb].own_trade += 0.5 * value;
+                for &g in &c.nodes[1..c.nodes.len() - 1] {
+                    self.ports[g].transit_cargo += value;
+                }
+                trunks.push(TradeTrunk {
+                    owner: pid,
+                    from_port_id: self.ports[ga].id,
+                    to_port_id: self.ports[gb].id,
+                    via_port_ids: c.nodes[1..c.nodes.len() - 1].iter().map(|&g| self.ports[g].id).collect(),
+                    total_km: c.km,
+                    throughput: c.thr,
+                    value,
+                });
+            }
+        }
+        for t in &trunks {
+            income[t.owner] += t.value;
+        }
+        trunks.sort_by(|a, b| b.value.total_cmp(&a.value));
+        self.trunks = trunks;
+        income
     }
 
     // ---- Player / AI actions ----------------------------------------------
@@ -1827,20 +2345,7 @@ impl Campaign {
             }
         };
         let id = self.next_id();
-        self.ports.push(Port {
-            id,
-            owner: pid,
-            name: name.clone(),
-            land_lat: lat,
-            land_lon: lon,
-            water_lat: wl,
-            water_lon: wo,
-            incoming_lane_feed: 0.0,
-            blockade: 0.0,
-            siege: 0.0,
-            siege_by: None,
-            shipyard_cooldown: 0.0,
-        });
+        self.ports.push(Port::new(id, pid, &name, (lat, lon), (wl, wo)));
         self.lanes_dirty = true;
         self.push_log(Some(pid), format!("{} opens the port of {name}.", self.polity_name(pid)));
         Ok(id)
@@ -2787,21 +3292,29 @@ impl Campaign {
         if self.ai_merge_remnants(pid) {
             return self.ai_fleet_order(world, pid);
         }
-        if treasury < 10.0 && net < -0.35 && my_armies > 2 && self.ai_disband_one(snap, pid) {
+        // Broke and bleeding (or flat broke with any deficit): shed a unit.
+        // With only two armies left, keep both while any of our sites is
+        // actually under siege; squadrons can always be paid off.
+        let under_siege = all_my_sites.iter().any(|s| s.2 > 0.0);
+        let can_shed = my_armies > 2 || (my_armies == 2 && !under_siege) || my_fleets > 0;
+        let bleeding = (treasury < 10.0 && net < -0.35) || (treasury <= 0.0 && net < 0.0);
+        if bleeding && can_shed && self.ai_disband_one(world, snap, pid, my_armies == 2 && under_siege) {
             return self.ai_fleet_order(world, pid);
         }
 
         // ---- 1. Build ----
-        // No hard caps: armies need fiscal headroom and a healthy recruitment
-        // basin; fleets need surplus (or a lane to escort) and a free, open shipyard.
+        // No hard caps: a new army must pay its own upkeep out of the current
+        // surplus with margin to spare (unless the realm is defenceless and
+        // threatened); fleets likewise, or a cheaper bar to escort a lane.
         let roll = self.rand();
         let existential = !threats.is_empty() && my_armies == 0;
-        let want_army = treasury > ARMY_COST + reserve && (net >= 0.35 || existential) && (!threats.is_empty() || roll < 0.45);
+        let army_headroom = net >= AI_ARMY_MIN_NET;
+        let want_army = treasury > ARMY_COST + reserve && (army_headroom || existential) && (!threats.is_empty() || roll < 0.45);
         let lane_trouble = self.lanes.iter().any(|l| l.owner == pid && l.throughput < 0.75);
         let trade = self.polities[pid].trade_income;
         let escort = (my_fleets == 0 && trade > 0.4) || (lane_trouble && my_fleets < my_ports.len());
         let fleet_funds = treasury > FLEET_COST + 0.4 * reserve;
-        let want_fleet = !my_ports.is_empty() && (net > 0.8 || (escort && net > 0.1)) && roll < 0.65;
+        let want_fleet = !my_ports.is_empty() && (net >= AI_FLEET_MIN_NET || (escort && net >= AI_ESCORT_MIN_NET)) && roll < 0.65;
         let mut built = false;
         let fleet_first = escort && want_fleet && !existential && (my_armies > 0 || threats.is_empty());
         if fleet_first && fleet_funds {
@@ -3029,11 +3542,14 @@ impl Campaign {
         }
     }
 
-    /// Broke and unthreatened: demobilize the weakest idle army on friendly
-    /// land (keeping at least one), else decommission the weakest docked fleet.
-    fn ai_disband_one(&mut self, snap: &FieldSnapshot, pid: usize) -> bool {
+    /// Broke: demobilize the weakest idle army on friendly land (keeping at
+    /// least one, and both of the last two when `keep_armies`), else
+    /// decommission the weakest docked fleet, else send the weakest idle
+    /// squadron home to be paid off (or, with no harbour left, decommission it
+    /// at sea). Returns `true` if it acted.
+    fn ai_disband_one(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, keep_armies: bool) -> bool {
         let armies = self.armies.iter().filter(|a| a.owner == pid).count();
-        if armies > 1 {
+        if armies > 1 && !keep_armies {
             let weakest = self
                 .armies
                 .iter()
@@ -3052,10 +3568,38 @@ impl Campaign {
             .filter(|f| self.disband_fleet_preview(f.id).is_ok_and(|(port, _)| port.is_some()))
             .min_by(|a, b| a.strength.total_cmp(&b.strength))
             .map(|f| f.id);
-        match fleet {
-            Some(id) => self.disband_fleet(snap, id).is_ok(),
-            None => false,
+        if let Some(id) = fleet {
+            return self.disband_fleet(snap, id).is_ok();
         }
+        let homeward = self
+            .fleets
+            .iter()
+            .filter(|f| f.owner == pid && f.waypoints.is_empty() && !f.in_combat)
+            .min_by(|a, b| a.strength.total_cmp(&b.strength))
+            .and_then(|f| {
+                self.ports
+                    .iter()
+                    .filter(|p| p.owner == pid)
+                    .map(|p| (p.water_lat, p.water_lon, great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon)))
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(la, lo, _)| (f.id, la, lo))
+            });
+        if let Some((id, la, lo)) = homeward {
+            return self.order_fleet(world, id, la, lo).is_ok();
+        }
+        // No harbour left to come home to: pay the crews off at sea.
+        if !self.ports.iter().any(|p| p.owner == pid) {
+            let adrift = self
+                .fleets
+                .iter()
+                .filter(|f| f.owner == pid && self.disband_fleet_preview(f.id).is_ok())
+                .min_by(|a, b| a.strength.total_cmp(&b.strength))
+                .map(|f| f.id);
+            if let Some(id) = adrift {
+                return self.disband_fleet(snap, id).is_ok();
+            }
+        }
+        false
     }
 
     /// Friendly City / Port with the deepest recruitment basin (>= 14k men, or
@@ -3312,6 +3856,7 @@ fn build_snap_cells(world: &ContinuumWorld) -> Vec<SnapCell> {
                 sea_frac: sea as f32 / n,
                 arability,
                 levy_k: area * land_frac * arability * LEVY_DENSITY,
+                center: latlon_to_unit(lat, snap_cell_center(cy * SNAP_W + cx).1),
             };
         }
     }
@@ -3610,7 +4155,7 @@ mod tests {
             assert!(w.nearest_water_near(f.lat, f.lon, c.era, 1).is_some(), "{} beached", f.name);
         }
         // The AI spent money on something (cities, ports, armies or fleets).
-        let ai_built = c.cities.len() > 26 || c.armies.len() > 11 || c.fleets.len() > 9 || c.ports.len() > 17;
+        let ai_built = c.cities.len() > 26 || c.armies.len() > 11 || c.fleets.len() > 9 || c.ports.len() > 18;
         let moved = c.armies.iter().any(|x| x.owner != 0 && !x.waypoints.is_empty()) || c.log.len() > 3;
         assert!(ai_built || moved, "AI idle");
     }
@@ -3939,6 +4484,234 @@ mod tests {
         back.restore_after_load(w);
         for (a, b) in c.manpower_grid().iter().zip(back.manpower_grid()) {
             assert!((a - b).abs() <= 0.5 / 255.0 + 0.005);
+        }
+    }
+
+    // ---- Phase 2a: sea lanes & maritime trade ------------------------------
+
+    /// A one-realm (plus an empty rival) Napoleonic test world with French
+    /// ports at `sites` (`(name, lat_deg, lon_deg)`).
+    fn maritime_campaign(sites: &[(&str, f32, f32)]) -> Campaign {
+        let w = world();
+        let mut c = Campaign::empty(w, Era::Napoleonic, "Test");
+        c.add_polity("France", C_BLUE, true);
+        c.add_polity("Britain", C_RED, false);
+        for &(name, la, lo) in sites {
+            c.seed_port(w, 0, name, ll(la, lo));
+        }
+        assert_eq!(c.ports.len(), sites.len(), "every test port must seed");
+        c.rebuild_lanes(w);
+        c
+    }
+
+    /// France holds every land cell; the seas are empty (no lane risk).
+    fn france_land_snapshot() -> FieldSnapshot {
+        let mut s = FieldSnapshot::new();
+        for cell in s.land.iter_mut() {
+            cell[0] = 1.2;
+        }
+        s
+    }
+
+    fn port<'a>(c: &'a Campaign, name: &str) -> &'a Port {
+        c.ports.iter().find(|p| p.name == name).unwrap()
+    }
+
+    const BREST: (&str, f32, f32) = ("Brest", 48.39, -4.49);
+    const MARSEILLE: (&str, f32, f32) = ("Marseille", 43.30, 5.37);
+    const CADIZ: (&str, f32, f32) = ("Cadiz", 36.53, -6.29);
+    const GIBRALTAR: (&str, f32, f32) = ("Gibraltar", 36.14, -5.35);
+    const GREENLAND: (&str, f32, f32) = ("Qaqortoq", 60.72, -46.03);
+    const NEWFOUNDLAND: (&str, f32, f32) = ("St. John's", 47.56, -52.71);
+
+    #[test]
+    fn sister_ports_split_their_hinterland() {
+        // Andalusia with one harbour (Cadiz) vs. two (Cadiz + Gibraltar, 95 km apart).
+        let snap = france_land_snapshot();
+        let mut one = maritime_campaign(&[CADIZ, MARSEILLE]);
+        one.on_snapshot(&snap);
+        let w_cadiz = port(&one, "Cadiz").export_wealth;
+        let trade_one = one.polities[0].trade_income;
+        assert!(w_cadiz > 0.5 && trade_one > 0.3, "Cadiz W {w_cadiz:.2}, trade {trade_one:.2}");
+
+        let mut two = maritime_campaign(&[CADIZ, MARSEILLE, GIBRALTAR]);
+        two.on_snapshot(&snap);
+        let (wc, wg) = (port(&two, "Cadiz").export_wealth, port(&two, "Gibraltar").export_wealth);
+        let trade_two = two.polities[0].trade_income;
+        assert!(wc < 0.8 * w_cadiz, "Cadiz gives up part of Andalusia: {w_cadiz:.2} -> {wc:.2}");
+        assert!(wc + wg < 1.3 * w_cadiz, "basin split, not doubled: {w_cadiz:.2} -> {wc:.2} + {wg:.2}");
+        assert!(trade_two < 1.3 * trade_one, "trade {trade_one:.2} -> {trade_two:.2}, not ~2x");
+        // Sister ports in one basin never trade with each other.
+        let (c, g) = (port(&two, "Cadiz").id, port(&two, "Gibraltar").id);
+        assert!(!two.trunks.iter().any(|t| [t.from_port_id, t.to_port_id].contains(&c) && [t.from_port_id, t.to_port_id].contains(&g)));
+        // ...and only one of them sails the long haul to Marseille.
+        let m = port(&two, "Marseille").id;
+        let long_hauls = two
+            .lanes
+            .iter()
+            .filter(|x| (x.from_port_id == m || x.to_port_id == m) && x.sea_km > LANE_LONG_HAUL_KM)
+            .count();
+        assert_eq!(long_hauls, 1, "no parallel Cadiz/Gibraltar -> Marseille lanes");
+    }
+
+    #[test]
+    fn barren_outpost_trades_nothing_but_relays_trunks() {
+        let snap = france_land_snapshot();
+        // Brest + a lonely Greenland outpost: a lane, but no trade.
+        let mut c = maritime_campaign(&[BREST, GREENLAND]);
+        c.on_snapshot(&snap);
+        let g = port(&c, "Qaqortoq");
+        assert!(g.export_wealth < TRUNK_MIN_WEALTH, "Greenland W {:.3}", g.export_wealth);
+        assert!(port(&c, "Brest").export_wealth > 1.0);
+        assert_eq!(c.lanes.len(), 1, "Brest - Greenland leg ({} lanes)", c.lanes.len());
+        assert!(c.polities[0].trade_income < 0.02, "outpost trade {:.3}", c.polities[0].trade_income);
+
+        // Add Newfoundland: Brest -> St. John's is beyond one Napoleonic leg
+        // (3,495 km > 3,200 km), so the trunk must relay through Greenland.
+        let mut c = maritime_campaign(&[BREST, GREENLAND, NEWFOUNDLAND]);
+        let (b, g, n) = (port(&c, "Brest").id, port(&c, "Qaqortoq").id, port(&c, "St. John's").id);
+        let linked = |x: u32, y: u32| c.lanes.iter().any(|l| (l.from_port_id, l.to_port_id) == (x.min(y), x.max(y)) || (l.from_port_id, l.to_port_id) == (x.max(y), x.min(y)));
+        assert!(linked(b, g) && linked(g, n) && !linked(b, n), "relay chain survives the graph build");
+        c.on_snapshot(&snap);
+        assert!(port(&c, "St. John's").export_wealth >= TRUNK_MIN_WEALTH);
+        let t = c.trunks.iter().find(|t| t.via_port_ids == vec![g]).expect("Brest -> Greenland -> Newfoundland trunk");
+        assert!(t.total_km > 4000.0 && t.throughput > 0.95);
+        assert!(t.value > 0.15 && c.polities[0].trade_income > 0.15, "trunk +{:.2}/d", t.value);
+        let gp = port(&c, "Qaqortoq");
+        assert!((gp.transit_cargo - t.value).abs() < 1e-4 && gp.own_trade == 0.0);
+        assert!(gp.is_entrepot() || gp.transit_cargo > 0.1);
+        assert!(gp.incoming_lane_feed > FEED_LIFELINE + 0.1, "relay lights up: feed {:.2}", gp.incoming_lane_feed);
+        assert!(c.lanes.iter().all(|l| l.trunk_count == 1 && (l.cargo_value - t.value).abs() < 1e-4));
+    }
+
+    #[test]
+    fn trans_mediterranean_trade_is_lucrative() {
+        let snap = france_land_snapshot();
+        let mut c = maritime_campaign(&[("Marseille", 43.30, 5.37), ("Alexandria", 31.20, 29.92)]);
+        c.on_snapshot(&snap);
+        let t = c.trunks.first().expect("Marseille <-> Alexandria trunk");
+        assert!(t.via_port_ids.is_empty() && t.total_km > 2000.0);
+        assert!(t.value > 0.5, "+{:.2}/d", t.value);
+        // Bounded by the endpoints' export budgets.
+        let budget: f32 = c.ports.iter().map(|p| TRADE_SHARE * p.export_wealth).sum();
+        assert!(c.polities[0].trade_income <= budget + 1e-4);
+    }
+
+    #[test]
+    fn blockading_one_leg_chokes_the_whole_trunk() {
+        let mut c = maritime_campaign(&[BREST, GREENLAND, NEWFOUNDLAND]);
+        let mut snap = france_land_snapshot();
+        c.on_snapshot(&snap);
+        let open_value = c.polities[0].trade_income;
+        assert!(open_value > 0.15);
+        // A British squadron sits on the Greenland - Newfoundland leg.
+        let choke = (54.0_f32.to_radians(), (-50.0_f32).to_radians());
+        for (i, cell) in snap.sea.iter_mut().enumerate() {
+            let (la, lo) = snap_cell_center(i);
+            if great_circle_km(la, lo, choke.0, choke.1) < 450.0 {
+                cell[1] = 1.2;
+            }
+        }
+        c.sim_days += 10.0;
+        c.on_snapshot(&snap);
+        let (b, g) = (port(&c, "Brest").id, port(&c, "Qaqortoq").id);
+        let first_leg = c.lanes.iter().find(|l| [l.from_port_id, l.to_port_id].contains(&b)).unwrap();
+        let second_leg = c.lanes.iter().find(|l| ![l.from_port_id, l.to_port_id].contains(&b)).unwrap();
+        assert!(first_leg.throughput > 0.95, "Brest - Greenland itself is open");
+        assert!(second_leg.throughput < 0.1, "blockaded leg {:.2}", second_leg.throughput);
+        let t = c.trunks.iter().find(|t| t.via_port_ids == vec![g]).unwrap();
+        assert!(t.throughput < 0.1, "end-to-end trunk throughput {:.2}", t.throughput);
+        assert!(c.polities[0].trade_income < 0.12 * open_value, "{open_value:.2} -> {:.2}", c.polities[0].trade_income);
+        assert!(first_leg.cargo_value < 0.12 * open_value, "the open leg loses its cargo too");
+        assert!(port(&c, "Qaqortoq").transit_cargo < 0.12 * open_value);
+    }
+
+    #[test]
+    fn trade_grows_with_empire_but_stays_bounded() {
+        let snap = france_land_snapshot();
+        let sites = [
+            BREST,
+            ("Marseille", 43.30, 5.37),
+            ("Alexandria", 31.20, 29.92),
+            ("Istanbul", 41.00, 28.97),
+            ("Cadiz", 36.53, -6.29),
+            ("Barcelona", 41.39, 2.17),
+            ("Naples", 40.84, 14.25),
+            ("Lisbon", 38.72, -9.14),
+            ("Amsterdam", 52.37, 4.90),
+            ("Copenhagen", 55.68, 12.57),
+        ];
+        let mut small = maritime_campaign(&sites[..2]);
+        small.on_snapshot(&snap);
+        let mut big = maritime_campaign(&sites);
+        big.on_snapshot(&snap);
+        let (ts, tb) = (small.polities[0].trade_income, big.polities[0].trade_income);
+        let budget: f32 = big.ports.iter().map(|p| TRADE_SHARE * p.export_wealth).sum::<f32>() * (1.0 + ENTREPOT_BONUS * 2.0);
+        assert!(tb > 2.0 * ts, "a real overseas network pays: {ts:.2} -> {tb:.2}");
+        assert!(tb <= budget, "bounded by export wealth: {tb:.2} <= {budget:.2}");
+        for p in &big.ports {
+            let trunks = big.trunks.iter().filter(|t| t.from_port_id == p.id || t.to_port_id == p.id).count();
+            assert!(trunks <= 3 * big.ports.len(), "{}", p.name);
+        }
+        assert!(big.trunks.len() < 10 * 9 / 2, "{} trunks: not every pair", big.trunks.len());
+    }
+
+    #[test]
+    fn ai_needs_fiscal_headroom_for_new_armies() {
+        let w = world();
+        let base = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let aus = base.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let snap = fake_snapshot(&base);
+        let raised = |net: f32| {
+            let mut c = base.clone();
+            let before = c.polities[aus].armies_raised();
+            for k in 0..24 {
+                c.rng ^= 0x9E37_79B9 * (k + 1);
+                c.polities[aus].treasury = 600.0;
+                c.polities[aus].net_income = net;
+                c.ai_act(w, &snap, aus);
+            }
+            c.polities[aus].armies_raised() - before
+        };
+        assert_eq!(raised(0.40), 0, "no new corps on +0.40/day");
+        assert!(raised(AI_ARMY_MIN_NET + 0.3) > 0, "control: a healthy surplus does raise armies");
+
+        // Broke and bleeding with two armies and no siege: shed one.
+        let mut c = base.clone();
+        let mine = c.armies.iter().filter(|a| a.owner == aus).count();
+        assert_eq!(mine, 2);
+        c.polities[aus].treasury = 4.0;
+        c.polities[aus].net_income = -0.6;
+        c.ai_act(w, &sole_owner_snapshot(aus), aus);
+        assert_eq!(c.armies.iter().filter(|a| a.owner == aus).count(), 1, "deficit spiral -> disband");
+    }
+
+    #[test]
+    fn europe_start_trade_is_healthy_for_maritime_powers() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.rebuild_lanes(w);
+        // Each realm holds its own basins outright (no rival fleets on the lanes).
+        let mut snap = FieldSnapshot::new();
+        for (i, cell) in snap.land.iter_mut().enumerate() {
+            let (la, lo) = snap_cell_center(i);
+            let near = c
+                .cities
+                .iter()
+                .map(|x| (x.owner, great_circle_km(la, lo, x.lat, x.lon)))
+                .chain(c.ports.iter().map(|p| (p.owner, great_circle_km(la, lo, p.land_lat, p.land_lon) * 1.6)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((o, d)) = near.filter(|n| n.1 < 450.0) {
+                cell[o] = 1.2 * (1.0 - d / 600.0);
+            }
+        }
+        c.on_snapshot(&snap);
+        for name in ["France", "Britain", "Ottomans", "Spain"] {
+            let p = c.polities.iter().find(|p| p.name == name).unwrap();
+            assert!((0.6..=4.5).contains(&p.trade_income), "{name} trade {:.2}", p.trade_income);
+        }
+        for name in ["Gibraltar", "Malta"] {
+            assert!(port(&c, name).export_wealth < 0.2, "{name} W {:.2}", port(&c, name).export_wealth);
         }
     }
 

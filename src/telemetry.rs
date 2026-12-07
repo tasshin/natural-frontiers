@@ -740,6 +740,45 @@ mod tests {
     }
 
     #[test]
+    fn phase1_saves_without_trade_fields_load() {
+        let w = world();
+        let state = live_state();
+        assert!(!state.campaign.trunks.is_empty(), "live state trades");
+        // Rewrite the save as Phase 1 wrote it: no export wealth / trade on
+        // ports, no cargo on lanes, no trunks.
+        let mut v = serde_json::to_value(&state).unwrap();
+        let camp = v["campaign"].as_object_mut().unwrap();
+        camp.remove("trunks");
+        for p in camp["ports"].as_array_mut().unwrap() {
+            let p = p.as_object_mut().unwrap();
+            for k in ["export_wealth", "transit_cargo", "own_trade"] {
+                assert!(p.remove(k).is_some(), "{k}");
+            }
+        }
+        for l in camp["lanes"].as_array_mut().unwrap() {
+            let l = l.as_object_mut().unwrap();
+            for k in ["cargo_value", "trunk_count"] {
+                assert!(l.remove(k).is_some(), "{k}");
+            }
+        }
+        let old = serde_json::to_string(&v).unwrap();
+        assert!(!old.contains("export_wealth") && !old.contains("cargo_value") && !old.contains("\"trunks\""));
+        let mut back: SaveState = serde_json::from_str(&old).expect("Phase 1 save loads");
+        back.campaign.restore_after_load(w);
+        let c = &mut back.campaign;
+        assert!(c.trunks.is_empty() && c.ports.iter().all(|p| p.export_wealth == 0.0 && p.transit_cargo == 0.0));
+        assert!(c.lanes.iter().all(|l| l.cargo_value == 0.0 && l.trunk_count == 0));
+        assert!(c.lanes_dirty, "lane graph re-planned under the new rules");
+        // ...and it re-plans its lanes, trades again, and re-saves the new fields.
+        let snap = FieldSnapshot::new();
+        c.tick(0.5, w, &snap);
+        assert!(!c.lanes_dirty && !c.lanes.is_empty());
+        c.on_snapshot(&snap);
+        let resaved = serde_json::to_string(&back).unwrap();
+        assert!(resaved.contains("\"export_wealth\"") && resaved.contains("\"cargo_value\"") && resaved.contains("\"trunks\""));
+    }
+
+    #[test]
     fn save_and_load_game_with_sidecar() {
         let tmp = TempDir::new("save");
         let state = live_state();

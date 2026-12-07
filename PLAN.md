@@ -1,6 +1,6 @@
 # Natural Frontiers — Living Design & Engineering Plan
 
-> Last updated: 2026-12-07 (`main` @ `df57764`, original hex prototype tagged `hex-v1` @ `5e3e70d`).
+> Last updated: 2026-12-07 (`main` @ `b0b6d94` + Phase 2a, original hex prototype tagged `hex-v1` @ `5e3e70d`).
 
 ## Core Thesis
 Real Earth geography drives power projection, logistics, and conflict on a smooth continuous globe — no hexes, no scripted historical railroads. Cities radiate authority like a terrain-guided fluid (pouring down fertile valleys and rivers, pooling in basins, stalling at mountains and deserts), armies project mobile pressure wakes, ports open shipping-lane pipes across oceans, and fleets project naval sea control that protects or chokes strategic straits.
@@ -32,22 +32,16 @@ Implemented (`src/campaign.rs`, `src/main.rs`, `src/telemetry.rs`, `examples/soa
 - **AI:** fiscal-headroom gating, deepest-basin muster sites, remnant merging, disband when broke, escort-first fleet saving, launch only from open ports with no superior enemy squadron within 220 km, no hunting much stronger fleets.
 - **HUD:** troop-count badges, manpower readout, live Raise/Build validation tooltips, Disband/Merge/Decommission buttons (`X`), basin/sailor/shipyard readouts, F9 `manpower_health`.
 
-### Phase 2a — Sea Lanes & Maritime Trade Economy *(Planned)*
-Replace the current distance-only pairwise port links (which reward barren remote outposts equally with rich hubs and double-count adjacent ports like Gibraltar + Cadiz) with a grounded maritime trade network:
-1. **Hinterland export wealth (no adjacent-port double-dipping):**
-   - Each Port draws an `export_wealth` score from its surrounding friendly land basin (~350–400 km radius: labor-weighted arable harvest + nearby City sizes).
-   - Sister ports sharing the same hinterland (e.g. Cadiz & Gibraltar, or Brest & Cherbourg) split that local basin's export pool rather than multiplying free gold.
-2. **Waystations & multi-hop relay trunks:**
-   - Give direct sea legs a realistic era reach (`Ancient ~1,200 km`, `Napoleonic ~3,200 km`, `Rail ~6,500 km`, `Modern ~14,000 km`).
-   - Low-wealth strategic outposts (Malta, Gibraltar, Azores, Iceland, Greenland, Aden, Cape Town) generate minimal direct trade on their own, but serve as **stepping-stone relays / coaling stations** that unlock long-distance trunk routes between rich hubs (e.g. Brest → Greenland → Newfoundland → North America, or London → Gibraltar → Malta → Alexandria).
-   - Relay ports earn a modest entrepôt/transit cut and receive `incoming_lane_feed` proportional to cargo actually passing through them.
-3. **Gravity + climate complementarity pricing:**
-   - Trade value between two distinct hub basins scales as `sqrt(wealth_a * wealth_b) * climate_diversity * distance_factor * trunk_throughput`.
-   - Distinct climate/latitude bands (temperate Europe ↔ Mediterranean ↔ Levant/subtropical ↔ New World) carry a complementarity bonus — making inter-basin and colonial trunks authentically lucrative without needing a 20-commodity spreadsheet.
-4. **End-to-end choking & volume-weighted visuals:**
-   - Multi-hop trunks inherit the **weakest leg's throughput** — choking one strait or waystation dims the whole chain.
-   - Ribbon width and brightness scale with real cargo volume so vital imperial trunks stand out immediately from minor coastal feeders; Port inspector breaks down `Export Wealth` vs. `Transit Cargo`.
-5. **Diplomacy hook (deferred to Phase 4):** Open ports of peaceful neighbors can form mutual international lanes that shatter on war or blockade.
+### Phase 2a — Sea Lanes & Maritime Trade Economy *(Done)*
+Implemented (`src/campaign.rs`, `src/continuum.rs`, `src/continuum_globe.rs`, `src/main.rs`, `src/telemetry.rs`, `examples/soak_sim.rs`):
+1. **Era single-leg reach (`EraParams::shipping_max_km`):** `Ancient 1,200 km`, `Napoleonic 3,200 km`, `Rail 6,500 km`, `Modern 14,000 km`. Longer voyages relay through waystation ports (Brest → Greenland 2,987 km → St. John's 1,505 km; direct Brest → St. John's is 3,495 km).
+2. **Hinterland export wealth (`Port::export_wealth`):** every land cell's labor-weighted harvest (`area × land_frac × arability × labor × share`) plus each City (`0.6 × size × (0.4 + 0.6 × arability)`) is credited to the owner's ports within `PORT_HINTERLAND_KM = 420`. Weights are `w = 1/(1+(d/180)²)`. A cell exports `max w` (the reach of its *nearest* port), split among ports in proportion to `w`. So sister ports divide a basin, and a second harbour only adds the coverage it is genuinely closer to. GPU field: rich hubs land at ~1.8–2.5, Gibraltar at ~0.1, Malta at ~0.01.
+3. **Sea-leg graph (`rebuild_lanes`):** route legs to each port's 6 nearest partners (`LANE_MIN_KM ..= shipping_max_km`, or a ≥ 40 km coastal feeder between sister ports within 220 km). Then build a Kruskal spanning forest (relay chains are never dropped), add local legs up to 3 per port (no triangles, no leg "behind" a nearer neighbour on the same heading, no parallel > 600 km long haul from a sister port), and add up to 2 shortcut cross-links where the graph detour is > 1.6× the direct leg.
+4. **Trade trunks (`Campaign::trunks`, rebuilt every snapshot):** for port pairs with both `export_wealth ≥ 0.12` and span ≥ 320 km, a hop-limited cheapest path (≤ 4 legs, cost `km / max(thr, 0.1)`, ≤ 3.2 × reach) is priced by `potential = √(w_a w_b) × climate × distance decay × 0.9^(hops−1)`. Each port keeps its top 3 trunks. Each endpoint's budget `TRADE_SHARE (0.55) × w` fills as linear partner wealth × reach accumulates (saturating at 1.2), capped per *sister cluster* so that splitting either basin across harbours mints no extra gold. The budget is then split across trunks by potential, multiplied by the **weakest leg's throughput**, and gets a +15% entrepôt bonus per relay (max 2).
+5. **Flows:** `ShippingLane::{cargo_value, trunk_count}` and `Port::{own_trade, transit_cargo}`. `incoming_lane_feed = (own + transit)/0.8 + 0.15` lifeline when any connected lane is open, clamped to 0..2 and smoothed, so relay ports (Malta, Gibraltar, Greenland) light up with land pull and sailors when cargo flows and fade when blockaded.
+6. **UI:** lane ribbons scale width (`RibbonPath::width_scale`, 0.55× feeder → 1.85× artery) and brightness with `cargo_value`. The Shipping Lanes panel is sorted by cargo, with `+X/d`, throughput, km and trunk count, plus a top-trunks summary (`Brest > Greenland > St. John's`). The Port inspector shows export wealth, own/transit trade, a Waystation / Entrepôt badge, lane feed, blockade, sailors and shipyard. Hover labels are era-aware for Suez and Panama (`continuum::canal_label`).
+7. **AI fiscal headroom:** a new non-existential army needs `net ≥ 0.92/day` (`25k × 0.025 + 0.30`). A fleet needs `net ≥ 1.25/day`, or `≥ 0.45` for an escort. A broke realm (`treasury < 10 && net < −0.35`, or `treasury ≤ 0 && net < 0`) sheds an army (it keeps both of its last two while a site is besieged), or else pays off a docked squadron. If no squadron is docked it sails one home, and with no harbour left it decommissions at sea.
+8. **Compatibility & tooling:** all new fields use `#[serde(default)]`, and loads re-plan the lane graph (`lanes_dirty`). Phase 1 saves (including a live day-1856 session) load and trade. Britain's Europe preset gains a Dublin harbour, without which its only rich port was Portsmouth. The soak scorecard adds day-0 trade, a port wealth/trade table, top trunks and a `deficit spiral` warning.
 
 ### Phase 2b — Economy, Infrastructure (Roads & Walls) & Tech Sinks
 Give surplus treasury meaningful long-term strategic tradeoffs:
@@ -80,5 +74,7 @@ Keep raw fluid influence as the living substrate; add diplomacy on top:
 - Nile corridor reads softer than Mississippi/Danube/Ganges due to smoothed desert-edge arability in `bake_continuum.py`.
 - AI early amphibious raids hit undefended coastal ports aggressively (less churn after Phase 1, but still worth watching).
 - Americas soak still stalls (no captures in the second half), and Peru runs a deficit on thin Andean harvest. Both predate Phase 1.
-- Soak scores use the CPU field approximation, where harvest runs lower than on the GPU field (France: ~1.2–2 vs ~4 gold/day).
+- Soak scores use the CPU field approximation, where harvest runs lower than on the GPU field (France: ~1.2–2 vs ~4 gold/day). Export wealth and trade also come out ~2× lower there (Brest W 0.41 CPU vs ~1.0 GPU).
+- Russia (Kronstadt ↔ Sevastopol) and Egypt's Red Sea port (Suez) have no intra-realm trunk before the Railway Age: the leg exceeds 3,200 km or the canal is closed. Foreign-port trade waits for the Phase 4 diplomacy hook.
+- Peru's CPU-field harvest (~0.09) still leaves it broke in the Americas soak. It now pays off its squadron, so the deficit is far shallower (min −152 vs −339 at `b0b6d94`).
 - Keep `runs/` and `saves/` gitignored so local telemetry and saves never pollute commits.

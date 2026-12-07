@@ -12,7 +12,7 @@
 use natural_frontiers::{campaign, continuum, continuum_globe, gpu_sim};
 use campaign::{Campaign, City};
 use continuum::{great_circle_km, latlon_to_unit, ContinuumWorld, Era};
-use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions};
+use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
 use gpu_sim::{FieldSnapshot, GpuFieldSim, GpuSimParams};
@@ -454,16 +454,17 @@ impl eframe::App for Smoke {
             self.phase_b(&gl, &mut g);
             self.phase_c(&gl, &mut g);
             self.phase_d(&gl, &mut g);
-            let lanes: Vec<(Vec<glam::Vec3>, [f32; 4], f32)> = self
+            let lanes: Vec<RibbonPath> = self
                 .campaign
                 .lanes
                 .iter()
                 .map(|l| {
                     let c = self.campaign.polities[l.owner].color;
-                    (
+                    RibbonPath::new(
                         l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect(),
                         [c[0] * 0.6 + 0.4, c[1] * 0.6 + 0.4, c[2] * 0.6 + 0.4, 0.95],
                         l.throughput,
+                        true,
                     )
                 })
                 .collect();

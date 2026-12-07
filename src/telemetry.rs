@@ -314,12 +314,20 @@ pub fn summarize(state: &SaveState, extra: &str) -> String {
     );
     let _ = writeln!(
         s,
-        "entities   {} cities  {} ports  {} lanes  {} armies  {} fleets",
+        "entities   {} cities  {} ports  {} lanes  {} armies  {} fleets  {} scouts",
         c.cities.len(),
         c.ports.len(),
         c.lanes.len(),
         c.armies.len(),
-        c.fleets.len()
+        c.fleets.len(),
+        c.scouts.len()
+    );
+    let _ = writeln!(
+        s,
+        "fog        {}  |  intel {} contacts ({} last-seen ghosts)",
+        if c.fog_enabled { "on" } else { "off" },
+        c.intel.len(),
+        c.intel.iter().filter(|x| !x.live_visible).count()
     );
     if let Some(g) = &c.game_over {
         let _ = writeln!(s, "GAME OVER  {g}");
@@ -329,19 +337,20 @@ pub fn summarize(state: &SaveState, extra: &str) -> String {
     }
     let _ = writeln!(
         s,
-        "\n{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8} {:>7} {:>7} {:>7} {:>6} {:>6} {:>7}",
-        "polity", "alive", "cities", "ports", "armies", "fleets", "treasury", "land_k", "sea_k", "men_k", "levy_k", "levy%", "dead_k"
+        "\n{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>6} {:>8} {:>7} {:>7} {:>7} {:>6} {:>6} {:>7}",
+        "polity", "alive", "cities", "ports", "armies", "fleets", "scouts", "treasury", "land_k", "sea_k", "men_k", "levy_k", "levy%", "dead_k"
     );
     for p in &c.polities {
         let _ = writeln!(
             s,
-            "{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>8.0} {:>7.0} {:>7.0} {:>7.1} {:>6.0} {:>5.0}% {:>7.1}",
+            "{:<18} {:>5} {:>6} {:>5} {:>6} {:>6} {:>6} {:>8.0} {:>7.0} {:>7.0} {:>7.1} {:>6.0} {:>5.0}% {:>7.1}",
             truncate(&p.name, 18),
             if p.alive { "yes" } else { "no" },
             c.cities.iter().filter(|x| x.owner == p.id).count(),
             c.ports.iter().filter(|x| x.owner == p.id).count(),
             c.armies.iter().filter(|x| x.owner == p.id).count(),
             c.fleets.iter().filter(|x| x.owner == p.id).count(),
+            c.scouts.iter().filter(|x| x.owner == p.id).count(),
             p.treasury,
             p.land_mass,
             p.sea_mass,
@@ -776,6 +785,44 @@ mod tests {
         c.on_snapshot(&snap);
         let resaved = serde_json::to_string(&back).unwrap();
         assert!(resaved.contains("\"export_wealth\"") && resaved.contains("\"cargo_value\"") && resaved.contains("\"trunks\""));
+    }
+
+    #[test]
+    fn phase2a_saves_without_fog_fields_load() {
+        let w = world();
+        let state = live_state();
+        // Rewrite the save as Phase 2a wrote it: no scouts, fog flag, intel,
+        // pursuit targets or scout counters.
+        let mut v = serde_json::to_value(state).unwrap();
+        let camp = v["campaign"].as_object_mut().unwrap();
+        for k in ["scouts", "fog_enabled", "intel"] {
+            assert!(camp.remove(k).is_some(), "{k}");
+        }
+        for list in ["armies", "fleets"] {
+            for u in camp[list].as_array_mut().unwrap() {
+                assert!(u.as_object_mut().unwrap().remove("pursue").is_some(), "{list}.pursue");
+            }
+        }
+        for p in camp["polities"].as_array_mut().unwrap() {
+            assert!(p.as_object_mut().unwrap().remove("scouts_raised").is_some());
+        }
+        let old = serde_json::to_string(&v).unwrap();
+        assert!(!old.contains("fog_enabled") && !old.contains("\"scouts\"") && !old.contains("pursue") && !old.contains("\"intel\""));
+        let mut back: SaveState = serde_json::from_str(&old).expect("Phase 2a save loads");
+        back.campaign.restore_after_load(w);
+        let c = &mut back.campaign;
+        assert!(c.fog_enabled, "fog defaults on");
+        assert!(c.scouts.is_empty() && c.intel.is_empty());
+        assert!(c.armies.iter().all(|a| a.pursue.is_none()) && c.fleets.iter().all(|f| f.pursue.is_none()));
+        assert_eq!(c.vision.len(), crate::gpu_sim::SNAP_W * crate::gpu_sim::SNAP_H, "vision rebuilt on load");
+        assert!(c.polities.iter().all(|p| p.scouts_raised() == 0));
+        // Sight discs alone already light up the player's capital.
+        let cap = c.cities.iter().find(|x| x.owner == c.player_id() && x.is_capital).unwrap().clone();
+        assert!(c.is_visible_to_player(cap.lat, cap.lon));
+        let snap = FieldSnapshot::new();
+        c.tick(0.5, w, &snap);
+        let resaved = serde_json::to_string(&back).unwrap();
+        assert!(resaved.contains("\"fog_enabled\":true") && resaved.contains("\"scouts\"") && resaved.contains("\"intel\""));
     }
 
     #[test]

@@ -8,9 +8,10 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    fmt_men, warmup_substeps, Campaign, SupplyStatus, TradeTrunk, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST,
-    FLEET_CREW_K, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, PORT_COST, SAILOR_RADIUS_KM, TARGET_ARMY_LEVY_K, THEATERS, WARMUP_DT,
-    TRUNK_MIN_WEALTH, WARMUP_SUBSTEPS,
+    destination, fmt_men, warmup_substeps, Campaign, ContactKind, IntelContact, PursuitTarget, SupplyStatus, TradeTrunk,
+    ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K,
+    PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS,
+    TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -53,10 +54,11 @@ enum Tool {
     BuildPort,
     RaiseArmy,
     BuildFleet,
+    RaiseScout,
 }
 
 impl Tool {
-    const ALL: [Tool; 5] = [Tool::Command, Tool::FoundCity, Tool::BuildPort, Tool::RaiseArmy, Tool::BuildFleet];
+    const ALL: [Tool; 6] = [Tool::Command, Tool::FoundCity, Tool::BuildPort, Tool::RaiseArmy, Tool::BuildFleet, Tool::RaiseScout];
 
     fn label(self) -> String {
         match self {
@@ -65,16 +67,18 @@ impl Tool {
             Tool::BuildPort => format!("[3] Build Port  ({PORT_COST:.0})"),
             Tool::RaiseArmy => format!("[4] Raise Army  ({ARMY_COST:.0})"),
             Tool::BuildFleet => format!("[5] Build Fleet ({FLEET_COST:.0})"),
+            Tool::RaiseScout => format!("[6] Raise Scout ({SCOUT_COST:.0})"),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Tool::Command => "Left-click selects; right-click orders the selected Army / Fleet.",
+            Tool::Command => "Left-click selects; right-click orders the selected unit (right-click a visible rival unit to pursue it).",
             Tool::FoundCity => "Click fertile land inside your influence (>= 16%), 180 km from other cities.",
             Tool::BuildPort => "Click a coast inside your influence (>= 14%), 140 km from other ports.",
             Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
             Tool::BuildFleet => "Click near your Port (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
+            Tool::RaiseScout => "Click near your City or Port (120 km). 1k fast riders, 620 km sight; no influence, fragile if caught.",
         }
     }
 }
@@ -84,6 +88,7 @@ impl Tool {
 enum UnitAction {
     DisbandArmy(u32),
     DisbandFleet(u32),
+    DisbandScout(u32),
     /// `(into, other)`
     Merge(u32, u32),
 }
@@ -95,9 +100,30 @@ enum Selection {
     Fleet(u32),
     City(u32),
     Port(u32),
+    Scout(u32),
+    /// A last-seen ghost contact (by entity id).
+    Contact(u32),
 }
 
 impl Selection {
+    /// The unit behind a selection, as a pursuit handle.
+    fn unit(self) -> Option<PursuitTarget> {
+        match self {
+            Selection::Army(id) => Some(PursuitTarget::Army(id)),
+            Selection::Fleet(id) => Some(PursuitTarget::Fleet(id)),
+            Selection::Scout(id) => Some(PursuitTarget::Scout(id)),
+            _ => None,
+        }
+    }
+
+    fn of_unit(t: PursuitTarget) -> Selection {
+        match t {
+            PursuitTarget::Army(id) => Selection::Army(id),
+            PursuitTarget::Fleet(id) => Selection::Fleet(id),
+            PursuitTarget::Scout(id) => Selection::Scout(id),
+        }
+    }
+
     /// Inverse of the `Debug` form stored in saves (`"Army(3)"`, `"None"`).
     fn parse(s: &str) -> Selection {
         let Some((kind, rest)) = s.split_once('(') else { return Selection::None };
@@ -107,6 +133,8 @@ impl Selection {
             "Fleet" => Selection::Fleet(id),
             "City" => Selection::City(id),
             "Port" => Selection::Port(id),
+            "Scout" => Selection::Scout(id),
+            "Contact" => Selection::Contact(id),
             _ => Selection::None,
         }
     }
@@ -127,11 +155,18 @@ struct DebugProbe {
     sea: [f32; MAX_POLITIES],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnitKind {
+    Army,
+    Fleet,
+    Scout,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct UnitBadge {
     selection: Selection,
     owner: usize,
-    is_army: bool,
+    kind: UnitKind,
     id: u32,
     anchor: Pos2,
     pos: Pos2,
@@ -195,8 +230,10 @@ struct App {
     ribbons_dirty: bool,
     /// PDE substeps last frame (HUD diagnostics).
     last_substeps: u32,
-    /// `NF_SCREENSHOT=out.ppm`: capture the window after `NF_SCREENSHOT_AFTER`
-    /// seconds (default 8) and exit. `NF_SPEED` / `NF_SELECT_ARMY` preset the HUD.
+    /// `NF_SCREENSHOT=out.ppm` (or `.png`): capture the window after
+    /// `NF_SCREENSHOT_AFTER` seconds (default 8) and exit. `NF_SPEED` /
+    /// `NF_SELECT_ARMY` preset the HUD; `NF_DEMO_SCOUT=lat,lon` (degrees)
+    /// places and selects a player scout there.
     autoshot: Option<(PathBuf, f32, bool)>,
     /// Smoothed frame time (s) for the status line.
     frame_time: f32,
@@ -347,6 +384,14 @@ impl App {
                 let me = app.player();
                 if let Some(a) = app.campaign.armies.iter().find(|a| a.owner == me) {
                     app.selection = Selection::Army(a.id);
+                }
+            }
+            if let Some((la, lo)) = std::env::var("NF_DEMO_SCOUT").ok().and_then(|v| {
+                let (a, b) = v.split_once(',')?;
+                Some((a.trim().parse::<f32>().ok()?.to_radians(), b.trim().parse::<f32>().ok()?.to_radians()))
+            }) {
+                if let Some(id) = app.campaign.place_scout(&app.world, app.player(), la, lo) {
+                    app.selection = Selection::Scout(id);
                 }
             }
             if app.recorder.is_none() {
@@ -623,11 +668,18 @@ impl App {
         }
         if let Some((path, _, true)) = self.autoshot.clone() {
             let [w, h] = img.size;
-            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            let mut rgb = Vec::with_capacity(w * h * 3);
             for px in &img.pixels {
-                ppm.extend_from_slice(&[px.r(), px.g(), px.b()]);
+                rgb.extend_from_slice(&[px.r(), px.g(), px.b()]);
             }
-            match std::fs::write(&path, ppm) {
+            let res = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                telemetry::write_png(&path, w as u32, h as u32, &rgb)
+            } else {
+                let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                ppm.extend_from_slice(&rgb);
+                std::fs::write(&path, ppm).map_err(|e| e.to_string())
+            };
+            match res {
                 Ok(()) => println!("screenshot: {} ({w}x{h})", path.display()),
                 Err(e) => eprintln!("screenshot failed: {e}"),
             }
@@ -792,6 +844,11 @@ impl App {
             let (land, sea) = self.campaign.build_gpu_sources();
             gpu.sim.set_sources(gl, &land, &sea);
             self.sources_dirty = false;
+            self.campaign.refresh_vision();
+        }
+        // Live vision mask for the fog mist (240x120 bytes: trivially cheap).
+        if self.campaign.fog_active() {
+            gpu.globe.update_vision(gl, &self.campaign.vision);
         }
 
         // F9 inspector: exact fp32 field values under the cursor, a few times a second.
@@ -810,32 +867,48 @@ impl App {
         if self.ribbons_dirty {
             self.ribbons_dirty = false;
             self.since_ribbons = 0.0;
-            let lanes: Vec<RibbonPath> = if self.overlays.lanes {
-                self.campaign
-                    .lanes
-                    .iter()
-                    .map(|l| {
-                        // Idle feeders draw thin and subtle; trunk arteries bold and bright.
-                        let vol = lane_volume(l.cargo_value);
-                        let c = lighten(self.campaign.polities[l.owner].color, 0.25 + 0.25 * vol);
-                        RibbonPath {
-                            width_scale: 0.55 + 1.30 * vol,
-                            ..RibbonPath::new(
-                                l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect(),
-                                [c[0], c[1], c[2], 0.55 + 0.42 * vol],
-                                l.throughput,
-                                true,
-                            )
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let lanes: Vec<RibbonPath> = if self.overlays.lanes { self.lane_ribbons() } else { Vec::new() };
             gpu.globe.update_shipping_lanes(gl, &lanes);
             let paths = self.unit_paths();
             gpu.globe.update_unit_paths(gl, &paths);
         }
+    }
+
+    /// Shipping-lane ribbons. Under fog a rival lane only shows along the
+    /// stretches inside the player's live vision.
+    fn lane_ribbons(&self) -> Vec<RibbonPath> {
+        let c = &self.campaign;
+        let me = self.player();
+        let fog = c.fog_active();
+        let mut out = Vec::new();
+        for l in &c.lanes {
+            // Idle feeders draw thin and subtle; trunk arteries bold and bright.
+            let vol = lane_volume(l.cargo_value);
+            let col = lighten(c.polities[l.owner].color, 0.25 + 0.25 * vol);
+            let ribbon = |pts: Vec<Vec3>| RibbonPath {
+                width_scale: 0.55 + 1.30 * vol,
+                ..RibbonPath::new(pts, [col[0], col[1], col[2], 0.55 + 0.42 * vol], l.throughput, true)
+            };
+            if !fog || l.owner == me {
+                out.push(ribbon(l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect()));
+                continue;
+            }
+            let mut run: Vec<Vec3> = Vec::new();
+            for &(la, lo) in &l.samples {
+                if c.is_visible_to_player(la, lo) {
+                    run.push(latlon_to_unit(la, lo));
+                } else {
+                    if run.len() >= 2 {
+                        out.push(ribbon(std::mem::take(&mut run)));
+                    }
+                    run.clear();
+                }
+            }
+            if run.len() >= 2 {
+                out.push(ribbon(run));
+            }
+        }
+        out
     }
 
     /// Route ribbons: the selected unit brightly, other player units subtly.
@@ -872,6 +945,25 @@ impl App {
             pts.extend(f.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)));
             out.push(RibbonPath::new(pts, [base[0], base[1], base[2], if selected { 1.0 } else { 0.38 }], 1.0, true));
         }
+        for s in &self.campaign.scouts {
+            let selected = self.selection == Selection::Scout(s.id);
+            if s.waypoints.is_empty() || !(selected || s.owner == me) {
+                continue;
+            }
+            let base = lighten([0.55, 0.95, 0.92], 0.2);
+            let color = [base[0], base[1], base[2], if selected { 0.95 } else { 0.32 }];
+            let mut leg: Vec<Vec3> = vec![latlon_to_unit(s.lat, s.lon)];
+            let mut leg_sea = s.waypoints[0].2;
+            for &(la, lo, sea) in &s.waypoints {
+                let p = latlon_to_unit(la, lo);
+                leg.push(p);
+                if sea != leg_sea {
+                    out.push(RibbonPath::new(std::mem::replace(&mut leg, vec![p]), color, 1.0, leg_sea));
+                    leg_sea = sea;
+                }
+            }
+            out.push(RibbonPath::new(leg, color, 1.0, leg_sea));
+        }
         out
     }
 
@@ -898,6 +990,7 @@ impl App {
                 (egui::Key::Num3, Tool::BuildPort),
                 (egui::Key::Num4, Tool::RaiseArmy),
                 (egui::Key::Num5, Tool::BuildFleet),
+                (egui::Key::Num6, Tool::RaiseScout),
             ] {
                 if i.key_pressed(k) {
                     self.tool = t;
@@ -910,6 +1003,7 @@ impl App {
             match self.selection {
                 Selection::Army(id) => self.apply_unit_action(UnitAction::DisbandArmy(id)),
                 Selection::Fleet(id) => self.apply_unit_action(UnitAction::DisbandFleet(id)),
+                Selection::Scout(id) => self.apply_unit_action(UnitAction::DisbandScout(id)),
                 _ => {}
             }
         }
@@ -988,34 +1082,33 @@ impl App {
     /// stay visible and clickable underneath.
     fn layout_units(&self, rect: Rect) -> Vec<UnitBadge> {
         let me = self.player();
+        let c = &self.campaign;
+        // Military fog: rival units only show while inside live vision.
+        let seen = |owner: usize, lat: f32, lon: f32| owner == me || c.is_visible_to_player(lat, lon);
+        let units = c
+            .armies
+            .iter()
+            .map(|a| (Selection::Army(a.id), UnitKind::Army, a.id, a.owner, a.lat, a.lon))
+            .chain(c.fleets.iter().map(|f| (Selection::Fleet(f.id), UnitKind::Fleet, f.id, f.owner, f.lat, f.lon)))
+            .chain(c.scouts.iter().map(|s| (Selection::Scout(s.id), UnitKind::Scout, s.id, s.owner, s.lat, s.lon)));
         let mut badges: Vec<UnitBadge> = Vec::new();
-        for a in &self.campaign.armies {
-            if let Some(sp) = self.screen(a.lat, a.lon, rect) {
+        for (selection, kind, id, owner, lat, lon) in units {
+            if !seen(owner, lat, lon) {
+                continue;
+            }
+            if let Some(sp) = self.screen(lat, lon, rect) {
                 badges.push(UnitBadge {
-                    selection: Selection::Army(a.id),
-                    owner: a.owner,
-                    is_army: true,
-                    id: a.id,
+                    selection,
+                    owner,
+                    kind,
+                    id,
                     anchor: sp,
                     pos: sp,
                     fanned: false,
                 });
             }
         }
-        for f in &self.campaign.fleets {
-            if let Some(sp) = self.screen(f.lat, f.lon, rect) {
-                badges.push(UnitBadge {
-                    selection: Selection::Fleet(f.id),
-                    owner: f.owner,
-                    is_army: false,
-                    id: f.id,
-                    anchor: sp,
-                    pos: sp,
-                    fanned: false,
-                });
-            }
-        }
-        badges.sort_by_key(|b| (b.owner != me, b.owner, !b.is_army, b.id));
+        badges.sort_by_key(|b| (b.owner != me, b.owner, b.kind, b.id));
 
         let mut sites: Vec<Pos2> = Vec::new();
         for ci in &self.campaign.cities {
@@ -1161,6 +1254,15 @@ impl App {
                 }
             }
         }
+        for g in self.campaign.ghost_contacts() {
+            if let Some(sp) = self.screen(g.lat, g.lon, rect) {
+                let d = sp.distance(pos);
+                if d <= PICK_PX {
+                    // Ghosts rank behind live markers at the same spot.
+                    hits.push((d + 4.0, Selection::Contact(g.entity_id)));
+                }
+            }
+        }
         hits.sort_by(|a, b| a.0.total_cmp(&b.0));
         hits
     }
@@ -1229,6 +1331,11 @@ impl App {
                 let f = self.campaign.fleet(id).unwrap();
                 format!("{} launched: {} sailors", f.name, fmt_men(f.crew_k()))
             }),
+            Tool::RaiseScout => self.campaign.try_raise_scout(&self.world, &self.snapshot, me, lat, lon).map(|id| {
+                self.selection = Selection::Scout(id);
+                let s = self.campaign.scout(id).unwrap();
+                format!("{} ride out ({} riders, {SCOUT_VISION_KM:.0} km sight)", s.name, fmt_men(SCOUT_MEN_K))
+            }),
             Tool::Command => return,
         };
         let action = match self.tool {
@@ -1236,6 +1343,7 @@ impl App {
             Tool::BuildPort => "build_port",
             Tool::RaiseArmy => "raise_army",
             Tool::BuildFleet => "build_fleet",
+            Tool::RaiseScout => "raise_scout",
             Tool::Command => "command",
         };
         self.log_action(action, Some((lat, lon)), &r);
@@ -1249,9 +1357,40 @@ impl App {
         }
     }
 
-    fn secondary_click(&mut self) {
+    fn secondary_click(&mut self, click_pos: Option<Pos2>, rect: Rect) {
         let Some((lat, lon)) = self.hover else { return };
         let me = self.player();
+        // Right-clicking a visible rival unit with one of ours selected: pursue it.
+        if let (Some(pos), Some(unit)) = (click_pos, self.selection.unit()) {
+            let ours = self.campaign.target_info(unit).is_some_and(|i| i.0 == me);
+            if ours {
+                let badges = self.layout_units(rect);
+                let quarry = self
+                    .hits_at(pos, rect, &badges)
+                    .into_iter()
+                    .filter_map(|(_, sel)| sel.unit())
+                    .find(|t| self.campaign.target_info(*t).is_some_and(|i| i.0 != me));
+                if let Some(target) = quarry {
+                    let r = match (unit, target) {
+                        (PursuitTarget::Fleet(id), _) => self.campaign.order_fleet_pursue(&self.world, id, target),
+                        (PursuitTarget::Army(id), PursuitTarget::Army(_) | PursuitTarget::Scout(_)) => {
+                            self.campaign.order_army_pursue(&self.world, id, target)
+                        }
+                        (PursuitTarget::Army(_), PursuitTarget::Fleet(_)) => Err("Armies cannot chase fleets: select a squadron".to_string()),
+                        (PursuitTarget::Scout(id), _) => self.campaign.order_scout_pursue(&self.world, id, target),
+                    };
+                    self.log_action("pursue", Some((lat, lon)), &r);
+                    match r {
+                        Ok(m) => {
+                            self.ribbons_dirty = true;
+                            self.set_toast(m, true);
+                        }
+                        Err(e) => self.set_toast(e, false),
+                    }
+                    return;
+                }
+            }
+        }
         let r = match self.selection {
             Selection::Army(id) if self.campaign.army(id).is_some_and(|a| a.owner == me) => {
                 let t = Instant::now();
@@ -1270,12 +1409,20 @@ impl App {
                 .campaign
                 .order_fleet(&self.world, id, lat, lon)
                 .map(|_| format!("{} sets sail", self.campaign.fleet(id).unwrap().name)),
-            Selection::Army(_) | Selection::Fleet(_) => Err("That unit is not yours to command".into()),
-            _ => Err("Select one of your Armies or Fleets first (tool [1])".into()),
+            Selection::Scout(id) if self.campaign.scout(id).is_some_and(|s| s.owner == me) => {
+                self.campaign.order_scout(&self.world, id, lat, lon).map(|_| {
+                    let s = self.campaign.scout(id).unwrap();
+                    let sea = s.waypoints.iter().any(|w| w.2);
+                    format!("{} {}", s.name, if sea { "take to the boats" } else { "ride out" })
+                })
+            }
+            Selection::Army(_) | Selection::Fleet(_) | Selection::Scout(_) => Err("That unit is not yours to command".into()),
+            _ => Err("Select one of your Armies, Fleets or Scouts first (tool [1])".into()),
         };
         let action = match self.selection {
             Selection::Army(_) => "order_army",
             Selection::Fleet(_) => "order_fleet",
+            Selection::Scout(_) => "order_scout",
             _ => "order",
         };
         self.log_action(action, Some((lat, lon)), &r);
@@ -1321,6 +1468,20 @@ impl App {
                 };
                 ("disband_fleet", at, r)
             }
+            UnitAction::DisbandScout(id) => {
+                let at = self.campaign.scout(id).map(|s| (s.lat, s.lon));
+                let r = match self.campaign.scout(id) {
+                    Some(s) if s.owner != me => Err("Those scouts are not yours".to_string()),
+                    Some(s) => {
+                        let name = s.name.clone();
+                        self.campaign
+                            .disband_scout(snap, id)
+                            .map(|k| if k > 0.0 { format!("{name} recalled: ~{} riders return home", fmt_men(k)) } else { format!("{name} disbanded far from home") })
+                    }
+                    None => Err("No such scouts".to_string()),
+                };
+                ("disband_scout", at, r)
+            }
             UnitAction::Merge(into, other) => {
                 let at = self.campaign.army(into).map(|a| (a.lat, a.lon));
                 let r = match (self.campaign.army(into), self.campaign.army(other)) {
@@ -1337,7 +1498,7 @@ impl App {
         self.log_action(action, at, &r);
         match r {
             Ok(m) => {
-                if matches!(act, UnitAction::DisbandArmy(_) | UnitAction::DisbandFleet(_)) {
+                if matches!(act, UnitAction::DisbandArmy(_) | UnitAction::DisbandFleet(_) | UnitAction::DisbandScout(_)) {
                     self.selection = Selection::None;
                 }
                 self.sources_dirty = true;
@@ -1431,6 +1592,17 @@ impl App {
                         self.debug = !self.debug;
                     }
                     ui.separator();
+                    let mut fog = self.campaign.fog_enabled;
+                    if ui
+                        .checkbox(&mut fog, "Fog")
+                        .on_hover_text("Military fog of war: rival armies, fleets, scouts, lanes and battles outside your live vision stay hidden")
+                        .changed()
+                    {
+                        self.campaign.fog_enabled = fog;
+                        self.campaign.refresh_vision();
+                        self.ribbons_dirty = true;
+                        self.log_event("fog_toggle", json!({ "fog_enabled": fog }));
+                    }
                     ui.checkbox(&mut self.overlays.sea, "Sea Control");
                     if ui.checkbox(&mut self.overlays.lanes, "Shipping Lanes").changed() {
                         self.ribbons_dirty = true;
@@ -1539,12 +1711,20 @@ impl App {
                             self.last_substeps, self.bloom_left
                         )));
                         ui.label(mono(format!(
-                            "cities {} ports {} lanes {} armies {} fleets {}",
+                            "cities {} ports {} lanes {} armies {} fleets {} scouts {}",
                             c.cities.len(),
                             c.ports.len(),
                             c.lanes.len(),
                             c.armies.len(),
-                            c.fleets.len()
+                            c.fleets.len(),
+                            c.scouts.len()
+                        )));
+                        ui.label(mono(format!(
+                            "fog {}  vision {:.2} here  intel {} ({} ghosts)",
+                            if c.fog_active() { "on" } else { "off" },
+                            self.hover.map_or(1.0, |(la, lo)| c.vision_at(la, lo)),
+                            c.intel.len(),
+                            c.ghost_contacts().count()
                         )));
                         let session = self.recorder.as_ref().map_or_else(
                             || "telemetry off (NF_NO_TELEMETRY)".to_string(),
@@ -1672,6 +1852,7 @@ impl App {
         let me = self.player();
         let armies = self.campaign.armies.iter().filter(|a| a.owner == me).count();
         let fleets = self.campaign.fleets.iter().filter(|f| f.owner == me).count();
+        let scouts = self.campaign.scouts.iter().filter(|s| s.owner == me).count();
         for t in Tool::ALL {
             let mut text = t.label();
             if t == Tool::RaiseArmy {
@@ -1679,6 +1860,9 @@ impl App {
             }
             if t == Tool::BuildFleet {
                 text.push_str(&format!("  {fleets} active"));
+            }
+            if t == Tool::RaiseScout {
+                text.push_str(&format!("  {scouts} active"));
             }
             if ui.selectable_label(self.tool == t, RichText::new(text).monospace()).clicked() {
                 self.tool = t;
@@ -1720,6 +1904,7 @@ impl App {
                     status.push(format!("{}{km:.0} km to go", if sea { "Amphibious • " } else { "" }));
                 }
                 ui.label(RichText::new(status.join("  •  ")).small());
+                pursuit_line(ui, c, a.pursue);
                 let mut pay = format!("Upkeep −{:.2}/day", a.upkeep() + a.reinforce_k_per_day);
                 if a.reinforce_k_per_day > 0.0 {
                     pay.push_str(&format!("  •  Drafting {:.2}k/day", a.reinforce_k_per_day));
@@ -1728,7 +1913,11 @@ impl App {
                 }
                 ui.label(RichText::new(pay).small().color(TEXT_DIM));
                 if a.owner == me {
-                    ui.label(RichText::new("Right-click the globe to march (or ship) there.").small().color(TEXT_DIM));
+                    ui.label(
+                        RichText::new("Right-click the globe to march (or ship) there; right-click a visible rival army or scouts to pursue.")
+                            .small()
+                            .color(TEXT_DIM),
+                    );
                     ui.horizontal_wrapped(|ui| {
                         match c.disband_army_preview(snap, id) {
                             Ok(k) => {
@@ -1749,7 +1938,7 @@ impl App {
                         for other in c.merge_candidates(id) {
                             let Some(b) = c.army(other) else { continue };
                             let total = (a.men_k + b.men_k).min(MAX_CORPS_MEN_K);
-                            let label = format!("Merge with {} ({}) → {}", b.name, fmt_men(b.men_k), fmt_men(total));
+                            let label = format!("Merge with {} ({}) > {}", b.name, fmt_men(b.men_k), fmt_men(total));
                             let full = a.men_k >= MAX_CORPS_MEN_K - 0.05;
                             let resp = ui.add_enabled(!full, egui::Button::new(RichText::new(label).small()));
                             if resp.clicked() {
@@ -1784,9 +1973,10 @@ impl App {
                     s.push_str(&format!("Sailing, {km:.0} km to go"));
                 }
                 ui.label(RichText::new(s).small());
+                pursuit_line(ui, c, f.pursue);
                 if f.owner == me {
                     ui.label(
-                        RichText::new("Right-click water to sail; park on a rival lane to blockade it. Refits within 300 km of your Port.")
+                        RichText::new("Right-click water to sail; right-click a visible rival squadron or convoy to pursue; park on a rival lane to blockade it. Refits within 300 km of your Port.")
                             .small()
                             .color(TEXT_DIM),
                     );
@@ -1809,6 +1999,68 @@ impl App {
                         }
                     }
                 }
+            }
+            Selection::Scout(id) => {
+                let Some(sc) = c.scout(id) else { return };
+                ui.label(RichText::new(format!("{} — {}", sc.name, c.polity_name(sc.owner))).strong().color(tint(sc.owner)));
+                let frac = (sc.health / 100.0).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(260.0)
+                        .fill(health_color(frac).gamma_multiply(0.75))
+                        .text(format!("Health {:.0}%  •  {} riders", sc.health, fmt_men(SCOUT_MEN_K))),
+                );
+                let mut status = Vec::new();
+                if sc.harried {
+                    status.push("HARRIED — enemy on their heels!".to_string());
+                }
+                if sc.embarked {
+                    status.push("Dispatch boats at sea".to_string());
+                }
+                if sc.waypoints.is_empty() {
+                    status.push("Watching".into());
+                } else {
+                    let mut pts = vec![(sc.lat, sc.lon)];
+                    pts.extend(sc.waypoints.iter().map(|w| (w.0, w.1)));
+                    let km: f32 = pts.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
+                    status.push(format!("Riding, {km:.0} km to go"));
+                }
+                let col = if sc.harried { BAD } else { Color32::WHITE };
+                ui.label(RichText::new(status.join("  •  ")).small().color(col));
+                pursuit_line(ui, c, sc.pursue);
+                ui.label(
+                    RichText::new(format!("Sight {SCOUT_VISION_KM:.0} km  •  Upkeep −{SCOUT_UPKEEP:.2}/day  •  No influence, no captures"))
+                        .small()
+                        .color(TEXT_DIM),
+                );
+                if sc.owner == me {
+                    ui.label(
+                        RichText::new("Right-click to ride (boats from any coast); right-click a visible rival unit to shadow it.")
+                            .small()
+                            .color(TEXT_DIM),
+                    );
+                    if let Ok(k) = c.disband_scout_preview(snap, id) {
+                        let label = if k > 0.0 { format!("Recall (return ~{})  [X]", fmt_men(k)) } else { "Disband (riders scatter)  [X]".to_string() };
+                        if ui.button(RichText::new(label).small()).clicked() {
+                            action = Some(UnitAction::DisbandScout(id));
+                        }
+                    }
+                }
+            }
+            Selection::Contact(id) => {
+                let Some(g) = c.ghost_contacts().find(|g| g.entity_id == id) else { return };
+                ui.label(RichText::new(format!("Intel: {} — {}", g.name, c.polity_name(g.owner))).strong().color(tint(g.owner)));
+                ui.label(RichText::new(contact_summary(c, g)).small().color(TEXT_HEAD));
+                ui.label(
+                    RichText::new(format!(
+                        "Last known position {}  •  fades in {:.0} d",
+                        fmt_latlon(g.lat, g.lon, 1),
+                        (INTEL_FADE_DAYS as f32 - g.age_days(c.sim_days)).max(0.0)
+                    ))
+                    .small()
+                    .color(TEXT_DIM),
+                );
+                ui.label(RichText::new("Send scouts, a fleet or an army to refresh the sighting.").small().color(TEXT_DIM));
             }
             Selection::City(id) => {
                 let Some(ci) = c.cities.iter().find(|x| x.id == id) else { return };
@@ -1834,8 +2086,12 @@ impl App {
                     .small()
                     .color(health_color(b.avg_health)),
                 );
-                let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
-                render_site_attack_panel(ui, c, atk);
+                if ci.owner == me || c.is_visible_to_player(ci.lat, ci.lon) {
+                    let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
+                    render_site_attack_panel(ui, c, atk);
+                } else {
+                    ui.label(RichText::new("Beyond your sight: garrison and sieges unknown.").small().color(TEXT_DIM));
+                }
             }
             Selection::Port(id) => {
                 let Some(p) = c.ports.iter().find(|x| x.id == id) else { return };
@@ -1874,8 +2130,12 @@ impl App {
                     ("Shipyard: Ready".to_string(), GOOD)
                 };
                 ui.label(RichText::new(yard).small().color(col));
-                let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
-                render_site_attack_panel(ui, c, atk);
+                if p.owner == me || c.is_visible_to_player(p.land_lat, p.land_lon) {
+                    let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
+                    render_site_attack_panel(ui, c, atk);
+                } else {
+                    ui.label(RichText::new("Beyond your sight: garrison and sieges unknown.").small().color(TEXT_DIM));
+                }
             }
             Selection::None => {
                 ui.label(RichText::new("Nothing selected. Click a unit, city or port.").small().color(TEXT_DIM));
@@ -1893,8 +2153,11 @@ impl App {
             Selection::Fleet(id) => self.campaign.fleet(id).map(|f| (f.lat, f.lon)),
             Selection::City(id) => self.campaign.cities.iter().find(|c| c.id == id).map(|c| (c.lat, c.lon)),
             Selection::Port(id) => self.campaign.ports.iter().find(|p| p.id == id).map(|p| (p.land_lat, p.land_lon)),
-            Selection::None => None,
+            Selection::Scout(id) => self.campaign.scout(id).map(|s| (s.lat, s.lon)),
+            Selection::Contact(_) | Selection::None => None,
         };
+        let me = self.player();
+        let seen = |owner: usize, la: f32, lo: f32| owner == me || self.campaign.is_visible_to_player(la, lo);
         let Some((lat, lon)) = origin else { return };
         let radius_km = 145.0;
         let mut items: Vec<(Selection, String, [f32; 3])> = Vec::new();
@@ -1910,7 +2173,7 @@ impl App {
             }
         }
         for a in &self.campaign.armies {
-            if great_circle_km(lat, lon, a.lat, a.lon) <= radius_km {
+            if great_circle_km(lat, lon, a.lat, a.lon) <= radius_km && seen(a.owner, a.lat, a.lon) {
                 items.push((
                     Selection::Army(a.id),
                     format!("{} ({})", a.name, fmt_men(a.men_k)),
@@ -1919,12 +2182,17 @@ impl App {
             }
         }
         for f in &self.campaign.fleets {
-            if great_circle_km(lat, lon, f.lat, f.lon) <= radius_km {
+            if great_circle_km(lat, lon, f.lat, f.lon) <= radius_km && seen(f.owner, f.lat, f.lon) {
                 items.push((
                     Selection::Fleet(f.id),
                     format!("{} ({:.0})", f.name, f.strength),
                     self.campaign.polities[f.owner].color,
                 ));
+            }
+        }
+        for sc in &self.campaign.scouts {
+            if great_circle_km(lat, lon, sc.lat, sc.lon) <= radius_km && seen(sc.owner, sc.lat, sc.lon) {
+                items.push((Selection::Scout(sc.id), sc.name.clone(), self.campaign.polities[sc.owner].color));
             }
         }
         if items.len() <= 1 {
@@ -2076,7 +2344,7 @@ impl App {
                     }
                 }
                 if response.clicked_by(egui::PointerButton::Secondary) {
-                    self.secondary_click();
+                    self.secondary_click(response.interact_pointer_pos(), rect);
                 }
 
                 let gpu = Arc::clone(&self.gpu);
@@ -2092,6 +2360,7 @@ impl App {
                     polity_colors: self.campaign.polity_colors(),
                     suez_open: p.suez_open,
                     panama_open: p.panama_open,
+                    fog_enabled: self.campaign.fog_active(),
                 };
                 ui.painter().add(egui::PaintCallback {
                     rect,
@@ -2115,6 +2384,10 @@ impl App {
         let t_anim = self.start.elapsed().as_secs_f32();
         let label_font = FontId::proportional(11.0);
         let port_font = FontId::proportional(10.0);
+        let me = self.player();
+        let fog = c.fog_active();
+        // Rival sites outside live vision: dimmed rumor, no siege intel.
+        let fogged = |owner: usize, lat: f32, lon: f32| fog && owner != me && !c.is_visible_to_player(lat, lon);
 
         if self.overlays.ref_cities {
             for city in &self.world.overlays.cities {
@@ -2133,6 +2406,9 @@ impl App {
 
         // Pass 1: Battle pulses (under sites and units).
         for b in &c.pulses {
+            if !c.is_visible_to_player(b.lat, b.lon) {
+                continue;
+            }
             if let Some(sp) = self.screen(b.lat, b.lon, rect) {
                 let t = b.progress();
                 let col = if b.is_naval { [0.45, 0.85, 1.0] } else { [1.0, 0.62, 0.25] };
@@ -2145,7 +2421,9 @@ impl App {
         let mut active_sites: Vec<(Pos2, SiteAttackStatus)> = Vec::new();
         for p in &c.ports {
             let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
-            let col = c32(lighten(c.polities[p.owner].color, 0.15), 1.0);
+            let hidden = fogged(p.owner, p.land_lat, p.land_lon);
+            let (alpha, rim) = if hidden { (0.6, Color32::from_white_alpha(130)) } else { (1.0, Color32::WHITE) };
+            let col = c32(lighten(c.polities[p.owner].color, if hidden { 0.35 } else { 0.15 }), alpha);
             let r = 5.5;
             let pts = vec![
                 sp + egui::vec2(0.0, -r),
@@ -2153,7 +2431,13 @@ impl App {
                 sp + egui::vec2(0.0, r),
                 sp + egui::vec2(-r, 0.0),
             ];
-            painter.add(egui::Shape::convex_polygon(pts, col, Stroke::new(1.2, Color32::WHITE)));
+            painter.add(egui::Shape::convex_polygon(pts, col, Stroke::new(1.2, rim)));
+            if hidden {
+                if self.selection == Selection::Port(p.id) {
+                    painter.circle_stroke(sp, 10.5, Stroke::new(2.0, Color32::WHITE));
+                }
+                continue;
+            }
             if p.blockade > 0.3 {
                 let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
                 let a = (120.0 + 120.0 * p.blockade) as u8;
@@ -2170,7 +2454,9 @@ impl App {
 
         for ci in &c.cities {
             let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
-            let col = c32(lighten(c.polities[ci.owner].color, 0.1), 1.0);
+            let hidden = fogged(ci.owner, ci.lat, ci.lon);
+            let (alpha, rim) = if hidden { (0.6, Color32::from_white_alpha(130)) } else { (1.0, Color32::WHITE) };
+            let col = c32(lighten(c.polities[ci.owner].color, if hidden { 0.3 } else { 0.1 }), alpha);
             if ci.is_capital {
                 let pts = star(sp, 8.0, 3.6);
                 painter.add(egui::Shape::convex_polygon(star(sp, 3.6, 3.6), col, Stroke::NONE));
@@ -2178,16 +2464,86 @@ impl App {
                     let tri = vec![pts[2 * k], pts[(2 * k + 1) % 10], sp, pts[(2 * k + 9) % 10]];
                     painter.add(egui::Shape::convex_polygon(tri, col, Stroke::NONE));
                 }
-                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2, Color32::WHITE)));
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2, rim)));
             } else {
-                painter.circle(sp, 3.2 + 1.6 * ci.size, col, Stroke::new(1.2, Color32::WHITE));
+                painter.circle(sp, 3.2 + 1.6 * ci.size, col, Stroke::new(1.2, rim));
             }
             let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
-            if !matches!(atk, SiteAttackStatus::Calm) {
+            if !hidden && !matches!(atk, SiteAttackStatus::Calm) {
                 active_sites.push((sp, atk));
             }
             if self.selection == Selection::City(ci.id) {
                 painter.circle_stroke(sp, 11.5, Stroke::new(2.0, Color32::WHITE));
+            }
+        }
+
+        // Pass 2b: Last-seen ghost contacts (fading translucent outlines).
+        for g in c.ghost_contacts() {
+            let Some(sp) = self.screen(g.lat, g.lon, rect) else { continue };
+            let a = 0.15 + 0.50 * g.freshness(c.sim_days);
+            let col = c32(lighten(c.polities[g.owner].color, 0.45), a);
+            let fill = c32(c.polities[g.owner].color, a * 0.22);
+            let stroke = Stroke::new(1.4, col);
+            let outline = match g.kind {
+                ContactKind::Army => vec![
+                    sp + egui::vec2(-12.0, -9.0),
+                    sp + egui::vec2(12.0, -9.0),
+                    sp + egui::vec2(12.0, 2.0),
+                    sp + egui::vec2(0.0, 10.0),
+                    sp + egui::vec2(-12.0, 2.0),
+                ],
+                ContactKind::Fleet => vec![
+                    sp + egui::vec2(-13.0, -5.0),
+                    sp + egui::vec2(13.0, -5.0),
+                    sp + egui::vec2(8.0, 6.0),
+                    sp + egui::vec2(-8.0, 6.0),
+                ],
+                ContactKind::Scout => vec![
+                    sp + egui::vec2(0.0, -9.0),
+                    sp + egui::vec2(8.0, 0.0),
+                    sp + egui::vec2(0.0, 9.0),
+                    sp + egui::vec2(-8.0, 0.0),
+                ],
+            };
+            painter.add(egui::Shape::convex_polygon(outline, fill, stroke));
+            let tag = match g.kind {
+                ContactKind::Army => format!("~{}", fmt_men(g.size_val)),
+                ContactKind::Fleet => format!("~{:.0}", g.size_val),
+                ContactKind::Scout => "?".to_string(),
+            };
+            painter.text(sp + egui::vec2(0.0, -1.5), Align2::CENTER_CENTER, tag, FontId::proportional(9.5), col);
+            painter.text(
+                sp + egui::vec2(0.0, 12.5),
+                Align2::CENTER_TOP,
+                format!("{:.0}d", g.age_days(c.sim_days).floor()),
+                FontId::proportional(9.0),
+                col,
+            );
+            if self.selection == Selection::Contact(g.entity_id) {
+                painter.circle_stroke(sp, 16.0, Stroke::new(1.6, Color32::from_white_alpha(170)));
+            }
+        }
+
+        // Pass 2c: Live sight radius of the selected unit (fog only).
+        if fog {
+            if let Some(unit) = self.selection.unit() {
+                if let Some((owner, lat, lon, _, _)) = c.target_info(unit).filter(|i| i.0 == me) {
+                    let r_km = Campaign::sight_km(unit);
+                    let n = 96;
+                    let pts: Vec<Option<Pos2>> = (0..=n)
+                        .map(|k| {
+                            let b = k as f32 / n as f32 * std::f32::consts::TAU;
+                            let (la, lo) = destination(lat, lon, b, r_km);
+                            self.screen(la, lo, rect)
+                        })
+                        .collect();
+                    let col = c32(lighten(c.polities[owner].color, 0.6), 0.55);
+                    for k in (0..n).step_by(2) {
+                        if let (Some(a), Some(b)) = (pts[k], pts[k + 1]) {
+                            painter.line_segment([a, b], Stroke::new(1.2, col));
+                        }
+                    }
+                }
             }
         }
 
@@ -2211,7 +2567,40 @@ impl App {
                     continue;
                 }
                 let sp = b.pos;
-                if b.is_army {
+                if b.kind == UnitKind::Scout {
+                    let Some(sc) = c.scout(b.id) else { continue };
+                    let col = c32(c.polities[sc.owner].color, 1.0);
+                    let trim = Color32::from_rgb(175, 248, 240);
+                    // Sleek recon pennant: a tall diamond with a forward chevron.
+                    let diamond = vec![
+                        sp + egui::vec2(0.0, -11.0),
+                        sp + egui::vec2(9.0, 0.0),
+                        sp + egui::vec2(0.0, 11.0),
+                        sp + egui::vec2(-9.0, 0.0),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(diamond, col, Stroke::new(1.8, trim)));
+                    painter.text(sp + egui::vec2(0.0, -0.5), Align2::CENTER_CENTER, "S", FontId::proportional(10.5), Color32::WHITE);
+                    painter.add(egui::Shape::line(
+                        vec![sp + egui::vec2(10.5, -5.0), sp + egui::vec2(14.5, 0.0), sp + egui::vec2(10.5, 5.0)],
+                        Stroke::new(1.4, trim),
+                    ));
+                    if sc.embarked {
+                        painter.line_segment([sp + egui::vec2(-8.0, 13.5), sp + egui::vec2(8.0, 13.5)], Stroke::new(2.0, Color32::from_rgb(90, 150, 220)));
+                    }
+                    if sc.health < 99.5 {
+                        let w = 18.0;
+                        let bar = Rect::from_min_size(sp + egui::vec2(-w * 0.5, 15.5), egui::vec2(w, 2.5));
+                        painter.rect_filled(bar, 1.0, Color32::from_black_alpha(160));
+                        let frac = (sc.health / 100.0).clamp(0.0, 1.0);
+                        painter.rect_filled(Rect::from_min_size(bar.min, egui::vec2(w * frac, 2.5)), 1.0, health_color(frac));
+                    }
+                    if sc.harried {
+                        painter.circle_stroke(sp, 14.0 + 2.0 * (t_anim * 9.0).sin(), Stroke::new(1.6, Color32::from_rgb(255, 90, 70)));
+                    }
+                    if is_sel {
+                        painter.circle_stroke(sp, 16.0, Stroke::new(2.2, Color32::WHITE));
+                    }
+                } else if b.kind == UnitKind::Army {
                     let Some(a) = c.army(b.id) else { continue };
                     let col = c32(c.polities[a.owner].color, 1.0);
                     let w = 12.0;
@@ -2290,6 +2679,27 @@ impl App {
                     }
                     if is_sel {
                         painter.circle_stroke(sp, 18.0, Stroke::new(2.2, Color32::WHITE));
+                    }
+                }
+            }
+        }
+
+        // Pass 3b: Pursuit reticle around the selected unit's (visible) quarry.
+        if let Some(quarry) = self.selection.unit().and_then(|u| c.pursuit_of(u)) {
+            if c.target_visible(quarry) {
+                let sel = Selection::of_unit(quarry);
+                let at = badges.iter().find(|b| b.selection == sel).map(|b| b.pos).or_else(|| {
+                    c.target_info(quarry).and_then(|(_, la, lo, _, _)| self.screen(la, lo, rect))
+                });
+                if let Some(sp) = at {
+                    let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
+                    let r = 19.0 + 3.0 * pulse;
+                    let col = Color32::from_rgba_unmultiplied(255, 120, 70, (170.0 + 70.0 * pulse) as u8);
+                    painter.circle_stroke(sp, r, Stroke::new(1.8, col));
+                    for k in 0..4 {
+                        let a = k as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
+                        let d = egui::vec2(a.cos(), a.sin());
+                        painter.line_segment([sp + d * (r - 5.0), sp + d * (r + 5.0)], Stroke::new(2.0, col));
                     }
                 }
             }
@@ -2382,10 +2792,8 @@ impl App {
         let mut labels: Vec<PendingLabel<'_>> = Vec::new();
         for ci in &c.cities {
             let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
-            let under_atk = !matches!(
-                self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by),
-                SiteAttackStatus::Calm
-            );
+            let under_atk = !fogged(ci.owner, ci.lat, ci.lon)
+                && !matches!(self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by), SiteAttackStatus::Calm);
             let sel = self.selection == Selection::City(ci.id);
             if !(zoomed || ci.is_capital || sel || under_atk) {
                 continue;
@@ -2408,10 +2816,8 @@ impl App {
         }
         for p in &c.ports {
             let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
-            let under_atk = !matches!(
-                self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by),
-                SiteAttackStatus::Calm
-            );
+            let under_atk = !fogged(p.owner, p.land_lat, p.land_lon)
+                && !matches!(self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by), SiteAttackStatus::Calm);
             let sel = self.selection == Selection::Port(p.id);
             if !(zoomed || sel || under_atk) {
                 continue;
@@ -2507,6 +2913,8 @@ impl App {
         let c = &self.campaign;
         let pct = |v: f32| (v / 1.25 * 100.0).clamp(0.0, 100.0);
         let mut lines: Vec<(String, Color32)> = Vec::new();
+        let me = self.player();
+        let sees = |owner: usize, la: f32, lo: f32| owner == me || c.is_visible_to_player(la, lo);
 
         // Show hovered entities (cities, ports, armies, fleets) right at the top of the tooltip!
         let hits = self.hits_at(pos, rect, badges);
@@ -2526,7 +2934,13 @@ impl App {
                             ),
                             col,
                         ));
-                        match self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by) {
+                        let atk = if sees(ci.owner, ci.lat, ci.lon) {
+                            self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by)
+                        } else {
+                            lines.push(("  Beyond your sight".to_string(), TEXT_DIM));
+                            SiteAttackStatus::Calm
+                        };
+                        match atk {
                             SiteAttackStatus::UnderSiege {
                                 attacker,
                                 progress,
@@ -2576,7 +2990,13 @@ impl App {
                             ),
                             col,
                         ));
-                        match self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by) {
+                        let atk = if sees(p.owner, p.land_lat, p.land_lon) {
+                            self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by)
+                        } else {
+                            lines.push(("  Beyond your sight".to_string(), TEXT_DIM));
+                            SiteAttackStatus::Calm
+                        };
+                        match atk {
                             SiteAttackStatus::UnderSiege {
                                 attacker,
                                 progress,
@@ -2645,6 +3065,23 @@ impl App {
                         ));
                     }
                 }
+                Selection::Scout(id) => {
+                    if let Some(sc) = c.scout(id) {
+                        let col = c32(lighten(c.polities[sc.owner].color, 0.35), 1.0);
+                        let mut l = format!("{} ({})  •  Health {:.0}%  •  sight {SCOUT_VISION_KM:.0} km", sc.name, c.polity_name(sc.owner), sc.health);
+                        if sc.harried {
+                            l.push_str("  •  HARRIED");
+                        }
+                        lines.push((l, col));
+                    }
+                }
+                Selection::Contact(id) => {
+                    if let Some(g) = c.ghost_contacts().find(|g| g.entity_id == id) {
+                        let col = c32(lighten(c.polities[g.owner].color, 0.45), 0.85);
+                        lines.push((contact_summary(c, g), col));
+                        lines.push((format!("  {} (last known position)", g.name), TEXT_DIM));
+                    }
+                }
                 Selection::None => {}
             }
         }
@@ -2688,7 +3125,9 @@ impl App {
         } else if let Some((pid, v, _)) = self.snapshot.dominant_sea(lat, lon) {
             lines.push((format!("Sea control: {} {:.0}%", c.polity_name(pid), pct(v)), Color32::from_rgb(205, 214, 230)));
         }
-        let me = self.player();
+        if c.fog_active() && !c.is_visible_to_player(lat, lon) {
+            lines.push(("Beyond your sight (fog of war)".to_string(), TEXT_DIM));
+        }
         let hint: Option<(String, bool)> = if c.awaiting_capital {
             Some(if w.is_land(lat, lon, self.era) {
                 ("Click: found your capital here".into(), true)
@@ -2728,6 +3167,18 @@ impl App {
                             "✔ Launch Squadron at {} ({FLEET_CREW_K:.0}k sailors; basin {}; slipway ready)",
                             l.port,
                             fmt_men(l.sailors.available_k)
+                        ),
+                        true,
+                    ),
+                    Err(e) => (format!("✖ {e}"), false),
+                }),
+                Tool::RaiseScout => Some(match c.can_raise_scout(w, &self.snapshot, me, lat, lon) {
+                    Ok(m) => (
+                        format!(
+                            "✔ Raise Scout at {} ({}k men; basin {})",
+                            m.site,
+                            SCOUT_MEN_K,
+                            fmt_men(m.basin.available_k)
                         ),
                         true,
                     ),
@@ -2919,6 +3370,27 @@ fn supply_line(ui: &mut egui::Ui, s: &SupplyStatus) {
     ui.label(RichText::new(format!("Supply: {}{lvl}", s.label())).small().color(c32(s.color(), 1.0)));
 }
 
+/// `Pursuing <target>` line for a unit inspector.
+fn pursuit_line(ui: &mut egui::Ui, c: &Campaign, pursue: Option<PursuitTarget>) {
+    let Some(t) = pursue else { return };
+    let txt = match c.target_info(t) {
+        Some((owner, _, _, name, _)) if c.target_visible(t) => format!("Pursuing {name} ({})", c.polity_name(owner)),
+        Some(_) => "Pursuing (quarry out of sight)".to_string(),
+        None => "Pursuing (quarry lost)".to_string(),
+    };
+    ui.label(RichText::new(txt).small().strong().color(Color32::from_rgb(255, 150, 90)));
+}
+
+/// `Last seen 14d ago — ~25k (Austria)` for a ghost contact.
+fn contact_summary(c: &Campaign, g: &IntelContact) -> String {
+    let size = match g.kind {
+        ContactKind::Army => format!("~{} men", fmt_men(g.size_val)),
+        ContactKind::Fleet => format!("squadron, hull ~{:.0}%", g.size_val),
+        ContactKind::Scout => "scouts".to_string(),
+    };
+    format!("Last seen {:.0}d ago — {size} ({})", g.age_days(c.sim_days).floor(), c.polity_name(g.owner))
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -2937,7 +3409,17 @@ impl eframe::App for App {
         match self.selection {
             Selection::Army(id) if self.campaign.army(id).is_none() => self.selection = Selection::None,
             Selection::Fleet(id) if self.campaign.fleet(id).is_none() => self.selection = Selection::None,
+            Selection::Scout(id) if self.campaign.scout(id).is_none() => self.selection = Selection::None,
+            Selection::Contact(id) if !self.campaign.ghost_contacts().any(|g| g.entity_id == id) => self.selection = Selection::None,
             _ => {}
+        }
+        // A selected rival unit that slips into the fog is lost from view.
+        if let Some(unit) = self.selection.unit() {
+            let me = self.player();
+            if self.campaign.target_info(unit).is_some_and(|i| i.0 != me) && !self.campaign.target_visible(unit) {
+                self.selection = Selection::None;
+                self.ribbons_dirty = true;
+            }
         }
         self.top_bar(ctx);
         self.left_panel(ctx);

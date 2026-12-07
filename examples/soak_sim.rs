@@ -452,12 +452,14 @@ fn main() {
         snap_ms / snapshots.max(1) as f32
     );
     println!(
-        "entities: {} cities  {} ports  {} lanes  {} armies  {} fleets  |  captures {} ({} in 2nd half)",
+        "entities: {} cities  {} ports  {} lanes  {} armies  {} fleets  {} scouts ({} raised)  |  captures {} ({} in 2nd half)",
         c.cities.len(),
         c.ports.len(),
         c.lanes.len(),
         c.armies.len(),
         c.fleets.len(),
+        c.scouts.len(),
+        c.polities.iter().map(|p| p.scouts_raised()).sum::<u32>(),
         captures_total,
         captures_second_half
     );

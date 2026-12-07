@@ -12,7 +12,7 @@
 
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldSnapshot, FieldSource, SNAP_H, SNAP_W};
-use crate::pathfind::{find_army_route, find_sea_path};
+use crate::pathfind::{find_army_route, find_land_path, find_sea_path};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -101,6 +101,53 @@ pub const CAPTURE_KM: f32 = 85.0;
 pub const CAPTURE_DAYS: f32 = 4.0;
 
 pub const LANE_MIN_KM: f32 = 180.0;
+
+// ---- Military fog of war, scouts & pursuit (Phase 3a) ----
+
+/// Gold to raise a scout detachment.
+pub const SCOUT_COST: f32 = 20.0;
+/// Riders (k men) a scout detachment draws from the local basin.
+pub const SCOUT_MEN_K: f32 = 1.0;
+/// Daily gold upkeep of a scout detachment.
+pub const SCOUT_UPKEEP: f32 = 0.08;
+/// Live sight radius of a scout detachment (km).
+pub const SCOUT_VISION_KM: f32 = 620.0;
+/// Overland speed relative to an army on the same ground.
+pub const SCOUT_SPEED_MULT: f32 = 1.85;
+/// Sea speed relative to an embarked army convoy (fast dispatch boats).
+pub const SCOUT_SEA_SPEED_MULT: f32 = 1.35;
+/// Men that go home when a scout detachment disbands on friendly land.
+pub const SCOUT_DISBAND_RETURN_K: f32 = 0.8;
+/// Health lost per day while an enemy unit is on the scouts' heels.
+pub const SCOUT_INTERCEPT_DMG_PER_DAY: f32 = 35.0;
+/// Health regained per day inside friendly influence.
+pub const SCOUT_RECOVER_PER_DAY: f32 = 8.0;
+/// Enemy armies (on land) catch scouts within this distance.
+pub const SCOUT_CATCH_ARMY_KM: f32 = 95.0;
+/// Enemy fleets catch embarked scouts within this distance.
+pub const SCOUT_CATCH_FLEET_KM: f32 = 130.0;
+/// Enemy scouts skirmish within this distance.
+pub const SCOUT_CATCH_SCOUT_KM: f32 = 75.0;
+/// Live sight radii (km) of the player's assets.
+pub const CITY_VISION_KM: f32 = 360.0;
+pub const PORT_VISION_KM: f32 = 380.0;
+pub const ARMY_VISION_KM: f32 = 340.0;
+pub const FLEET_VISION_KM: f32 = 520.0;
+pub const LANE_VISION_KM: f32 = 180.0;
+/// Shipping lanes above this throughput carry merchant eyes.
+pub const LANE_VISION_MIN_THROUGHPUT: f32 = 0.15;
+/// `vision_at >= VISIBLE_LEVEL` counts as live sight.
+pub const VISIBLE_LEVEL: f32 = 0.35;
+/// A last-seen spot needs this much live vision to be "scouted empty".
+pub const SWEEP_LEVEL: f32 = 0.45;
+/// Last-seen ghost contacts fade out after this many days.
+pub const INTEL_FADE_DAYS: f64 = 45.0;
+/// A scouted last-known spot counts as empty when the unit is this far away.
+pub const INTEL_CLEAR_KM: f32 = 100.0;
+/// Pursuers re-plot at most this often (days)...
+pub const PURSUIT_REPATH_DAYS: f32 = 2.0;
+/// ...and only once the quarry has moved this far from their route's end.
+pub const PURSUIT_REPATH_KM: f32 = 75.0;
 
 // ---- Sea lanes & maritime trade (Phase 2a) ----
 
@@ -471,10 +518,96 @@ pub struct Army {
     /// Replacement soldiers (k / day) absorbed during the last tick.
     #[serde(skip)]
     pub reinforce_k_per_day: f32,
+    /// Rival unit this army is chasing (re-plotted as it moves).
+    #[serde(default)]
+    pub pursue: Option<PursuitTarget>,
+    #[serde(skip)]
+    pub pursue_repath_cd: f32,
 }
 
 fn unset_men_k() -> f32 {
     -1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A rival unit a pursuer locks onto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PursuitTarget {
+    Army(u32),
+    Fleet(u32),
+    Scout(u32),
+}
+
+/// Kind of unit behind an [`IntelContact`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContactKind {
+    Army,
+    Fleet,
+    Scout,
+}
+
+/// The player's latest sighting of a rival unit. While the unit is in live
+/// vision the contact tracks it; once it slips into the fog the contact stays
+/// behind as a fading last-seen ghost.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IntelContact {
+    pub entity_id: u32,
+    pub kind: ContactKind,
+    pub owner: usize,
+    pub name: String,
+    pub lat: f32,
+    pub lon: f32,
+    /// `men_k` for an Army, hull strength for a Fleet, 1.0 for Scouts.
+    pub size_val: f32,
+    pub last_seen_day: f64,
+    pub live_visible: bool,
+}
+
+impl IntelContact {
+    /// Days since the unit was last in live sight.
+    pub fn age_days(&self, now: f64) -> f32 {
+        (now - self.last_seen_day).max(0.0) as f32
+    }
+
+    /// 1.0 for a fresh ghost fading to 0.0 at [`INTEL_FADE_DAYS`].
+    pub fn freshness(&self, now: f64) -> f32 {
+        (1.0 - self.age_days(now) / INTEL_FADE_DAYS as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Fast, fragile reconnaissance riders (and dispatch boats): wide sight, no
+/// influence, no captures.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Scout {
+    pub id: u32,
+    pub owner: usize,
+    pub name: String,
+    pub lat: f32,
+    pub lon: f32,
+    pub embarked: bool,
+    /// `(lat, lon, is_sea)`
+    pub waypoints: Vec<(f32, f32, bool)>,
+    /// 0..100; intercepted scouts dissolve at 0.
+    pub health: f32,
+    #[serde(default)]
+    pub pursue: Option<PursuitTarget>,
+    #[serde(skip)]
+    pub pursue_repath_cd: f32,
+    /// An enemy unit was on the scouts' heels during the last tick.
+    #[serde(skip)]
+    pub harried: bool,
+}
+
+/// A validated scout muster (see [`Campaign::can_raise_scout`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoutMuster {
+    pub site: String,
+    pub at: (f32, f32),
+    pub basin: BasinManpower,
+    pub cost: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -489,6 +622,11 @@ pub struct Fleet {
     pub waypoints: Vec<(f32, f32)>,
     pub supply: SupplyStatus,
     pub in_combat: bool,
+    /// Rival fleet or convoy this squadron is chasing.
+    #[serde(default)]
+    pub pursue: Option<PursuitTarget>,
+    #[serde(skip)]
+    pub pursue_repath_cd: f32,
 }
 
 impl Fleet {
@@ -586,9 +724,16 @@ pub struct Polity {
     disbanded: u32,
     #[serde(default)]
     merged: u32,
+    #[serde(default)]
+    scouts_raised: u32,
 }
 
 impl Polity {
+    /// Scout detachments ever raised.
+    pub fn scouts_raised(&self) -> u32 {
+        self.scouts_raised
+    }
+
     /// Armies and fleets ever disbanded / decommissioned.
     pub fn units_disbanded(&self) -> u32 {
         self.disbanded
@@ -751,6 +896,23 @@ pub struct Campaign {
     /// disbands and slow regrowth. Saved sparsely (depleted cells only).
     #[serde(default, with = "manpower_serde")]
     manpower_health: Vec<f32>,
+    /// Reconnaissance detachments of every realm.
+    #[serde(default)]
+    pub scouts: Vec<Scout>,
+    /// Military fog of war: rival units outside the player's live vision are
+    /// hidden (terrain, rival territory and cities always stay visible).
+    #[serde(default = "default_true")]
+    pub fog_enabled: bool,
+    /// The player's sightings of rival units (live and last-seen ghosts).
+    #[serde(default)]
+    pub intel: Vec<IntelContact>,
+    /// Player's live vision (0..1) on the `SNAP_W x SNAP_H` grid (row 0 =
+    /// north): the snapshot base maxed with unit / site sight discs.
+    #[serde(skip)]
+    pub vision: Vec<f32>,
+    /// Vision from the player's own fluid fields (rebuilt each snapshot).
+    #[serde(skip)]
+    vision_base: Vec<f32>,
 }
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
@@ -1149,6 +1311,11 @@ impl Campaign {
             last_snapshot_day: None,
             ai_turn_rr: 0,
             manpower_health: vec![1.0; SNAP_CELLS],
+            scouts: Vec::new(),
+            fog_enabled: true,
+            intel: Vec::new(),
+            vision: vec![0.0; SNAP_CELLS],
+            vision_base: vec![0.0; SNAP_CELLS],
         }
     }
 
@@ -1186,6 +1353,7 @@ impl Campaign {
             Some(0),
             format!("{theater}: you lead {player}. Space pauses; right-click to march and sail."),
         );
+        c.refresh_vision();
         c
     }
 
@@ -1261,6 +1429,7 @@ impl Campaign {
         self.awaiting_capital = false;
         self.lanes_dirty = true;
         self.push_log(Some(0), format!("{name} founded as your capital; {} rivals rise around you.", self.polities.len() - 1));
+        self.refresh_vision();
         Ok(())
     }
 
@@ -1290,6 +1459,7 @@ impl Campaign {
             launched: 0,
             disbanded: 0,
             merged: 0,
+            scouts_raised: 0,
         });
         id
     }
@@ -1369,6 +1539,8 @@ impl Campaign {
             in_combat: false,
             landing_penalty_days: 0.0,
             reinforce_k_per_day: 0.0,
+            pursue: None,
+            pursue_repath_cd: 0.0,
         });
     }
 
@@ -1386,6 +1558,8 @@ impl Campaign {
             waypoints: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
+            pursue: None,
+            pursue_repath_cd: 0.0,
         });
     }
 
@@ -1431,6 +1605,10 @@ impl Campaign {
             }
             self.log_seq = self.log_seq.max(base + self.log.len() as u64);
         }
+        // Vision is derived: sight discs now, the fluid base on the next snapshot.
+        self.vision_base = vec![0.0; SNAP_CELLS];
+        self.vision = vec![0.0; SNAP_CELLS];
+        self.refresh_vision();
     }
 
     // ---- Queries ----------------------------------------------------------
@@ -1453,6 +1631,235 @@ impl Campaign {
 
     pub fn fleet(&self, id: u32) -> Option<&Fleet> {
         self.fleets.iter().find(|f| f.id == id)
+    }
+
+    pub fn scout(&self, id: u32) -> Option<&Scout> {
+        self.scouts.iter().find(|s| s.id == id)
+    }
+
+    // ---- Military fog of war ------------------------------------------------
+
+    /// The living player realm, if any.
+    fn live_player(&self) -> Option<usize> {
+        self.polities.iter().position(|p| p.is_player && p.alive)
+    }
+
+    /// Fog applies: enabled and a living player realm to see for.
+    pub fn fog_active(&self) -> bool {
+        self.fog_enabled && self.live_player().is_some()
+    }
+
+    /// Player's live visibility (0..1) at `(lat, lon)`, bilinear on the
+    /// snapshot grid. 1.0 when fog is off or there is no living player.
+    pub fn vision_at(&self, lat: f32, lon: f32) -> f32 {
+        if !self.fog_active() || self.vision.len() != SNAP_CELLS {
+            return 1.0;
+        }
+        let (u, v) = crate::continuum::latlon_to_uv(lat, lon);
+        let (w, h) = (SNAP_W as i32, SNAP_H as i32);
+        let fx = u * w as f32 - 0.5;
+        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let xa = (x0 as i32).rem_euclid(w) as usize;
+        let xb = (x0 as i32 + 1).rem_euclid(w) as usize;
+        let ya = y0 as usize;
+        let yb = (y0 as i32 + 1).min(h - 1) as usize;
+        let at = |x: usize, y: usize| self.vision[y * SNAP_W + x];
+        let top = at(xa, ya) + (at(xb, ya) - at(xa, ya)) * tx;
+        let bot = at(xa, yb) + (at(xb, yb) - at(xa, yb)) * tx;
+        (top + (bot - top) * ty).clamp(0.0, 1.0)
+    }
+
+    /// Live sight of the player at `(lat, lon)` (always true with fog off).
+    pub fn is_visible_to_player(&self, lat: f32, lon: f32) -> bool {
+        !self.fog_enabled || self.vision_at(lat, lon) >= VISIBLE_LEVEL
+    }
+
+    /// Sight radius (km) of one of the player's units.
+    pub fn sight_km(target: PursuitTarget) -> f32 {
+        match target {
+            PursuitTarget::Army(_) => ARMY_VISION_KM,
+            PursuitTarget::Fleet(_) => FLEET_VISION_KM,
+            PursuitTarget::Scout(_) => SCOUT_VISION_KM,
+        }
+    }
+
+    /// Sight discs `(lat, lon, radius_km)` of `pid`'s cities, ports, units and
+    /// busy shipping lanes.
+    fn sight_discs(&self, pid: usize) -> Vec<(f32, f32, f32)> {
+        let mut d = Vec::new();
+        d.extend(self.cities.iter().filter(|c| c.owner == pid).map(|c| (c.lat, c.lon, CITY_VISION_KM)));
+        d.extend(self.ports.iter().filter(|p| p.owner == pid).map(|p| (p.land_lat, p.land_lon, PORT_VISION_KM)));
+        d.extend(self.armies.iter().filter(|a| a.owner == pid).map(|a| (a.lat, a.lon, ARMY_VISION_KM)));
+        d.extend(self.fleets.iter().filter(|f| f.owner == pid).map(|f| (f.lat, f.lon, FLEET_VISION_KM)));
+        d.extend(self.scouts.iter().filter(|s| s.owner == pid).map(|s| (s.lat, s.lon, SCOUT_VISION_KM)));
+        for l in self.lanes.iter().filter(|l| l.owner == pid && l.throughput > LANE_VISION_MIN_THROUGHPUT) {
+            // Samples sit ~60 km apart; every second one keeps the 180 km discs overlapping.
+            d.extend(l.samples.iter().step_by(2).map(|&(la, lo)| (la, lo, LANE_VISION_KM)));
+        }
+        d
+    }
+
+    /// Recompute the player's live vision grid: the snapshot base (own land /
+    /// sea fields) maxed with smooth sight discs (1.0 inside `0.78 r`, fading
+    /// to 0 at `r`). Cheap (~30 discs over a 240x120 grid), so it runs every
+    /// tick and units push back the mist smoothly between readbacks.
+    pub fn refresh_vision(&mut self) {
+        if self.vision.len() != SNAP_CELLS {
+            self.vision = vec![0.0; SNAP_CELLS];
+        }
+        if self.vision_base.len() != SNAP_CELLS {
+            self.vision_base = vec![0.0; SNAP_CELLS];
+        }
+        let Some(me) = self.live_player() else {
+            self.vision.fill(1.0);
+            return;
+        };
+        let discs = self.sight_discs(me);
+        let mut vis = std::mem::take(&mut self.vision);
+        vis.copy_from_slice(&self.vision_base);
+        let row_deg = 180.0 / SNAP_H as f32;
+        let col_deg = 360.0 / SNAP_W as f32;
+        for (lat, lon, r) in discs {
+            let inner = 0.78 * r;
+            let dlat_deg = r / 111.2 + row_deg;
+            let lat_deg = lat.to_degrees();
+            let y0 = (((90.0 - (lat_deg + dlat_deg)) / row_deg).floor().max(0.0)) as usize;
+            let y1 = ((((90.0 - (lat_deg - dlat_deg)) / row_deg).ceil()) as usize).min(SNAP_H - 1);
+            let (u, _) = crate::continuum::latlon_to_uv(lat, lon);
+            let cx = (u * SNAP_W as f32) as i32;
+            for y in y0..=y1 {
+                let (clat, _) = snap_cell_center(y * SNAP_W);
+                let span = ((r / (111.2 * clat.cos().max(0.02))) / col_deg).ceil() as i32 + 1;
+                let full_row = 2 * span + 1 >= SNAP_W as i32;
+                let (xa, xb) = if full_row { (0, SNAP_W as i32 - 1) } else { (cx - span, cx + span) };
+                for xx in xa..=xb {
+                    let x = xx.rem_euclid(SNAP_W as i32) as usize;
+                    let i = y * SNAP_W + x;
+                    let (la, lo) = snap_cell_center(i);
+                    let d = great_circle_km(lat, lon, la, lo);
+                    if d >= r {
+                        continue;
+                    }
+                    let v = 1.0 - smoothstep(inner, r, d);
+                    if v > vis[i] {
+                        vis[i] = v;
+                    }
+                }
+            }
+        }
+        self.vision = vis;
+    }
+
+    /// Rebuild the fluid part of the player's vision from a fresh snapshot.
+    fn rebuild_vision_base(&mut self, snap: &FieldSnapshot) {
+        if self.vision_base.len() != SNAP_CELLS {
+            self.vision_base = vec![0.0; SNAP_CELLS];
+        }
+        let Some(me) = self.live_player().filter(|&p| p < MAX_POLITIES) else { return };
+        for (i, v) in self.vision_base.iter_mut().enumerate() {
+            let land = snap.land.get(i).map_or(0.0, |c| c[me]);
+            let sea = snap.sea.get(i).map_or(0.0, |c| c[me]);
+            *v = smoothstep(0.05, 0.14, land).max(smoothstep(0.06, 0.16, sea));
+        }
+    }
+
+    /// `(owner, lat, lon, name, embarked)` of a pursuit target, if it exists.
+    pub fn target_info(&self, t: PursuitTarget) -> Option<(usize, f32, f32, &str, bool)> {
+        match t {
+            PursuitTarget::Army(id) => self.army(id).map(|a| (a.owner, a.lat, a.lon, a.name.as_str(), a.embarked)),
+            PursuitTarget::Fleet(id) => self.fleet(id).map(|f| (f.owner, f.lat, f.lon, f.name.as_str(), true)),
+            PursuitTarget::Scout(id) => self.scout(id).map(|s| (s.owner, s.lat, s.lon, s.name.as_str(), s.embarked)),
+        }
+    }
+
+    /// The live rival unit `t` is visible to the player (and exists).
+    pub fn target_visible(&self, t: PursuitTarget) -> bool {
+        self.target_info(t).is_some_and(|(_, la, lo, _, _)| self.is_visible_to_player(la, lo))
+    }
+
+    /// Last-seen ghost contacts (fog only).
+    pub fn ghost_contacts(&self) -> impl Iterator<Item = &IntelContact> {
+        let fog = self.fog_active();
+        self.intel.iter().filter(move |c| fog && !c.live_visible)
+    }
+
+    /// Track rival units through the player's live vision: refresh sightings,
+    /// leave ghosts where units slip into the fog, and drop ghosts that faded
+    /// (45 days), whose spot was scouted empty, or whose realm fell.
+    fn update_intel(&mut self) {
+        let Some(me) = self.live_player() else {
+            self.intel.clear();
+            return;
+        };
+        let now = self.sim_days;
+        let mut seen: Vec<(u32, ContactKind, usize, String, f32, f32, f32)> = Vec::new();
+        for a in self.armies.iter().filter(|a| a.owner != me) {
+            seen.push((a.id, ContactKind::Army, a.owner, a.name.clone(), a.lat, a.lon, a.men_k));
+        }
+        for f in self.fleets.iter().filter(|f| f.owner != me) {
+            seen.push((f.id, ContactKind::Fleet, f.owner, f.name.clone(), f.lat, f.lon, f.strength));
+        }
+        for s in self.scouts.iter().filter(|s| s.owner != me) {
+            seen.push((s.id, ContactKind::Scout, s.owner, s.name.clone(), s.lat, s.lon, 1.0));
+        }
+        let mut intel = std::mem::take(&mut self.intel);
+        // Units no longer on the map are no longer live (were they seen dying?
+        // the sweep rule below decides).
+        for c in &mut intel {
+            if !seen.iter().any(|s| s.0 == c.entity_id) {
+                c.live_visible = false;
+            }
+        }
+        for (id, kind, owner, name, lat, lon, size) in &seen {
+            let live = self.vision_at(*lat, *lon) >= VISIBLE_LEVEL;
+            match intel.iter_mut().find(|c| c.entity_id == *id) {
+                Some(c) if live => {
+                    c.lat = *lat;
+                    c.lon = *lon;
+                    c.size_val = *size;
+                    c.owner = *owner;
+                    c.name.clone_from(name);
+                    c.last_seen_day = now;
+                    c.live_visible = true;
+                }
+                Some(c) => c.live_visible = false,
+                None if live => intel.push(IntelContact {
+                    entity_id: *id,
+                    kind: *kind,
+                    owner: *owner,
+                    name: name.clone(),
+                    lat: *lat,
+                    lon: *lon,
+                    size_val: *size,
+                    last_seen_day: now,
+                    live_visible: true,
+                }),
+                None => {}
+            }
+        }
+        intel.retain(|c| {
+            if c.live_visible {
+                return true;
+            }
+            if now - c.last_seen_day > INTEL_FADE_DAYS {
+                return false;
+            }
+            if !self.polities.get(c.owner).is_some_and(|p| p.alive) {
+                return false;
+            }
+            if self.vision_at(c.lat, c.lon) >= SWEEP_LEVEL {
+                // We can see the spot: keep the ghost only if the unit is still there.
+                let near = seen
+                    .iter()
+                    .find(|s| s.0 == c.entity_id)
+                    .is_some_and(|s| great_circle_km(s.4, s.5, c.lat, c.lon) <= INTEL_CLEAR_KM);
+                return near;
+            }
+            true
+        });
+        self.intel = intel;
     }
 
     pub fn polity_colors(&self) -> [[f32; 3]; MAX_POLITIES] {
@@ -2055,6 +2462,8 @@ impl Campaign {
             p.manpower_avail_k = levy_avail[p.id];
             p.manpower_max_k = levy_max[p.id];
         }
+        self.rebuild_vision_base(snap);
+        self.refresh_vision();
     }
 
     /// Route every realm's trade trunks over its sea-leg graph and price them
@@ -2427,6 +2836,8 @@ impl Campaign {
             in_combat: false,
             landing_penalty_days: 0.0,
             reinforce_k_per_day: 0.0,
+            pursue: None,
+            pursue_repath_cd: 0.0,
         });
         let left = (m.basin.available_k - drawn).max(0.0);
         self.push_log(
@@ -2524,6 +2935,8 @@ impl Campaign {
             waypoints: Vec::new(),
             supply: SupplyStatus::Supplied(1.0),
             in_combat: false,
+            pursue: None,
+            pursue_repath_cd: 0.0,
         });
         self.push_log(
             Some(pid),
@@ -2683,6 +3096,7 @@ impl Campaign {
             .ok_or("No route: unreachable overland and no friendly port to embark")?;
         let a = self.armies.iter_mut().find(|a| a.id == army_id).unwrap();
         a.waypoints = route.waypoints;
+        a.pursue = None;
         Ok(())
     }
 
@@ -2695,7 +3109,478 @@ impl Campaign {
         let (pts, _) = find_sea_path(world, self.era, (f.lat, f.lon), goal).ok_or("No sea route to there")?;
         let f = self.fleets.iter_mut().find(|f| f.id == fleet_id).unwrap();
         f.waypoints = pts.into_iter().skip(1).collect();
+        f.pursue = None;
         Ok(())
+    }
+
+    // ---- Scouts --------------------------------------------------------------
+
+    /// Validate raising scouts near `(lat, lon)`: a friendly City or Port within
+    /// [`MUSTER_RADIUS_KM`], [`SCOUT_COST`] gold and [`SCOUT_MEN_K`] riders in
+    /// the muster site's basin.
+    pub fn can_raise_scout(&self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<ScoutMuster, String> {
+        let p = self.polities.get(pid).ok_or("No such polity")?;
+        if !p.alive {
+            return Err("Your realm has fallen".into());
+        }
+        let (at, site) = self
+            .muster_site(pid, lat, lon)
+            .ok_or_else(|| format!("Raise scouts within {MUSTER_RADIUS_KM:.0} km of your City or Port"))?;
+        let at = world.nearest_land_near(at.0, at.1, self.era, 3).ok_or("No land to muster on")?;
+        let basin = self.basin_manpower(snap, pid, at.0, at.1, LEVY_RADIUS_KM);
+        if basin.available_k < SCOUT_MEN_K {
+            return Err(format!("Basin manpower too low at {site} ({:.1}k available; need {SCOUT_MEN_K:.0}k)", basin.available_k));
+        }
+        if p.treasury < SCOUT_COST {
+            return Err(format!("Needs {SCOUT_COST:.0} treasury (have {:.0})", p.treasury));
+        }
+        Ok(ScoutMuster { site, at, basin, cost: SCOUT_COST })
+    }
+
+    /// Raise a scout detachment: [`SCOUT_COST`] gold and [`SCOUT_MEN_K`] riders.
+    pub fn try_raise_scout(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
+        let m = self.can_raise_scout(world, snap, pid, lat, lon)?;
+        let drawn = self.draw_basin_manpower(snap, pid, m.at.0, m.at.1, LEVY_RADIUS_KM, SCOUT_MEN_K);
+        if drawn < SCOUT_MEN_K * 0.95 {
+            return Err(format!("Basin manpower too low ({drawn:.2}k riders found)"));
+        }
+        self.polities[pid].treasury -= m.cost;
+        self.polities[pid].scouts_raised += 1;
+        let n = self.polities[pid].scouts_raised;
+        let id = self.next_id();
+        let name = format!("{} Scouts", ordinal(n));
+        self.scouts.push(Scout {
+            id,
+            owner: pid,
+            name: name.clone(),
+            lat: m.at.0,
+            lon: m.at.1,
+            embarked: false,
+            waypoints: Vec::new(),
+            health: 100.0,
+            pursue: None,
+            pursue_repath_cd: 0.0,
+            harried: false,
+        });
+        self.push_log(Some(pid), format!("{} sends out the {name} from {}.", self.polity_name(pid), m.site));
+        self.refresh_vision();
+        Ok(id)
+    }
+
+    /// Place a scout detachment for `pid` at the land nearest `(lat, lon)`
+    /// without cost (scenario setup, screenshots and tests).
+    pub fn place_scout(&mut self, world: &ContinuumWorld, pid: usize, lat: f32, lon: f32) -> Option<u32> {
+        let (lat, lon) = world.nearest_land_near(lat, lon, self.era, 4)?;
+        self.polities.get_mut(pid)?.scouts_raised += 1;
+        let n = self.polities[pid].scouts_raised;
+        let id = self.next_id();
+        self.scouts.push(Scout {
+            id,
+            owner: pid,
+            name: format!("{} Scouts", ordinal(n)),
+            lat,
+            lon,
+            embarked: false,
+            waypoints: Vec::new(),
+            health: 100.0,
+            pursue: None,
+            pursue_repath_cd: 0.0,
+            harried: false,
+        });
+        self.refresh_vision();
+        Some(id)
+    }
+
+    /// Riders that would go home if scout `id` disbanded now.
+    pub fn disband_scout_preview(&self, snap: &FieldSnapshot, id: u32) -> Result<f32, String> {
+        let s = self.scout(id).ok_or("No such scouts")?;
+        if s.embarked {
+            return Ok(0.0);
+        }
+        let local = snap.sample_land(s.lat, s.lon)[s.owner.min(MAX_POLITIES - 1)];
+        Ok(if local >= STRAINED_LEVEL { SCOUT_DISBAND_RETURN_K } else { 0.0 })
+    }
+
+    /// Recall a scout detachment: upkeep stops; on friendly land 0.8k riders
+    /// return to the local basin. Returns the men sent home.
+    pub fn disband_scout(&mut self, snap: &FieldSnapshot, id: u32) -> Result<f32, String> {
+        let going_home = self.disband_scout_preview(snap, id)?;
+        let idx = self.scouts.iter().position(|s| s.id == id).ok_or("No such scouts")?;
+        let s = self.scouts.remove(idx);
+        self.return_basin_manpower(snap, s.owner, s.lat, s.lon, LEVY_RADIUS_KM, going_home);
+        self.polities[s.owner].disbanded += 1;
+        let pn = self.polity_name(s.owner).to_string();
+        let txt = if going_home > 0.0 {
+            format!("{pn} recalls the {}: {} riders return home.", s.name, fmt_men(going_home))
+        } else {
+            format!("{pn} disbands the {} far from home.", s.name)
+        };
+        self.push_log(Some(s.owner), txt);
+        self.refresh_vision();
+        Ok(going_home)
+    }
+
+    /// Route for scouts: overland, or amphibious from any coast near them
+    /// (dispatch boats need no harbour), or straight out to open water.
+    fn scout_route(&self, world: &ContinuumWorld, owner: usize, start: (f32, f32), goal: (f32, f32)) -> Result<Vec<(f32, f32, bool)>, String> {
+        let era = self.era;
+        let start_at_sea = !world.is_land(start.0, start.1, era) && world.is_navigable_water(start.0, start.1, era);
+        // Where the riders would take to the boats: the nearest coast.
+        let embark = if start_at_sea {
+            None
+        } else {
+            world.nearest_water_near(start.0, start.1, era, 6).map(|w| {
+                let shore = world.nearest_land_near(w.0, w.1, era, 1).unwrap_or(start);
+                (shore, w)
+            })
+        };
+        let goal_at_sea = !world.is_land(goal.0, goal.1, era) && world.is_navigable_water(goal.0, goal.1, era);
+        if goal_at_sea {
+            let mut wps: Vec<(f32, f32, bool)> = Vec::new();
+            let water_start = if start_at_sea {
+                start
+            } else {
+                let (shore, w) = embark.ok_or("No coast near the scouts to put to sea from")?;
+                if great_circle_km(start.0, start.1, shore.0, shore.1) > 30.0 {
+                    let leg = find_land_path(world, era, start, shore).ok_or("No path to the coast")?;
+                    wps.extend(leg.into_iter().map(|(a, b)| (a, b, false)));
+                }
+                w
+            };
+            let (pts, _) = find_sea_path(world, era, water_start, goal).ok_or("No sea route to there")?;
+            let skip = usize::from(start_at_sea);
+            wps.extend(pts.into_iter().skip(skip).map(|(a, b)| (a, b, true)));
+            return Ok(wps);
+        }
+        let mut ports = self.friendly_ports(owner);
+        if let Some((shore, w)) = embark {
+            ports.push((shore.0, shore.1, w.0, w.1));
+        }
+        let route = find_army_route(world, era, start, goal, &ports).ok_or("No route: unreachable overland or by sea")?;
+        Ok(route.waypoints)
+    }
+
+    /// Send scouts to `(lat, lon)` (overland, by boat from any coast, or to sea).
+    pub fn order_scout(&mut self, world: &ContinuumWorld, scout_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
+        let s = self.scout(scout_id).ok_or("No such scouts")?;
+        let wps = self.scout_route(world, s.owner, (s.lat, s.lon), (target_lat, target_lon))?;
+        let s = self.scouts.iter_mut().find(|s| s.id == scout_id).unwrap();
+        s.waypoints = wps;
+        s.pursue = None;
+        Ok(())
+    }
+
+    fn move_scouts(&mut self, world: &ContinuumWorld, dt: f32) {
+        let params = self.era.params();
+        let sea_speed = params.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR * SCOUT_SEA_SPEED_MULT;
+        for s in &mut self.scouts {
+            let mut budget_days = dt;
+            let mut guard = 0;
+            while budget_days > 1e-5 && !s.waypoints.is_empty() && guard < 64 {
+                guard += 1;
+                let (tl, to, sea) = s.waypoints[0];
+                let speed = if sea {
+                    sea_speed
+                } else {
+                    params.army_speed_km_per_day * SCOUT_SPEED_MULT * (0.35 + 0.65 * world.land_cond_at(s.lat, s.lon).max(0.05))
+                };
+                let dist = great_circle_km(s.lat, s.lon, tl, to);
+                s.embarked = sea;
+                let ((la, lo), reached) = step_toward((s.lat, s.lon), (tl, to), speed * budget_days);
+                s.lat = la;
+                s.lon = lo;
+                if !reached {
+                    break;
+                }
+                budget_days -= dist / speed.max(1e-3);
+                s.waypoints.remove(0);
+                if sea && s.waypoints.first().is_some_and(|w| !w.2) {
+                    s.embarked = false;
+                }
+            }
+        }
+    }
+
+    /// Enemy units on the scouts' heels maul them (they dissolve at 0 health);
+    /// unharried scouts recover inside friendly influence.
+    fn resolve_scout_contacts(&mut self, snap: &FieldSnapshot, dt: f32) {
+        let harried: Vec<bool> = self
+            .scouts
+            .iter()
+            .map(|s| {
+                let by_army = !s.embarked
+                    && self.armies.iter().any(|a| {
+                        a.owner != s.owner && !a.embarked && great_circle_km(s.lat, s.lon, a.lat, a.lon) < SCOUT_CATCH_ARMY_KM
+                    });
+                let by_fleet = s.embarked
+                    && self.fleets.iter().any(|f| f.owner != s.owner && great_circle_km(s.lat, s.lon, f.lat, f.lon) < SCOUT_CATCH_FLEET_KM);
+                let by_scout = self
+                    .scouts
+                    .iter()
+                    .any(|o| o.owner != s.owner && great_circle_km(s.lat, s.lon, o.lat, o.lon) < SCOUT_CATCH_SCOUT_KM);
+                by_army || by_fleet || by_scout
+            })
+            .collect();
+        for (s, h) in self.scouts.iter_mut().zip(harried) {
+            s.harried = h;
+            if h {
+                s.health -= SCOUT_INTERCEPT_DMG_PER_DAY * dt;
+            } else {
+                let o = s.owner.min(MAX_POLITIES - 1);
+                let home = if s.embarked { snap.sample_sea(s.lat, s.lon)[o] } else { snap.sample_land(s.lat, s.lon)[o] };
+                if home >= SUPPLIED_LEVEL {
+                    s.health = (s.health + SCOUT_RECOVER_PER_DAY * dt).min(100.0);
+                }
+            }
+        }
+        let lost: Vec<(usize, String)> = self.scouts.iter().filter(|s| s.health <= 0.0).map(|s| (s.owner, s.name.clone())).collect();
+        if lost.is_empty() {
+            return;
+        }
+        self.scouts.retain(|s| s.health > 0.0);
+        for (o, name) in lost {
+            if let Some(p) = self.polities.get_mut(o) {
+                p.casualties_k += SCOUT_MEN_K;
+            }
+            let txt = if self.polities.get(o).is_some_and(|p| p.is_player) {
+                format!("Your {name} were intercepted and lost!")
+            } else {
+                format!("{}'s {name} were intercepted and lost.", self.polity_name(o))
+            };
+            self.push_log(Some(o), txt);
+        }
+    }
+
+    // ---- Pursuit / intercept ------------------------------------------------
+
+    /// Player units may only lock onto rivals they can actually see.
+    fn check_pursuit_sight(&self, owner: usize, lat: f32, lon: f32, target_name: &str) -> Result<(), String> {
+        if self.live_player() == Some(owner) && !self.is_visible_to_player(lat, lon) {
+            return Err(format!("{target_name} is not in sight"));
+        }
+        Ok(())
+    }
+
+    /// Validated quarry of `owner`: `(lat, lon, name, embarked)`.
+    fn pursuit_quarry(&self, owner: usize, target: PursuitTarget) -> Result<(f32, f32, String, bool), String> {
+        let (towner, la, lo, name, emb) = self.target_info(target).ok_or("That unit no longer exists")?;
+        if towner == owner {
+            return Err("Cannot pursue your own units".into());
+        }
+        let name = name.to_string();
+        self.check_pursuit_sight(owner, la, lo, &name)?;
+        Ok((la, lo, name, emb))
+    }
+
+    fn set_pursuit(&mut self, target: PursuitTarget, quarry: Option<PursuitTarget>) {
+        let cd = PURSUIT_REPATH_DAYS;
+        match target {
+            PursuitTarget::Army(id) => {
+                if let Some(a) = self.armies.iter_mut().find(|a| a.id == id) {
+                    a.pursue = quarry;
+                    a.pursue_repath_cd = cd;
+                }
+            }
+            PursuitTarget::Fleet(id) => {
+                if let Some(f) = self.fleets.iter_mut().find(|f| f.id == id) {
+                    f.pursue = quarry;
+                    f.pursue_repath_cd = cd;
+                }
+            }
+            PursuitTarget::Scout(id) => {
+                if let Some(s) = self.scouts.iter_mut().find(|s| s.id == id) {
+                    s.pursue = quarry;
+                    s.pursue_repath_cd = cd;
+                }
+            }
+        }
+    }
+
+    /// Lock a fleet onto a rival squadron or an embarked convoy (army or
+    /// scouts at sea) and sail to intercept; the route re-plots as it moves.
+    pub fn order_fleet_pursue(&mut self, world: &ContinuumWorld, fleet_id: u32, target: PursuitTarget) -> Result<String, String> {
+        let f = self.fleet(fleet_id).ok_or("No such fleet")?;
+        let (owner, fname) = (f.owner, f.name.clone());
+        let (la, lo, tname, emb) = self.pursuit_quarry(owner, target)?;
+        if !matches!(target, PursuitTarget::Fleet(_)) && !emb {
+            return Err(format!("{tname} is ashore: fleets intercept squadrons and convoys at sea"));
+        }
+        self.order_fleet(world, fleet_id, la, lo)?;
+        self.set_pursuit(PursuitTarget::Fleet(fleet_id), Some(target));
+        Ok(format!("{fname} pursues {tname}"))
+    }
+
+    /// Lock an army onto a rival army or scouts on land and march to intercept.
+    pub fn order_army_pursue(&mut self, world: &ContinuumWorld, army_id: u32, target: PursuitTarget) -> Result<String, String> {
+        let a = self.army(army_id).ok_or("No such army")?;
+        let (owner, aname) = (a.owner, a.name.clone());
+        if matches!(target, PursuitTarget::Fleet(_)) {
+            return Err("Armies cannot chase fleets: send a squadron".into());
+        }
+        let (la, lo, tname, emb) = self.pursuit_quarry(owner, target)?;
+        if emb {
+            return Err(format!("{tname} is at sea: send a squadron to intercept"));
+        }
+        self.order_army(world, army_id, la, lo)?;
+        self.set_pursuit(PursuitTarget::Army(army_id), Some(target));
+        Ok(format!("{aname} pursues {tname}"))
+    }
+
+    /// Set scouts to shadow a rival army, fleet or scout detachment.
+    pub fn order_scout_pursue(&mut self, world: &ContinuumWorld, scout_id: u32, target: PursuitTarget) -> Result<String, String> {
+        let s = self.scout(scout_id).ok_or("No such scouts")?;
+        let (owner, sname) = (s.owner, s.name.clone());
+        let (la, lo, tname, _) = self.pursuit_quarry(owner, target)?;
+        self.order_scout(world, scout_id, la, lo)?;
+        self.set_pursuit(PursuitTarget::Scout(scout_id), Some(target));
+        Ok(format!("{sname} shadow {tname}"))
+    }
+
+    /// The quarry a unit is pursuing, if any.
+    pub fn pursuit_of(&self, unit: PursuitTarget) -> Option<PursuitTarget> {
+        match unit {
+            PursuitTarget::Army(id) => self.army(id).and_then(|a| a.pursue),
+            PursuitTarget::Fleet(id) => self.fleet(id).and_then(|f| f.pursue),
+            PursuitTarget::Scout(id) => self.scout(id).and_then(|s| s.pursue),
+        }
+    }
+
+    /// Re-plot every pursuer toward its quarry (every [`PURSUIT_REPATH_DAYS`]
+    /// once the quarry moved [`PURSUIT_REPATH_KM`] off the route's end); drop
+    /// the chase when the quarry is gone, changes element, or (for the player)
+    /// slips out of sight, heading on to its last known position.
+    fn update_pursuits(&mut self, world: &ContinuumWorld, dt: f32) {
+        // (pursuer, owner, name, quarry, cooldown, route end, position)
+        type Job = (PursuitTarget, usize, String, PursuitTarget, f32, Option<(f32, f32)>, (f32, f32));
+        let mut jobs: Vec<Job> = Vec::new();
+        for a in self.armies.iter_mut() {
+            if let Some(t) = a.pursue {
+                a.pursue_repath_cd -= dt;
+                let end = a.waypoints.last().map(|w| (w.0, w.1));
+                jobs.push((PursuitTarget::Army(a.id), a.owner, a.name.clone(), t, a.pursue_repath_cd, end, (a.lat, a.lon)));
+            }
+        }
+        for f in self.fleets.iter_mut() {
+            if let Some(t) = f.pursue {
+                f.pursue_repath_cd -= dt;
+                let end = f.waypoints.last().copied();
+                jobs.push((PursuitTarget::Fleet(f.id), f.owner, f.name.clone(), t, f.pursue_repath_cd, end, (f.lat, f.lon)));
+            }
+        }
+        for s in self.scouts.iter_mut() {
+            if let Some(t) = s.pursue {
+                s.pursue_repath_cd -= dt;
+                let end = s.waypoints.last().map(|w| (w.0, w.1));
+                jobs.push((PursuitTarget::Scout(s.id), s.owner, s.name.clone(), t, s.pursue_repath_cd, end, (s.lat, s.lon)));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let me = self.live_player();
+        for (unit, owner, name, quarry, cd, end, pos) in jobs {
+            let info = self.target_info(quarry).map(|(_, la, lo, n, emb)| (la, lo, n.to_string(), emb));
+            let mine = me == Some(owner);
+            let Some((la, lo, tname, emb)) = info else {
+                self.set_pursuit(unit, None);
+                if mine {
+                    self.push_log(Some(owner), format!("{name} lost track of its quarry; holding course to the last known position."));
+                }
+                continue;
+            };
+            let element_ok = match (unit, quarry) {
+                (PursuitTarget::Fleet(_), PursuitTarget::Fleet(_)) => true,
+                (PursuitTarget::Fleet(_), _) => emb,
+                (PursuitTarget::Army(_), _) => !emb,
+                (PursuitTarget::Scout(_), _) => true,
+            };
+            if !element_ok {
+                self.set_pursuit(unit, None);
+                if mine {
+                    let why = if emb { "put to sea" } else { "reached shore" };
+                    self.push_log(Some(owner), format!("{tname} {why}; {name} breaks off the pursuit."));
+                }
+                continue;
+            }
+            if mine && !self.is_visible_to_player(la, lo) {
+                // Head for where the quarry was last seen (the live contact
+                // still holds the previous tick's sighting), not where it is.
+                let (gl, go) = self
+                    .intel
+                    .iter()
+                    .find(|c| c.live_visible && c.entity_id == quarry_id(quarry))
+                    .map_or((la, lo), |c| (c.lat, c.lon));
+                let _ = self.order_unit(world, unit, gl, go);
+                self.set_pursuit(unit, None);
+                self.push_log(Some(owner), format!("{name} lost sight of {tname}; heading to last known position."));
+                continue;
+            }
+            if cd > 0.0 {
+                continue;
+            }
+            let drifted = end.map_or(true, |(el, eo)| great_circle_km(el, eo, la, lo) > PURSUIT_REPATH_KM);
+            let on_top = great_circle_km(pos.0, pos.1, la, lo) < 25.0;
+            if drifted && !on_top {
+                let _ = self.order_unit(world, unit, la, lo);
+            }
+            self.set_pursuit(unit, Some(quarry));
+        }
+    }
+
+    /// Plain move order for any unit kind (clears pursuit).
+    fn order_unit(&mut self, world: &ContinuumWorld, unit: PursuitTarget, lat: f32, lon: f32) -> Result<(), String> {
+        match unit {
+            PursuitTarget::Army(id) => self.order_army(world, id, lat, lon),
+            PursuitTarget::Fleet(id) => self.order_fleet(world, id, lat, lon),
+            PursuitTarget::Scout(id) => self.order_scout(world, id, lat, lon),
+        }
+    }
+
+    /// AI reconnaissance: a solvent realm keeps one scout detachment probing
+    /// the nearest rival cities.
+    fn ai_scouting(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
+        if self.sim_days < AI_CALM_DAYS as f64 {
+            return;
+        }
+        let mine: Vec<(u32, f32, f32, bool)> = self
+            .scouts
+            .iter()
+            .filter(|s| s.owner == pid)
+            .map(|s| (s.id, s.lat, s.lon, s.waypoints.is_empty() && s.pursue.is_none()))
+            .collect();
+        if mine.is_empty() {
+            let (treasury, net) = (self.polities[pid].treasury, self.polities[pid].net_income);
+            // At most one fresh detachment per ~90 days (lost scouts are not rebought at once).
+            let quota = 1 + (self.sim_days / 90.0) as u32;
+            if self.polities[pid].scouts_raised < quota && treasury > SCOUT_COST + 30.0 && net > 0.30 && self.rand() < 0.3 {
+                if let Some((cl, co)) = self.cities.iter().find(|c| c.owner == pid && c.is_capital).map(|c| (c.lat, c.lon)) {
+                    let _ = self.try_raise_scout(world, snap, pid, cl, co);
+                }
+            }
+            return;
+        }
+        for (id, sl, so, idle) in mine {
+            if !idle {
+                continue;
+            }
+            let mut cands: Vec<(f32, f32, f32)> = self
+                .cities
+                .iter()
+                .filter(|c| c.owner != pid)
+                .map(|c| (c.lat, c.lon, great_circle_km(sl, so, c.lat, c.lon)))
+                .filter(|c| (150.0..1600.0).contains(&c.2))
+                .collect();
+            if cands.is_empty() {
+                continue;
+            }
+            cands.sort_by(|a, b| a.2.total_cmp(&b.2));
+            let k = ((self.rand() * cands.len().min(4) as f32) as usize).min(cands.len() - 1);
+            let (cl, co, _) = cands[k];
+            // Watch from a standoff short of the city (sight 620 km), clear of its garrison.
+            let (la, lo) = destination(cl, co, bearing(cl, co, sl, so), 220.0);
+            let (la, lo) = world.nearest_land_near(la, lo, self.era, 2).unwrap_or((la, lo));
+            let _ = self.order_scout(world, id, la, lo);
+        }
     }
 
     // ---- Simulation -------------------------------------------------------
@@ -2712,9 +3597,11 @@ impl Campaign {
             self.rebuild_lanes(world);
         }
         self.move_units(world, dt);
+        self.move_scouts(world, dt);
         self.update_supply(snapshot, dt);
         let pulse_now = day_before.floor() != self.sim_days.floor();
         self.resolve_combat(world, snapshot, dt, pulse_now);
+        self.resolve_scout_contacts(snapshot, dt);
         self.resolve_captures(snapshot, dt);
         self.economy(dt);
         self.regrow_manpower(dt);
@@ -2728,6 +3615,9 @@ impl Campaign {
             p.age += dt;
         }
         self.pulses.retain(|p| p.age < PULSE_DAYS);
+        self.refresh_vision();
+        self.update_pursuits(world, dt);
+        self.update_intel();
     }
 
     fn move_units(&mut self, world: &ContinuumWorld, dt: f32) {
@@ -3158,6 +4048,7 @@ impl Campaign {
                 self.polities[pid].alive = false;
                 self.armies.retain(|a| a.owner != pid);
                 self.fleets.retain(|f| f.owner != pid);
+                self.scouts.retain(|s| s.owner != pid);
                 let n = self.polities[pid].name.clone();
                 self.push_log(Some(pid), format!("{n} has fallen."));
                 if self.polities[pid].is_player {
@@ -3190,6 +4081,7 @@ impl Campaign {
                 upkeep += f.upkeep();
                 sailors += f.crew_k();
             }
+            upkeep += SCOUT_UPKEEP * self.scouts.iter().filter(|s| s.owner == pid).count() as f32;
             p.soldiers_in_arms_k = soldiers;
             p.sailors_at_sea_k = sailors;
             upkeep += self.cities.iter().filter(|c| c.owner == pid).map(|c| 0.02 * c.size).sum::<f32>();
@@ -3224,6 +4116,7 @@ impl Campaign {
             self.polities[pid].ai_cooldown = 4.0 + 2.0 * self.rand();
             self.ai_turn_rr = (pid + 1) % n;
             self.ai_act(world, snap, pid);
+            self.ai_scouting(world, snap, pid);
             break;
         }
     }
@@ -3781,6 +4674,13 @@ impl Campaign {
             }
         }
         best.map(|b| (b.0, b.1))
+    }
+}
+
+/// Entity id behind a pursuit target (ids are unique across unit kinds).
+pub fn quarry_id(t: PursuitTarget) -> u32 {
+    match t {
+        PursuitTarget::Army(id) | PursuitTarget::Fleet(id) | PursuitTarget::Scout(id) => id,
     }
 }
 
@@ -4745,5 +5645,340 @@ mod tests {
             .iter()
             .any(|a| a.owner == aus && !a.waypoints.is_empty());
         assert!(responding, "Austria must react to French army threatening Vienna even while Lemberg faces a larger threat");
+    }
+
+    // ---- Phase 3a: military fog of war, scouts & pursuit ----------------------
+
+    fn deg(lat: f32, lon: f32) -> (f32, f32) {
+        (lat.to_radians(), lon.to_radians())
+    }
+
+    fn test_scout(c: &mut Campaign, owner: usize, at: (f32, f32)) -> u32 {
+        let id = c.next_id();
+        c.scouts.push(Scout {
+            id,
+            owner,
+            name: format!("Test Scouts {id}"),
+            lat: at.0,
+            lon: at.1,
+            embarked: false,
+            waypoints: Vec::new(),
+            health: 100.0,
+            pursue: None,
+            pursue_repath_cd: 0.0,
+            harried: false,
+        });
+        id
+    }
+
+    #[test]
+    fn live_vision_follows_sites_and_units() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+        assert!(c.fog_enabled && c.fog_active());
+        let paris = city(&c, "Paris");
+        assert!(c.is_visible_to_player(paris.lat, paris.lon));
+        assert!(c.vision_at(paris.lat, paris.lon) > 0.95);
+        for far in ["Moscow", "Cairo", "Istanbul"] {
+            let x = city(&c, far);
+            assert!(!c.is_visible_to_player(x.lat, x.lon), "{far} must sit in the fog (vision {})", c.vision_at(x.lat, x.lon));
+        }
+        // A scout deep in Russia sees ~620 km around it, no further.
+        let moscow = city(&c, "Moscow");
+        test_scout(&mut c, 0, (moscow.lat, moscow.lon));
+        c.refresh_vision();
+        assert!(c.is_visible_to_player(moscow.lat, moscow.lon));
+        let near = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 540.0);
+        let beyond = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 760.0);
+        assert!(c.is_visible_to_player(near.0, near.1), "540 km from the scout: {}", c.vision_at(near.0, near.1));
+        assert!(!c.is_visible_to_player(beyond.0, beyond.1), "760 km from the scout: {}", c.vision_at(beyond.0, beyond.1));
+        // An army sees ~340 km.
+        let kiev = city(&c, "Kiev");
+        let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        c.armies.iter_mut().find(|a| a.id == aid).unwrap().lat = kiev.lat;
+        c.armies.iter_mut().find(|a| a.id == aid).unwrap().lon = kiev.lon;
+        c.refresh_vision();
+        let a_near = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 240.0);
+        let a_far = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 470.0);
+        assert!(c.is_visible_to_player(a_near.0, a_near.1));
+        assert!(!c.is_visible_to_player(a_far.0, a_far.1), "{}", c.vision_at(a_far.0, a_far.1));
+        // A fleet sees ~520 km of open sea.
+        let (fl, fo) = deg(35.0, 19.0);
+        let fid = c.fleets.iter().find(|f| f.owner == 0).unwrap().id;
+        let f = c.fleets.iter_mut().find(|f| f.id == fid).unwrap();
+        f.lat = fl;
+        f.lon = fo;
+        c.refresh_vision();
+        let f_near = destination(fl, fo, std::f32::consts::PI, 430.0);
+        let f_far = destination(fl, fo, std::f32::consts::PI, 680.0);
+        assert!(c.is_visible_to_player(f_near.0, f_near.1));
+        assert!(!c.is_visible_to_player(f_far.0, f_far.1));
+        // Fog off: omniscient again.
+        c.fog_enabled = false;
+        assert!(c.is_visible_to_player(moscow.lat - 0.3, moscow.lon + 0.6) && c.vision_at(0.0, 0.0) == 1.0);
+    }
+
+    #[test]
+    fn ghost_contacts_fade_and_clear_when_scouted_empty() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let aus = c.armies.iter().find(|a| a.owner == 2).unwrap().id;
+        let place = |c: &mut Campaign, id: u32, at: (f32, f32)| {
+            let a = c.armies.iter_mut().find(|a| a.id == id).unwrap();
+            a.lat = at.0;
+            a.lon = at.1;
+            a.waypoints.clear();
+        };
+        // Not yet spotted: Austria's army sits deep in the fog, no intel.
+        c.refresh_vision();
+        c.update_intel();
+        assert!(!c.intel.iter().any(|x| x.entity_id == aus));
+        // A French scout near Vienna spots it.
+        let watch = deg(48.4, 15.6);
+        let sid = test_scout(&mut c, 0, watch);
+        place(&mut c, aus, deg(48.6, 16.6));
+        c.refresh_vision();
+        c.update_intel();
+        let ct = c.intel.iter().find(|x| x.entity_id == aus).expect("spotted");
+        assert!(ct.live_visible && ct.kind == ContactKind::Army && ct.owner == 2);
+        assert!((ct.size_val - TARGET_ARMY_LEVY_K).abs() < 0.01);
+        let seen_at = (ct.lat, ct.lon);
+        assert_eq!(c.ghost_contacts().count(), 0, "live contacts are no ghosts");
+        // The scout rides home and the army marches on: a last-seen ghost stays behind.
+        let s = c.scouts.iter_mut().find(|s| s.id == sid).unwrap();
+        (s.lat, s.lon) = deg(46.0, 3.0);
+        place(&mut c, aus, deg(47.5, 19.0));
+        c.sim_days += 12.0;
+        c.refresh_vision();
+        c.update_intel();
+        let g = c.ghost_contacts().find(|x| x.entity_id == aus).expect("ghost left behind");
+        assert!(great_circle_km(g.lat, g.lon, seen_at.0, seen_at.1) < 1.0, "ghost marks the last-seen spot, not the live one");
+        assert!((g.age_days(c.sim_days) - 12.0).abs() < 1e-3 && g.freshness(c.sim_days) < 1.0);
+        // Still remembered at 40 days...
+        c.sim_days += 28.0;
+        c.update_intel();
+        assert!(c.ghost_contacts().any(|x| x.entity_id == aus));
+        // ...faded after 45.
+        c.sim_days += 6.0;
+        c.update_intel();
+        assert!(!c.intel.iter().any(|x| x.entity_id == aus), "ghost fades after 45 days");
+
+        // Spot it again, lose it again, then sweep the last-known spot with the scout: cleared early.
+        let s = c.scouts.iter_mut().find(|s| s.id == sid).unwrap();
+        (s.lat, s.lon) = watch;
+        place(&mut c, aus, deg(48.6, 16.6));
+        c.refresh_vision();
+        c.update_intel();
+        assert!(c.intel.iter().any(|x| x.entity_id == aus && x.live_visible));
+        let s = c.scouts.iter_mut().find(|s| s.id == sid).unwrap();
+        (s.lat, s.lon) = deg(46.0, 3.0);
+        place(&mut c, aus, deg(42.7, 23.3));
+        c.sim_days += 3.0;
+        c.refresh_vision();
+        c.update_intel();
+        assert!(c.ghost_contacts().any(|x| x.entity_id == aus));
+        let s = c.scouts.iter_mut().find(|s| s.id == sid).unwrap();
+        (s.lat, s.lon) = watch;
+        c.refresh_vision();
+        c.update_intel();
+        assert!(!c.intel.iter().any(|x| x.entity_id == aus), "scouted the last-known spot and found it empty");
+        // Fog off: everything is live, so no ghosts.
+        c.fog_enabled = false;
+        c.update_intel();
+        assert_eq!(c.ghost_contacts().count(), 0);
+        assert!(c.intel.iter().all(|x| x.live_visible));
+    }
+
+    #[test]
+    fn scouts_muster_ride_fast_cross_water_and_get_intercepted() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+        let paris = city(&c, "Paris");
+        // Raising: 20 gold and 1k riders from the Paris basin.
+        let gold = c.polities[0].treasury;
+        let basin = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        let m = c.can_raise_scout(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        assert_eq!(m.site, "Paris");
+        let sid = c.try_raise_scout(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        assert!((c.polities[0].treasury - (gold - SCOUT_COST)).abs() < 1e-3);
+        let after = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        assert!((basin - after - SCOUT_MEN_K).abs() < 0.05, "drew {:.3}k", basin - after);
+        assert_eq!(c.scout(sid).unwrap().name, "1st Scouts");
+        assert!(c.can_raise_scout(w, &snap, 0, 46.0_f32.to_radians(), 2.0_f32.to_radians()).is_err(), "needs a city or port");
+        // No influence, no captures: scouts are not GPU sources.
+        let (land, _) = c.build_gpu_sources();
+        assert!(land.iter().all(|s| great_circle_km(s.lat_rad, s.lon_rad, paris.lat, paris.lon) > 1.0 || s.strength > 0.5));
+        // Upkeep includes the scouts.
+        c.economy(1.0);
+        let with = c.polities[0].upkeep;
+        c.scouts.retain(|s| s.id != sid);
+        c.economy(1.0);
+        // (cities grow a hair between the two calls)
+        assert!((with - c.polities[0].upkeep - SCOUT_UPKEEP).abs() < 2e-3);
+
+        // 1.85x the speed of an army on the same ground.
+        let start = deg(47.5, 1.0);
+        let goal = deg(47.5, 6.0);
+        let sid = test_scout(&mut c, 0, start);
+        let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            (a.lat, a.lon) = start;
+            a.waypoints = vec![(goal.0, goal.1, false)];
+            a.supply = SupplyStatus::Supplied(1.0);
+            a.landing_penalty_days = 0.0;
+        }
+        c.scouts.iter_mut().find(|s| s.id == sid).unwrap().waypoints = vec![(goal.0, goal.1, false)];
+        c.move_units(w, 1.0);
+        c.move_scouts(w, 1.0);
+        let a = c.army(aid).unwrap();
+        let s = c.scout(sid).unwrap();
+        let (da, ds) = (great_circle_km(start.0, start.1, a.lat, a.lon), great_circle_km(start.0, start.1, s.lat, s.lon));
+        assert!(da > 5.0 && (ds / da - SCOUT_SPEED_MULT).abs() < 0.02, "army {da:.1} km, scouts {ds:.1} km");
+
+        // Amphibious from any coast: Marseille to Algiers by dispatch boat.
+        let marseille = c.ports.iter().find(|p| p.name == "Marseille").unwrap().clone();
+        let s = c.scouts.iter_mut().find(|s| s.id == sid).unwrap();
+        (s.lat, s.lon) = (marseille.land_lat, marseille.land_lon);
+        let algiers = deg(36.7, 3.1);
+        c.order_scout(w, sid, algiers.0, algiers.1).unwrap();
+        let wps = &c.scout(sid).unwrap().waypoints;
+        assert!(wps.iter().any(|w| w.2) && wps.last().is_some_and(|w| !w.2), "boat then land: {wps:?}");
+        for _ in 0..60 {
+            c.move_scouts(w, 0.5);
+        }
+        let s = c.scout(sid).unwrap();
+        assert!(s.waypoints.is_empty() && !s.embarked, "landed");
+        assert!(great_circle_km(s.lat, s.lon, algiers.0, algiers.1) < 120.0);
+        assert!(w.is_land(s.lat, s.lon, c.era));
+        // Straight out to open water.
+        let gulf = deg(40.0, 5.0);
+        c.order_scout(w, sid, gulf.0, gulf.1).unwrap();
+        assert!(c.scout(sid).unwrap().waypoints.iter().all(|w| w.2));
+        for _ in 0..40 {
+            c.move_scouts(w, 0.5);
+        }
+        assert!(c.scout(sid).unwrap().embarked, "riding at sea");
+
+        // Caught by an enemy army: intercepted within a few days, men lost.
+        let vienna = city(&c, "Vienna");
+        let s = c.scouts.iter_mut().find(|s| s.id == sid).unwrap();
+        (s.lat, s.lon) = (vienna.lat, vienna.lon + 0.2_f32.to_radians());
+        s.embarked = false;
+        s.waypoints.clear();
+        let aus = c.armies.iter().find(|a| a.owner == 2).unwrap().id;
+        let a = c.armies.iter_mut().find(|a| a.id == aus).unwrap();
+        (a.lat, a.lon) = (vienna.lat, vienna.lon);
+        let dead = c.polities[0].casualties_k;
+        c.resolve_scout_contacts(&snap, 0.5);
+        assert!(c.scout(sid).unwrap().harried && c.scout(sid).unwrap().health < 100.0);
+        for _ in 0..8 {
+            c.resolve_scout_contacts(&snap, 0.5);
+        }
+        assert!(c.scout(sid).is_none(), "intercepted");
+        assert!((c.polities[0].casualties_k - dead - SCOUT_MEN_K).abs() < 1e-4);
+        assert!(c.log.iter().any(|e| e.text.contains("Test Scouts") && e.text.contains("were intercepted and lost")));
+        // Recall on friendly land: 0.8k riders go home.
+        let sid = c.try_raise_scout(w, &snap, 0, paris.lat, paris.lon).unwrap();
+        let before = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        assert!((c.disband_scout(&snap, sid).unwrap() - SCOUT_DISBAND_RETURN_K).abs() < 1e-4);
+        let back = c.basin_manpower(&snap, 0, paris.lat, paris.lon, LEVY_RADIUS_KM).available_k;
+        assert!(back > before + 0.5, "{before:.2} -> {back:.2}");
+        assert!(c.scout(sid).is_none());
+    }
+
+    #[test]
+    fn fleets_and_armies_pursue_then_lose_quarry_in_the_fog() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.rebuild_lanes(w);
+        // No fluid base: vision comes from sight discs alone.
+        let snap = FieldSnapshot::new();
+        let fr = c.fleets.iter().find(|f| f.owner == 0 && f.name.contains("Toulon")).unwrap().id;
+        let gb = c.fleets.iter().find(|f| f.owner == 1 && f.name.contains("Mediterranean")).unwrap().id;
+        let put_fleet = |c: &mut Campaign, id: u32, at: (f32, f32)| {
+            let f = c.fleets.iter_mut().find(|f| f.id == id).unwrap();
+            (f.lat, f.lon) = at;
+            f.waypoints.clear();
+        };
+        put_fleet(&mut c, fr, deg(42.6, 5.8));
+        put_fleet(&mut c, gb, deg(39.9, 7.0));
+        c.refresh_vision();
+        // Fleets cannot chase armies ashore; nor rivals they cannot see.
+        let aus_army = c.armies.iter().find(|a| a.owner == 2).unwrap().id;
+        assert!(c.order_fleet_pursue(w, fr, PursuitTarget::Army(aus_army)).is_err());
+        // (Cadiz is in sight: France's Marseille-Brest lane carries merchant eyes past Iberia.)
+        let cadiz = c.fleets.iter().find(|f| f.owner == 4).unwrap().clone();
+        assert!(c.is_visible_to_player(cadiz.lat, cadiz.lon), "lane vision");
+        let black_sea = c.fleets.iter().find(|f| f.owner == 5).unwrap().id;
+        assert!(c.order_fleet_pursue(w, fr, PursuitTarget::Fleet(black_sea)).unwrap_err().contains("not in sight"));
+        let msg = c.order_fleet_pursue(w, fr, PursuitTarget::Fleet(gb)).unwrap();
+        assert!(msg.contains("pursues"), "{msg}");
+        assert_eq!(c.fleet(fr).unwrap().pursue, Some(PursuitTarget::Fleet(gb)));
+        assert!(!c.fleet(fr).unwrap().waypoints.is_empty());
+        // The quarry runs south-west; the pursuer re-plots after it.
+        c.order_fleet(w, gb, 37.6_f32.to_radians(), 2.0_f32.to_radians()).unwrap();
+        for _ in 0..10 {
+            c.tick(0.5, w, &snap);
+        }
+        let f = c.fleet(fr).unwrap();
+        assert_eq!(f.pursue, Some(PursuitTarget::Fleet(gb)), "still in pursuit");
+        let q = c.fleet(gb).unwrap();
+        let end = f.waypoints.last().copied().unwrap_or((f.lat, f.lon));
+        assert!(great_circle_km(end.0, end.1, q.lat, q.lon) < 200.0, "route re-plotted toward the quarry");
+        assert!(great_circle_km(f.lat, f.lon, 42.6_f32.to_radians(), 5.8_f32.to_radians()) > 100.0, "pursuer moved");
+        // The quarry escapes into the fog: pursuit drops to the last known position.
+        let last = (q.lat, q.lon);
+        put_fleet(&mut c, gb, deg(38.6, 13.2));
+        c.tick(0.5, w, &snap);
+        let f = c.fleet(fr).unwrap();
+        assert_eq!(f.pursue, None);
+        let end = f.waypoints.last().copied().unwrap_or((f.lat, f.lon));
+        assert!(great_circle_km(end.0, end.1, last.0, last.1) < 150.0, "heads for the last known spot");
+        assert!(great_circle_km(end.0, end.1, 38.6_f32.to_radians(), 13.2_f32.to_radians()) > 400.0, "no peeking at the real one");
+        assert!(c.log.iter().any(|e| e.text.contains("lost sight of") && e.text.contains("last known position")));
+
+        // Army pursuit on land.
+        let rhin = c.armies.iter().find(|a| a.owner == 0 && a.name.contains("Rhin")).unwrap().id;
+        let boh = c.armies.iter().find(|a| a.owner == 2 && a.name.contains("Bohemia")).unwrap().id;
+        let put_army = |c: &mut Campaign, id: u32, at: (f32, f32)| {
+            let a = c.armies.iter_mut().find(|a| a.id == id).unwrap();
+            (a.lat, a.lon) = at;
+            a.waypoints.clear();
+            a.landing_penalty_days = 0.0;
+        };
+        put_army(&mut c, rhin, deg(48.7, 7.6));
+        put_army(&mut c, boh, deg(48.8, 9.9));
+        c.refresh_vision();
+        assert!(c.order_army_pursue(w, rhin, PursuitTarget::Fleet(gb)).is_err(), "armies cannot chase fleets");
+        let msg = c.order_army_pursue(w, rhin, PursuitTarget::Army(boh)).unwrap();
+        assert!(msg.contains("pursues"));
+        let rhin_start = (c.army(rhin).unwrap().lat, c.army(rhin).unwrap().lon);
+        c.order_army(w, boh, 48.2_f32.to_radians(), 16.3_f32.to_radians()).unwrap();
+        for _ in 0..12 {
+            c.tick(0.5, w, &snap);
+        }
+        let a = c.army(rhin).unwrap();
+        assert_eq!(a.pursue, Some(PursuitTarget::Army(boh)));
+        assert!(a.lon > rhin_start.1 + 0.5_f32.to_radians(), "pursuer marched east");
+        // Plain orders cancel pursuit.
+        c.order_army(w, rhin, rhin_start.0, rhin_start.1).unwrap();
+        assert_eq!(c.army(rhin).unwrap().pursue, None);
+        // A destroyed quarry ends the chase cleanly.
+        c.order_army_pursue(w, rhin, PursuitTarget::Army(boh)).unwrap();
+        c.armies.retain(|a| a.id != boh);
+        c.tick(0.5, w, &snap);
+        assert_eq!(c.army(rhin).unwrap().pursue, None);
+
+        // Scouts shadow a fleet from the coast.
+        let sid = test_scout(&mut c, 0, deg(43.3, 5.4));
+        put_fleet(&mut c, gb, deg(42.3, 6.2));
+        c.refresh_vision();
+        assert!(c.order_scout_pursue(w, sid, PursuitTarget::Fleet(gb)).unwrap().contains("shadow"));
+        assert!(c.scout(sid).unwrap().waypoints.iter().any(|w| w.2), "dispatch boats put to sea");
     }
 }

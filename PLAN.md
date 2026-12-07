@@ -1,6 +1,6 @@
 # Natural Frontiers — Living Design & Engineering Plan
 
-> Last updated: 2026-12-07 (`main` @ `b0b6d94` + Phase 2a, original hex prototype tagged `hex-v1` @ `5e3e70d`).
+> Last updated: 2026-12-07 (`main` @ `936a0f9` + Phase 3a, original hex prototype tagged `hex-v1` @ `5e3e70d`).
 
 ## Core Thesis
 Real Earth geography drives power projection, logistics, and conflict on a smooth continuous globe — no hexes, no scripted historical railroads. Cities radiate authority like a terrain-guided fluid (pouring down fertile valleys and rivers, pooling in basins, stalling at mountains and deserts), armies project mobile pressure wakes, ports open shipping-lane pipes across oceans, and fleets project naval sea control that protects or chokes strategic straits.
@@ -50,14 +50,20 @@ Give surplus treasury meaningful long-term strategic tradeoffs:
   - **Walls / Fortified Lines:** Paint directional low-conductance barriers that dam rival influence and multiply local defense.
 - **City investments & research:** Granaries/markets, shipyards, administrative reach, and era/tech research (logistics, artillery, naval range, telegraphy/command).
 
-### Phase 3 — Fog of War, Scouting & OODA Command Cadence
-Replace omniscient certainty with genuine operational risk:
-- **Fog of War:** Veil distant rival lands in parchment/mist; retain dated intelligence markers ("Last seen 80 days ago") instead of live enemy positions.
-- **Probing the fog:** Scouts / light cavalry, patrol frigates, merchant shipping lanes, and spy networks lift mist and refresh intel.
-- **OODA / Command latency (design fork to settle when starting Phase 3):**
-  - *Geographic courier delay:* Orders travel physically from capital to armies/fleets along roads, rivers, and sea lanes (and intel returns the same way), shrinking dramatically with telegraphy/radio.
-  - *WEGO campaign seasons:* Issue orders during a planning council, then watch a technology-scaled campaign window play out (e.g. 6–12 months in Ancient → 3 months Napoleonic → 1 month Rail → real-time Modern).
-  - Possibly combine both (toggleable campaign mode).
+### Phase 3a — Military Fog of War, Scouts & Pursuit *(Done)*
+Implemented (`src/campaign.rs`, `src/continuum_globe.rs`, `src/main.rs`, `src/telemetry.rs`, `examples/soak_sim.rs`):
+1. **Military fog, not a blackout:** relief, coastlines and rivers always read like an atlas. Outside live vision the globe shader (`u_vision` R8 `240×120` mask, `GlobePaintOptions::fog_enabled`) desaturates and cools the terrain, scales the land wash to ~0.42× and sea sheen to ~0.28×, and lays a slow parchment / sea-haze mist (`fog × 0.32–0.40`) with a faint luminous rim where sight meets mist. Rival territory and cities stay as dimmed rumor; **rival Armies, Fleets, Scouts, lane stretches, battle pulses, sieges and blockade rings are hidden** until seen. Top-bar `Fog` toggle (on by default, logged as `fog_toggle`).
+2. **Live vision (`Campaign::vision`, derived, never saved):** the snapshot base `max(smoothstep(0.05, 0.14, land[me]), smoothstep(0.06, 0.16, sea[me]))`, maxed with smooth sight discs (1.0 inside `0.78 r`, 0 at `r`): Cities 360 km, Ports 380, Armies 340, Fleets 520, Scouts 620, busy lane samples (throughput > 0.15) 180. Rebuilt every snapshot and refreshed every tick (discs rasterized over bounding boxes, negligible cost), so units push the mist back between readbacks. `vision_at` (bilinear) / `is_visible_to_player` (`>= 0.35`); 1.0 everywhere with fog off or no living player.
+3. **Intel & last-seen ghosts (`Campaign::intel: Vec<IntelContact>`):** each tick rival units in sight upsert a live contact; when one slips out of sight its contact stays at the **last-seen spot** as a fading ghost badge (`~25k · 12d`, alpha 0.65 → 0.15 over 45 days). Ghosts are removed after 45 days, when their realm falls, or when live vision `>= 0.45` sweeps the spot and the unit is gone or > 100 km away. Ghosts are hoverable and clickable (`Last seen 14d ago — ~25k (Austria)`).
+4. **Scouts (`Campaign::scouts`, `[6] Raise Scout (20)`):** 20 gold, 1k riders from the muster basin, 0.08/day upkeep, 620 km sight, 1.85× army speed on the same ground, and 1.35× convoy speed at sea. They can **take to dispatch boats from any coast**: a virtual embark point at the nearest shore feeds `find_army_route`, and open-water targets get a land-to-coast leg plus a sea path. Scouts emit no influence and capture nothing. An enemy army (on land, < 95 km), enemy fleet (scouts at sea, < 130 km) or enemy scouts (< 75 km) harries them at 35 health/day. At 0 they dissolve (`Your 1st Scouts were intercepted and lost!`, +1k dead). They recover 8/day in friendly influence. Recall on friendly land returns 0.8k men. AI realms keep about one detachment watching rival cities from a 220 km standoff, with at most one new detachment per 90 days.
+5. **Pursuit / intercept (`PursuitTarget`, `pursue` on Army / Fleet / Scout):** right-click a visible rival unit with one of yours selected. Fleets lock onto squadrons or embarked convoys (army or scouts), armies onto armies or scouts ashore, and scouts shadow anything. Pursuers re-plot every 2 days once the quarry has drifted > 75 km from their route's end. The chase drops cleanly when the quarry is destroyed, changes element (lands or puts to sea), or (player units) leaves live vision. In that last case the unit re-plots to the **last-seen** position, never the hidden live one, and logs `lost sight of …; heading to last known position.` Plain orders cancel pursuit. HUD: pulsing target reticle on the quarry, `Pursuing <name>` in the inspector, dashed live-sight circle around the selected unit.
+6. **HUD hygiene under fog:** stack chips, hover tooltips and the city / port inspectors never leak hidden units or sieges (`Beyond your sight`). A selected rival unit that slips into the fog is deselected. Missing-glyph `→` replaced with `>`.
+7. **Compatibility & tooling:** every new field uses `#[serde(default)]` (`fog_enabled` defaults true), so Phase 2a saves load with no scouts, intel or pursuit, and vision is rebuilt on load. `summary.txt` reports scouts per realm plus fog / intel counts. The soak scorecard counts scouts raised. `raise_scout`, `disband_scout`, `order_scout`, `pursue` and `fog_toggle` are logged to `events.jsonl`. Dev hook `NF_DEMO_SCOUT=lat,lon` places and selects a player scout, and `NF_SCREENSHOT=*.png` now writes PNG directly.
+
+### Phase 3b — OODA / Command Latency (design fork still open)
+- *Geographic courier delay:* orders travel physically from capital to armies / fleets along roads, rivers and sea lanes (and intel returns the same way, so contacts arrive already stale), shrinking dramatically with telegraphy / radio.
+- *WEGO campaign seasons:* issue orders during a planning council, then watch a technology-scaled campaign window play out (6–12 months Ancient → 3 months Napoleonic → 1 month Rail → real-time Modern).
+- Possibly combine both (toggleable campaign mode). Also: fog for the AI (today the AI stays omniscient), spy networks, patrol frigates as dedicated pickets.
 
 ### Phase 4 — Political Settlements & Borders Layer
 Keep raw fluid influence as the living substrate; add diplomacy on top:
@@ -77,4 +83,5 @@ Keep raw fluid influence as the living substrate; add diplomacy on top:
 - Soak scores use the CPU field approximation, where harvest runs lower than on the GPU field (France: ~1.2–2 vs ~4 gold/day). Export wealth and trade also come out ~2× lower there (Brest W 0.41 CPU vs ~1.0 GPU).
 - Russia (Kronstadt ↔ Sevastopol) and Egypt's Red Sea port (Suez) have no intra-realm trunk before the Railway Age: the leg exceeds 3,200 km or the canal is closed. Foreign-port trade waits for the Phase 4 diplomacy hook.
 - Peru's CPU-field harvest (~0.09) still leaves it broke in the Americas soak. It now pays off its squadron, so the deficit is far shallower (min −152 vs −339 at `b0b6d94`).
+- The AI is still omniscient under fog: it neither respects the player's fog nor keeps its own intel (Phase 3b).
 - Keep `runs/` and `saves/` gitignored so local telemetry and saves never pollute commits.

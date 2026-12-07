@@ -182,6 +182,9 @@ pub struct GlobePaintOptions {
     pub polity_colors: [[f32; 3]; MAX_POLITIES],
     pub suez_open: bool,
     pub panama_open: bool,
+    /// Military fog of war: veil terrain and rival washes outside the live
+    /// vision mask (see [`ContinuumGlobeRenderer::update_vision`]).
+    pub fog_enabled: bool,
 }
 
 impl Default for GlobePaintOptions {
@@ -196,6 +199,7 @@ impl Default for GlobePaintOptions {
             polity_colors: DEFAULT_POLITY_COLORS,
             suez_open: false,
             panama_open: false,
+            fog_enabled: false,
         }
     }
 }
@@ -374,8 +378,15 @@ pub struct ContinuumGlobeRenderer {
     lanes: DynamicRibbons,
     paths: DynamicRibbons,
 
+    /// Player's live vision (`VISION_W x VISION_H`, R8, linear).
+    vision_tex: glow::Texture,
+
     radius_grid: RadiusGrid,
 }
+
+/// Vision mask resolution (matches the campaign's snapshot grid).
+pub const VISION_W: usize = crate::gpu_sim::SNAP_W;
+pub const VISION_H: usize = crate::gpu_sim::SNAP_H;
 
 impl ContinuumGlobeRenderer {
     pub fn new(gl: &glow::Context, world: &ContinuumWorld) -> Result<Self, String> {
@@ -439,10 +450,21 @@ impl ContinuumGlobeRenderer {
                 ("u_land47", 4),
                 ("u_sea03", 5),
                 ("u_sea47", 6),
+                ("u_vision", 7),
             ] {
                 crate::gpu_sim::set_sampler(gl, globe_program, name, unit);
             }
             gl.use_program(None);
+            let vision_tex = crate::gpu_sim::create_texture(
+                gl,
+                VISION_W,
+                VISION_H,
+                glow::R8,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::LINEAR,
+                Some(&vec![255u8; VISION_W * VISION_H]),
+            )?;
 
             Ok(Self {
                 globe_program,
@@ -457,6 +479,7 @@ impl ContinuumGlobeRenderer {
                 ribbon_program,
                 lanes: DynamicRibbons::new(gl)?,
                 paths: DynamicRibbons::new(gl)?,
+                vision_tex,
                 radius_grid,
             })
         }
@@ -475,6 +498,34 @@ impl ContinuumGlobeRenderer {
             self.borders.destroy(gl);
             self.lanes.destroy(gl);
             self.paths.destroy(gl);
+            gl.delete_texture(self.vision_tex);
+        }
+    }
+
+    /// Upload the player's live vision (`VISION_W x VISION_H` values in
+    /// 0..1, row 0 = north) for the fog-of-war mist. ~29 KB, so it is cheap
+    /// enough to refresh every frame.
+    pub fn update_vision(&self, gl: &glow::Context, vision: &[f32]) {
+        if vision.len() != VISION_W * VISION_H {
+            return;
+        }
+        let bytes: Vec<u8> = vision.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.vision_tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                VISION_W as i32,
+                VISION_H as i32,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(&bytes),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
         }
     }
 
@@ -553,6 +604,7 @@ impl ContinuumGlobeRenderer {
             set_f32(gl, p, "u_relief_lift", RELIEF_LIFT);
             set_i32(gl, p, "u_suez_open", opts.suez_open as i32);
             set_i32(gl, p, "u_panama_open", opts.panama_open as i32);
+            set_f32(gl, p, "u_fog_enabled", if opts.fog_enabled { 1.0 } else { 0.0 });
 
             let [l03, l47] = sim.current_land_textures();
             let [s03, s47] = sim.current_sea_textures();
@@ -564,6 +616,7 @@ impl ContinuumGlobeRenderer {
                 l47,
                 s03,
                 s47,
+                self.vision_tex,
             ];
             for (i, t) in units.iter().enumerate() {
                 bind_tex(gl, i as u32, Some(*t));
@@ -784,6 +837,7 @@ uniform sampler2D u_land03;
 uniform sampler2D u_land47;
 uniform sampler2D u_sea03;
 uniform sampler2D u_sea47;
+uniform sampler2D u_vision;
 
 uniform vec3 u_eye;
 uniform vec3 u_sun;
@@ -793,6 +847,7 @@ uniform float u_sea_overlay_alpha;
 uniform float u_time;
 uniform int u_suez_open;
 uniform int u_panama_open;
+uniform float u_fog_enabled;
 
 out vec4 f_color;
 
@@ -865,12 +920,18 @@ void main() {
         col += vec3(0.85, 0.92, 1.0) * spec * 0.35;
     }
 
+    // ---- Military fog of war: live vision (1) vs. rumor (0) ----
+    float vis = u_fog_enabled > 0.5 ? texture(u_vision, v_uv).r : 1.0;
+    float fog = 1.0 - smoothstep(0.08, 0.92, vis);
+    float land_alpha = u_land_alpha * mix(1.0, 0.42, fog);
+    float sea_alpha = u_sea_overlay_alpha * mix(1.0, 0.28, fog);
+
     // ---- Live land influence: soft luminous fluid wash ----
     float sumL, m1, m2;
     vec3 pcol;
     weighted(texture(u_land03, v_uv), texture(u_land47, v_uv), sumL, pcol, m1, m2);
-    if (u_land_alpha > 0.0 && sumL > 1e-3) {
-        float wash = smoothstep(0.02, 0.75, sumL) * u_land_alpha;
+    if (land_alpha > 0.0 && sumL > 1e-3) {
+        float wash = smoothstep(0.02, 0.75, sumL) * land_alpha;
         if (water) wash *= 0.45;   // shelf bridging reads as a faint halo
         vec3 lit_pol = pcol * (0.50 + 0.55 * light);
         // Iso-contour ripples on the outer slopes reveal the pressure gradient.
@@ -879,29 +940,44 @@ void main() {
         lit_pol *= 1.0 + 0.16 * (ripple - 0.5) * slope_band;
         col = mix(col, mix(col, lit_pol, 0.82), wash);
         // Core glow.
-        col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * u_land_alpha;
+        col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * land_alpha;
         // Contested marchland shimmer.
         float ratio = m2 / max(m1, 1e-4);
         float contested = smoothstep(0.15, 0.30, m2) * smoothstep(0.45, 0.90, ratio);
         if (contested > 0.0) {
             float shimmer = 0.5 + 0.5 * sin(u_time * 2.6 + dot(up, vec3(173.0, 211.0, 197.0)));
-            col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light), contested * (0.22 + 0.18 * shimmer) * u_land_alpha);
+            col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light), contested * (0.22 + 0.18 * shimmer) * land_alpha);
         }
     }
 
     // ---- Maritime control sheen ----
-    if (water && u_sea_overlay_alpha > 0.0) {
+    if (water && sea_alpha > 0.0) {
         float sumS, s1, s2;
         vec3 scol;
         weighted(texture(u_sea03, v_uv), texture(u_sea47, v_uv), sumS, scol, s1, s2);
         if (sumS > 1e-3) {
-            float a = smoothstep(0.02, 0.6, sumS) * u_sea_overlay_alpha;
+            float a = smoothstep(0.02, 0.6, sumS) * sea_alpha;
             float flow = 0.5 + 0.5 * sin(u_time * 1.3 + (v_uv.x * 900.0 + v_uv.y * 450.0) + s1 * 4.0);
             float swell = 0.5 + 0.5 * sin(u_time * 0.7 - dot(up, vec3(61.0, 47.0, 53.0)));
             vec3 sheen = scol * (0.75 + 0.25 * flow) + vec3(0.10, 0.14, 0.18) * swell * 0.4;
             col = mix(col, sheen, a * 0.55);
             col += scol * a * 0.12 * flow;
         }
+    }
+
+    // ---- Fog mist: desaturated, cooled atlas outside live vision ----
+    if (fog > 0.001) {
+        float luma = dot(col, vec3(0.299, 0.587, 0.114));
+        col = mix(col, vec3(luma), 0.55 * fog);
+        // Slow drifting parchment-mist over land, cool haze over the sea.
+        float drift = 0.5 + 0.5 * sin(u_time * 0.21 + dot(up, vec3(23.0, 31.0, 17.0)))
+                          * sin(u_time * 0.13 - dot(up, vec3(11.0, 7.0, 29.0)));
+        vec3 fog_tint = water ? vec3(0.34, 0.40, 0.48) : vec3(0.62, 0.60, 0.55);
+        fog_tint *= 0.62 + 0.38 * light;
+        col = mix(col, fog_tint, fog * (0.32 + 0.08 * drift));
+        // Soft luminous rim where live sight meets the mist.
+        float edge = smoothstep(0.18, 0.45, vis) * (1.0 - smoothstep(0.45, 0.80, vis));
+        col += vec3(0.95, 0.88, 0.70) * edge * 0.045;
     }
 
     // ---- Atmospheric Fresnel horizon glow ----

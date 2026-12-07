@@ -1,5 +1,7 @@
 //! Continuous 0.25 deg Earth raster (`data/continuum.bin`) plus vector overlays
 //! (`data/overlays.bin`), with spherical math and era-aware sampling helpers.
+//! Render-only companions: the 4K visual atlas (`data/visual_4k.bin`, see
+//! [`VisualAtlas`]) and real-world place names (`data/places.bin`).
 //!
 //! Raster convention (matches `scripts/bake_continuum.py`):
 //! pixel `(x, y)` centre is `lon = -180 + (x + 0.5) * 360 / W`,
@@ -28,6 +30,8 @@ pub const EARTH_RADIUS_KM: f32 = 6371.0;
 
 const CONTINUUM_MAGIC: &[u8; 8] = b"NFRC0001";
 const OVERLAYS_MAGIC: &[u8; 8] = b"NFRO0001";
+const VISUAL_MAGIC: &[u8; 8] = b"NFRV0001";
+const PLACES_MAGIC: &[u8; 8] = b"NFRP0001";
 
 // ---------------------------------------------------------------------------
 // Eras
@@ -210,6 +214,7 @@ pub struct OverlayPolyline {
     pub points: Vec<(f32, f32)>,
 }
 
+#[derive(Clone, Debug)]
 pub struct OverlayCity {
     pub name: String,
     pub lat_rad: f32,
@@ -309,6 +314,113 @@ impl Overlays {
 }
 
 // ---------------------------------------------------------------------------
+// Real-world place names (NFRP0001)
+// ---------------------------------------------------------------------------
+
+/// Load `data/places.bin` (Natural Earth populated places + curated extras):
+/// `magic | count u32 | count x (lat_rad f32, lon_rad f32, pop_rank u8, name_len u8, name utf8)`.
+pub fn load_places(path: &Path) -> Result<Vec<OverlayCity>, String> {
+    let data = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+    let mut r = ByteReader::new(&data, "places.bin");
+    if r.take(8)? != PLACES_MAGIC {
+        return Err("Invalid magic in places.bin".into());
+    }
+    let count = r.u32()? as usize;
+    let mut out = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        let lat_rad = r.f32()?;
+        let lon_rad = r.f32()?;
+        let meta = r.take(2)?;
+        let name = String::from_utf8_lossy(r.take(meta[1] as usize)?).into_owned();
+        out.push(OverlayCity { name, lat_rad, lon_rad, pop_rank: meta[0].min(10) });
+    }
+    if r.pos != data.len() {
+        return Err(format!("places.bin has {} trailing bytes", data.len() - r.pos));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4K visual atlas (NFRV0001) -- render-only, never read by the simulation
+// ---------------------------------------------------------------------------
+
+/// Crisp `4096 x 2048` relief companion to the `1440 x 720` simulation raster
+/// (same pixel / texture convention). Only the globe renderer uses it, so the
+/// GPU PDE and pathfinding keep their 0.25 deg speed.
+pub struct VisualAtlas {
+    pub width: usize,
+    pub height: usize,
+    /// RGB = 4K relief / bathymetry albedo, A = anti-aliased land mask (0..255).
+    pub albedo_land_rgba: Vec<u8>,
+    /// Elevation in metres (clamped -11000..=9000).
+    pub elev_i16: Vec<i16>,
+}
+
+impl VisualAtlas {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let mut r = ByteReader::new(&data, "visual_4k.bin");
+        if r.take(8)? != VISUAL_MAGIC {
+            return Err("Invalid magic in visual_4k.bin".into());
+        }
+        let width = r.u32()? as usize;
+        let height = r.u32()? as usize;
+        let n = width
+            .checked_mul(height)
+            .filter(|&n| n > 0 && n <= 1 << 26)
+            .ok_or("visual_4k.bin has invalid dimensions")?;
+        let expected = 16 + n * 6;
+        if data.len() != expected {
+            return Err(format!("visual_4k.bin size {} != expected {expected} for {width}x{height}", data.len()));
+        }
+        let albedo_land_rgba = r.take(n * 4)?.to_vec();
+        let elev_i16 = r
+            .take(n * 2)?
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        Ok(Self { width, height, albedo_land_rgba, elev_i16 })
+    }
+
+    #[inline]
+    fn px(&self, lat_rad: f32, lon_rad: f32) -> usize {
+        let (u, v) = latlon_to_uv(lat_rad, lon_rad);
+        let x = ((u * self.width as f32).floor() as i32).rem_euclid(self.width as i32) as usize;
+        let y = ((v * self.height as f32).floor() as i32).clamp(0, self.height as i32 - 1) as usize;
+        y * self.width + x
+    }
+
+    /// Nearest-texel elevation (m).
+    pub fn elev_at(&self, lat_rad: f32, lon_rad: f32) -> f32 {
+        self.elev_i16[self.px(lat_rad, lon_rad)] as f32
+    }
+
+    /// Anti-aliased land coverage `0..=255` at a point (nearest texel).
+    pub fn land_mask_at(&self, lat_rad: f32, lon_rad: f32) -> u8 {
+        self.albedo_land_rgba[self.px(lat_rad, lon_rad) * 4 + 3]
+    }
+
+    /// Mean land height (m, sea floor counted as 0) over the `[u0, u1) x
+    /// [v0, v1)` texture-space box (u wraps, v clamps). The globe builds its
+    /// displaced mesh from these box means so 4K peaks never alias into spikes.
+    pub fn land_elev_box_mean_uv(&self, u0: f32, u1: f32, v0: f32, v1: f32) -> f32 {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let x0 = (u0 * w as f32).floor() as i32;
+        let x1 = ((u1 * w as f32).ceil() as i32).max(x0 + 1);
+        let y0 = ((v0 * h as f32).floor() as i32).clamp(0, h - 1);
+        let y1 = ((v1 * h as f32).ceil() as i32).clamp(y0 + 1, h);
+        let mut sum = 0i64;
+        for y in y0..y1 {
+            let row = y as usize * self.width;
+            for x in x0..x1 {
+                sum += self.elev_i16[row + x.rem_euclid(w) as usize].max(0) as i64;
+            }
+        }
+        sum as f32 / ((x1 - x0) * (y1 - y0)) as f32
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Spherical math (free functions)
 // ---------------------------------------------------------------------------
 
@@ -374,6 +486,9 @@ pub struct ContinuumWorld {
     pub river_rank: Vec<u8>,
     pub albedo_rgb: Vec<[u8; 3]>,
     pub overlays: Overlays,
+    /// Real-world place names for founding cities / ports (`data/places.bin`,
+    /// falling back to the curated `overlays.cities`).
+    pub places: Vec<OverlayCity>,
     /// Lazily computed 8-connected component labels per era (0 = not traversable).
     land_components: [OnceLock<Vec<u32>>; 4],
     sea_components: [OnceLock<Vec<u32>>; 4],
@@ -424,6 +539,10 @@ impl ContinuumWorld {
             .collect();
 
         let overlays = Overlays::load(overlays_path)?;
+        let places = load_places(&overlays_path.with_file_name("places.bin"))
+            .ok()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| overlays.cities.clone());
 
         Ok(Self {
             width,
@@ -437,6 +556,7 @@ impl ContinuumWorld {
             river_rank,
             albedo_rgb,
             overlays,
+            places,
             land_components: Default::default(),
             sea_components: Default::default(),
         })
@@ -692,6 +812,30 @@ impl ContinuumWorld {
         best
     }
 
+    /// Best real place within `max_km` whose name is not `is_used`: the closest
+    /// one, with each `pop_rank` step worth 6 km so a famous city beats a
+    /// village that is only a little nearer.
+    pub fn nearest_unused_place(
+        &self,
+        lat_rad: f32,
+        lon_rad: f32,
+        max_km: f32,
+        is_used: impl Fn(&str) -> bool,
+    ) -> Option<&OverlayCity> {
+        let mut best: Option<(&OverlayCity, f32)> = None;
+        for p in &self.places {
+            let d = great_circle_km(lat_rad, lon_rad, p.lat_rad, p.lon_rad);
+            if d > max_km {
+                continue;
+            }
+            let score = d + 6.0 * (10.0 - p.pop_rank.min(10) as f32);
+            if best.map_or(true, |(_, bs)| score < bs) && !is_used(&p.name) {
+                best = Some((p, score));
+            }
+        }
+        best.map(|(p, _)| p)
+    }
+
     pub fn find_city(&self, name: &str) -> Option<&OverlayCity> {
         self.overlays
             .cities
@@ -738,6 +882,76 @@ mod tests {
         let (lat, lon) = ll(48.86, 2.35);
         let (c, d) = w.nearest_city(lat, lon, 200.0).expect("a city near Paris");
         assert!(d < 200.0, "{} at {d} km", c.name);
+    }
+
+    fn atlas() -> &'static VisualAtlas {
+        static A: OnceLock<VisualAtlas> = OnceLock::new();
+        A.get_or_init(|| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/visual_4k.bin");
+            VisualAtlas::load(&path).expect("load data/visual_4k.bin (uv run scripts/bake_continuum.py)")
+        })
+    }
+
+    #[test]
+    fn visual_atlas_is_crisp_4k_relief() {
+        let a = atlas();
+        assert_eq!((a.width, a.height), (4096, 2048));
+        assert_eq!(a.albedo_land_rgba.len(), 4096 * 2048 * 4);
+        assert_eq!(a.elev_i16.len(), 4096 * 2048);
+        let mask = |lat: f32, lon: f32| {
+            let (la, lo) = ll(lat, lon);
+            a.land_mask_at(la, lo)
+        };
+        assert!(mask(48.86, 2.35) > 200, "Paris mask {}", mask(48.86, 2.35));
+        assert!(mask(30.0, -40.0) < 10, "mid-Atlantic mask {}", mask(30.0, -40.0));
+        assert!(mask(35.90, 14.45) > 100, "Malta mask {}", mask(35.90, 14.45));
+        // Coastlines are anti-aliased, not a hard 0/255 step.
+        let partial = a.albedo_land_rgba.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count();
+        assert!(partial > 50_000, "{partial} anti-aliased coast texels");
+        let (la, lo) = ll(46.54, 7.96); // Jungfrau
+        assert!(a.elev_at(la, lo) > 2000.0, "Alps elev {}", a.elev_at(la, lo));
+        let (la, lo) = ll(30.0, -40.0);
+        assert!(a.elev_at(la, lo) < -2000.0, "mid-Atlantic depth {}", a.elev_at(la, lo));
+        // 4K resolves relief the 0.25 deg block mean smooths away.
+        let w = world();
+        let (la, lo) = ll(27.99, 86.93); // Everest
+        assert!(a.elev_at(la, lo) > w.elev_at(la, lo), "4K {} vs 0.25deg {}", a.elev_at(la, lo), w.elev_at(la, lo));
+        // Box means: ~0 over open ocean, high over the Himalaya.
+        let (u, v) = latlon_to_uv(ll(30.0, -40.0).0, ll(30.0, -40.0).1);
+        assert_eq!(a.land_elev_box_mean_uv(u, u + 1.0 / 512.0, v, v + 1.0 / 256.0), 0.0);
+        let (u, v) = latlon_to_uv(ll(28.0, 86.9).0, ll(28.0, 86.9).1);
+        assert!(a.land_elev_box_mean_uv(u - 1.0 / 1024.0, u + 1.0 / 1024.0, v - 1.0 / 512.0, v + 1.0 / 512.0) > 3000.0);
+    }
+
+    #[test]
+    fn places_are_real_world_names() {
+        let w = world();
+        assert!(w.places.len() > 500, "{} places", w.places.len());
+        for &(name, lat, lon) in &[
+            ("Amsterdam", 52.37, 4.90),
+            ("Nuuk", 64.18, -51.72),
+            ("St. John's", 47.56, -52.71),
+            ("Venice", 45.44, 12.33),
+            ("Hamburg", 53.55, 10.0),
+            ("Reykjavík", 64.15, -21.94),
+            ("Lisbon", 38.72, -9.14),
+        ] {
+            let (la, lo) = ll(lat, lon);
+            let p = w
+                .nearest_unused_place(la, lo, 160.0, |_| false)
+                .unwrap_or_else(|| panic!("no place near {name}"));
+            assert_eq!(p.name, name);
+            assert!(great_circle_km(la, lo, p.lat_rad, p.lon_rad) < 25.0);
+        }
+        // A used name falls through to the next real place nearby.
+        let (la, lo) = ll(52.37, 4.90);
+        let p = w.nearest_unused_place(la, lo, 160.0, |n| n == "Amsterdam").expect("a Dutch neighbour");
+        assert_ne!(p.name, "Amsterdam");
+        assert!(great_circle_km(la, lo, p.lat_rad, p.lon_rad) < 160.0);
+        assert!(w.nearest_unused_place(la, lo, 160.0, |_| true).is_none());
+        // Mid-ocean has no place.
+        let (la, lo) = ll(30.0, -40.0);
+        assert!(w.nearest_unused_place(la, lo, 160.0, |_| false).is_none());
     }
 
     #[test]

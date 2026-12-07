@@ -14,7 +14,7 @@ use natural_frontiers::campaign::{
     TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
-    canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
+    canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
@@ -308,10 +308,17 @@ const WARN: Color32 = Color32::from_rgb(250, 190, 80);
 const BAD: Color32 = Color32::from_rgb(250, 120, 100);
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, world: ContinuumWorld, load: Option<PathBuf>) -> Result<Self, String> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        world: ContinuumWorld,
+        visual: Option<VisualAtlas>,
+        load: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let gl = cc.gl.as_ref().ok_or("eframe glow context missing")?;
         let sim = GpuFieldSim::new(gl, &world)?;
-        let globe = ContinuumGlobeRenderer::new(gl, &world)?;
+        // The 4K atlas lives on the GPU only; the CPU copy is dropped here.
+        let globe = ContinuumGlobeRenderer::new(gl, &world, visual.as_ref())?;
+        drop(visual);
         let era = Era::Napoleonic;
         let theater = THEATERS[0].to_string();
         let campaign = Campaign::new(&world, era, &theater);
@@ -392,6 +399,18 @@ impl App {
             }) {
                 if let Some(id) = app.campaign.place_scout(&app.world, app.player(), la, lo) {
                     app.selection = Selection::Scout(id);
+                }
+            }
+            // `NF_CAMERA=lat,lon,dist` (degrees, distance from globe centre):
+            // preset the view, e.g. for close-up screenshots.
+            if let Ok(v) = std::env::var("NF_CAMERA") {
+                let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if f.len() >= 2 {
+                    app.camera.lat = f[0].to_radians().clamp(-1.48, 1.48);
+                    app.camera.lon = f[1].to_radians();
+                }
+                if let Some(&d) = f.get(2) {
+                    app.camera.distance = d.clamp(1.0 + natural_frontiers::continuum_globe::MIN_CAMERA_ALT, 3.8);
                 }
             }
             if app.recorder.is_none() {
@@ -1610,7 +1629,7 @@ impl App {
                     ui.checkbox(&mut self.overlays.rivers, "Rivers");
                     ui.checkbox(&mut self.overlays.coasts, "Coastlines");
                     ui.checkbox(&mut self.overlays.borders, "Ref Borders");
-                    ui.checkbox(&mut self.overlays.ref_cities, "Ref Cities");
+                    ui.checkbox(&mut self.overlays.ref_cities, "Place Names");
                 });
             });
         if do_save {
@@ -2390,7 +2409,11 @@ impl App {
         let fogged = |owner: usize, lat: f32, lon: f32| fog && owner != me && !c.is_visible_to_player(lat, lon);
 
         if self.overlays.ref_cities {
-            for city in &self.world.overlays.cities {
+            // Real-world places (`data/places.bin`); smaller towns appear as
+            // the camera closes in.
+            let alt = self.camera.distance - 1.0;
+            let min_rank = if alt > 0.9 { 8 } else if alt > 0.5 { 6 } else if alt > 0.25 { 4 } else { 0 };
+            for city in self.world.places.iter().filter(|p| p.pop_rank >= min_rank) {
                 if let Some(sp) = self.screen(city.lat_rad, city.lon_rad, rect) {
                     painter.circle_filled(sp, 1.8, Color32::from_rgba_unmultiplied(235, 230, 210, 170));
                     painter.text(
@@ -3486,6 +3509,23 @@ fn main() -> eframe::Result<()> {
         eprintln!("    uv run scripts/bake_continuum.py   # writes data/continuum.bin");
         std::process::exit(1);
     });
+    let t_visual = Instant::now();
+    let visual = match VisualAtlas::load(&dir.join("visual_4k.bin")) {
+        Ok(a) => {
+            eprintln!(
+                "4K visual relief: {}x{} atlas loaded in {:.0} ms",
+                a.width,
+                a.height,
+                t_visual.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(a)
+        }
+        Err(e) => {
+            eprintln!("Note: 4K visual relief unavailable ({e}); rendering the 0.25 deg map.");
+            eprintln!("      Bake it with `uv run scripts/bake_continuum.py --visual-only` for razor-sharp close-ups.");
+            None
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -3501,7 +3541,7 @@ fn main() -> eframe::Result<()> {
         "Natural Frontiers",
         options,
         Box::new(move |cc| {
-            let app = App::new(cc, world, load).map_err(|e| format!("GPU init failed: {e}"))?;
+            let app = App::new(cc, world, visual, load).map_err(|e| format!("GPU init failed: {e}"))?;
             Ok(Box::new(app))
         }),
     )

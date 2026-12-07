@@ -11,7 +11,7 @@
 
 use natural_frontiers::{campaign, continuum, continuum_globe, gpu_sim};
 use campaign::{Campaign, City};
-use continuum::{great_circle_km, latlon_to_unit, ContinuumWorld, Era};
+use continuum::{great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas};
 use continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
@@ -35,6 +35,8 @@ struct Gpu {
 
 struct Smoke {
     world: ContinuumWorld,
+    /// Optional 4K relief atlas (`data/visual_4k.bin`); dropped after upload.
+    visual: Option<VisualAtlas>,
     campaign: Campaign,
     gpu: Option<Arc<Mutex<Gpu>>>,
     frame: u32,
@@ -446,7 +448,10 @@ impl eframe::App for Smoke {
         if self.gpu.is_none() {
             let t = Instant::now();
             let sim = GpuFieldSim::new(&gl, &self.world).unwrap_or_else(|e| panic!("sim: {e}"));
-            let globe = ContinuumGlobeRenderer::new(&gl, &self.world).unwrap_or_else(|e| panic!("globe: {e}"));
+            let globe = ContinuumGlobeRenderer::new(&gl, &self.world, self.visual.as_ref())
+                .unwrap_or_else(|e| panic!("globe: {e}"));
+            println!("4K visual atlas: {}", if globe.has_visual_4k() { "live" } else { "absent (0.25 deg fallback)" });
+            self.visual = None;
             println!("GPU init (textures + FBOs + shaders): {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
             let mut g = Gpu { sim, globe };
             self.phase_a(&gl, &mut g);
@@ -544,6 +549,7 @@ fn main() -> eframe::Result<()> {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
     let world = ContinuumWorld::load_dir(&data).expect("load continuum");
     let campaign = Campaign::new(&world, ERA, "Europe & Med");
+    let visual = VisualAtlas::load(&data.join("visual_4k.bin")).ok();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 760.0]),
         depth_buffer: 24,
@@ -556,6 +562,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |_cc| {
             Ok(Box::new(Smoke {
                 world,
+                visual,
                 campaign,
                 gpu: None,
                 frame: 0,

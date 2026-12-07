@@ -3,18 +3,27 @@
 //! ping-pong textures, zero CPU copies), plus vector overlays and animated
 //! shipping-lane / unit-path ribbons.
 
-use crate::continuum::{latlon_to_unit, latlon_to_uv, unit_to_latlon, ContinuumWorld, OverlayPolyline, MAX_POLITIES};
+use crate::continuum::{
+    latlon_to_unit, latlon_to_uv, unit_to_latlon, ContinuumWorld, OverlayPolyline, VisualAtlas, MAX_POLITIES,
+};
 use crate::gpu_sim::{bind_tex, compile_program, set_f32, set_i32, GpuFieldSim};
 use bytemuck::{Pod, Zeroable};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
 
-/// Sphere tessellation (quads in longitude x latitude).
-pub const MESH_LON_SEGS: usize = 288;
-pub const MESH_LAT_SEGS: usize = 144;
+/// Sphere tessellation (quads in longitude x latitude): 513 x 257 = 131k
+/// vertices for smooth mountain silhouettes and horizons on deep close-ups.
+pub const MESH_LON_SEGS: usize = 512;
+pub const MESH_LAT_SEGS: usize = 256;
 /// Radial lift of the highest land (6500 m) above the unit sphere.
 pub const RELIEF_LIFT: f32 = 0.025;
 const RELIEF_TOP_M: f32 = 6500.0;
+/// Closest camera altitude above the unit sphere (Aegean / Alps close-ups).
+pub const MIN_CAMERA_ALT: f32 = 1.065 - 1.0;
+/// Hillshade slope exaggeration for the 0.25 deg terrain and the 4K atlas
+/// (finer texels resolve steeper real slopes, so 4K needs less boost).
+const RELIEF_EXAG_SIM: f32 = 28.0;
+const RELIEF_EXAG_4K: f32 = 17.0;
 
 // ---------------------------------------------------------------------------
 // Camera (orbit / zoom / raycast / project)
@@ -71,7 +80,7 @@ impl Camera {
     pub fn zoom(&mut self, scroll_delta: f32) {
         let alt = (self.distance - 1.0).max(0.05);
         let factor = (-scroll_delta * 0.0022).exp();
-        let next_alt = (alt * factor).clamp(0.12, 2.8);
+        let next_alt = (alt * factor).clamp(MIN_CAMERA_ALT, 2.8);
         self.distance = 1.0 + next_alt;
     }
 
@@ -320,25 +329,39 @@ impl StaticLines {
 // Surface radius model (CPU mirror of the vertex shader's displacement)
 // ---------------------------------------------------------------------------
 
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[inline]
 fn relief_radius(elev_m: f32) -> f32 {
     1.0 + RELIEF_LIFT * (elev_m.clamp(0.0, RELIEF_TOP_M) / RELIEF_TOP_M)
 }
 
-/// Mesh vertex radii on the `(LON_SEGS+1) x (LAT_SEGS+1)` grid; lets overlays
-/// sit exactly on top of the displaced triangles.
+/// Mesh vertex radii on the `(LON_SEGS+1) x (LAT_SEGS+1)` grid. The same
+/// values are uploaded as a vertex attribute, so overlays and markers sit
+/// exactly on top of the displaced triangles.
 struct RadiusGrid {
     radii: Vec<f32>,
 }
 
 impl RadiusGrid {
-    fn new(world: &ContinuumWorld) -> Self {
+    /// With the 4K atlas each vertex takes the mean land height over its own
+    /// mesh cell footprint (8 x 8 texels: anti-aliased, no spiky peaks);
+    /// otherwise bilinear 0.25 deg elevation.
+    fn new(world: &ContinuumWorld, visual: Option<&VisualAtlas>) -> Self {
         let mut radii = Vec::with_capacity((MESH_LON_SEGS + 1) * (MESH_LAT_SEGS + 1));
+        let (du, dv) = (0.5 / MESH_LON_SEGS as f32, 0.5 / MESH_LAT_SEGS as f32);
         for j in 0..=MESH_LAT_SEGS {
             let v = j as f32 / MESH_LAT_SEGS as f32;
             for i in 0..=MESH_LON_SEGS {
                 let u = i as f32 / MESH_LON_SEGS as f32;
-                radii.push(relief_radius(world.elev_bilinear_uv(u, v)));
+                let elev = match visual {
+                    Some(a) => a.land_elev_box_mean_uv(u - du, u + du, v - dv, v + dv),
+                    None => world.elev_bilinear_uv(u, v),
+                };
+                radii.push(relief_radius(elev));
             }
         }
         Self { radii }
@@ -380,6 +403,9 @@ pub struct ContinuumGlobeRenderer {
 
     /// Player's live vision (`VISION_W x VISION_H`, R8, linear).
     vision_tex: glow::Texture,
+    /// 4K visual atlas textures `(albedo_land_rgba RGBA8, elev R16F m/6000)`,
+    /// trilinear-mipmapped; `None` falls back to the 0.25 deg sim textures.
+    visual_4k: Option<(glow::Texture, glow::Texture)>,
 
     radius_grid: RadiusGrid,
 }
@@ -389,7 +415,9 @@ pub const VISION_W: usize = crate::gpu_sim::SNAP_W;
 pub const VISION_H: usize = crate::gpu_sim::SNAP_H;
 
 impl ContinuumGlobeRenderer {
-    pub fn new(gl: &glow::Context, world: &ContinuumWorld) -> Result<Self, String> {
+    /// `visual_4k`: optional render-only 4K relief atlas (`data/visual_4k.bin`).
+    /// Without it the globe renders from the 0.25 deg simulation textures.
+    pub fn new(gl: &glow::Context, world: &ContinuumWorld, visual_4k: Option<&VisualAtlas>) -> Result<Self, String> {
         let globe_program = compile_program(gl, GLOBE_VERT_SHADER, GLOBE_FRAG_SHADER)
             .map_err(|e| format!("globe program: {e}"))?;
         let line_program = compile_program(gl, LINE_VERT_SHADER, LINE_FRAG_SHADER)
@@ -397,11 +425,13 @@ impl ContinuumGlobeRenderer {
         let ribbon_program = compile_program(gl, RIBBON_VERT_SHADER, RIBBON_FRAG_SHADER)
             .map_err(|e| format!("ribbon program: {e}"))?;
 
-        // UV sphere: seam duplicated at u = 0 and u = 1; vertex = (u, v).
-        let mut uvs: Vec<[f32; 2]> = Vec::with_capacity((MESH_LON_SEGS + 1) * (MESH_LAT_SEGS + 1));
+        // UV sphere: seam duplicated at u = 0 and u = 1; vertex = (u, v, radius).
+        let radius_grid = RadiusGrid::new(world, visual_4k);
+        let mut uvs: Vec<[f32; 3]> = Vec::with_capacity((MESH_LON_SEGS + 1) * (MESH_LAT_SEGS + 1));
         for j in 0..=MESH_LAT_SEGS {
             for i in 0..=MESH_LON_SEGS {
-                uvs.push([i as f32 / MESH_LON_SEGS as f32, j as f32 / MESH_LAT_SEGS as f32]);
+                let r = radius_grid.radii[j * (MESH_LON_SEGS + 1) + i];
+                uvs.push([i as f32 / MESH_LON_SEGS as f32, j as f32 / MESH_LAT_SEGS as f32, r]);
             }
         }
         let row = (MESH_LON_SEGS + 1) as u32;
@@ -417,7 +447,6 @@ impl ContinuumGlobeRenderer {
             }
         }
 
-        let radius_grid = RadiusGrid::new(world);
         let coast_data = build_static_lines(&radius_grid, &world.overlays.coastlines, [0.10, 0.14, 0.20, 0.70], 0.0025);
         let river_data = build_static_lines(&radius_grid, &world.overlays.rivers, [0.34, 0.70, 0.95, 0.55], 0.0030);
         let border_data = build_static_lines(&radius_grid, &world.overlays.borders, [0.98, 0.80, 0.42, 0.65], 0.0035);
@@ -429,7 +458,7 @@ impl ContinuumGlobeRenderer {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(globe_vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&uvs), glow::STATIC_DRAW);
             gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
             let globe_ebo = gl.create_buffer()?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(globe_ebo));
             gl.buffer_data_u8_slice(
@@ -443,7 +472,7 @@ impl ContinuumGlobeRenderer {
 
             gl.use_program(Some(globe_program));
             for (name, unit) in [
-                ("u_terrain", 0),
+                ("u_elev", 0),
                 ("u_meta", 1),
                 ("u_albedo", 2),
                 ("u_land03", 3),
@@ -465,6 +494,10 @@ impl ContinuumGlobeRenderer {
                 glow::LINEAR,
                 Some(&vec![255u8; VISION_W * VISION_H]),
             )?;
+            let visual_4k = match visual_4k {
+                Some(a) => Some(upload_visual_4k(gl, a)?),
+                None => None,
+            };
 
             Ok(Self {
                 globe_program,
@@ -480,6 +513,7 @@ impl ContinuumGlobeRenderer {
                 lanes: DynamicRibbons::new(gl)?,
                 paths: DynamicRibbons::new(gl)?,
                 vision_tex,
+                visual_4k,
                 radius_grid,
             })
         }
@@ -499,7 +533,16 @@ impl ContinuumGlobeRenderer {
             self.lanes.destroy(gl);
             self.paths.destroy(gl);
             gl.delete_texture(self.vision_tex);
+            if let Some((albedo, elev)) = self.visual_4k {
+                gl.delete_texture(albedo);
+                gl.delete_texture(elev);
+            }
         }
+    }
+
+    /// Whether the crisp 4K relief atlas is live (else 0.25 deg sim textures).
+    pub fn has_visual_4k(&self) -> bool {
+        self.visual_4k.is_some()
     }
 
     /// Upload the player's live vision (`VISION_W x VISION_H` values in
@@ -601,17 +644,20 @@ impl ContinuumGlobeRenderer {
             set_f32(gl, p, "u_land_alpha", opts.land_alpha.clamp(0.0, 1.0));
             set_f32(gl, p, "u_sea_overlay_alpha", opts.sea_overlay_alpha.clamp(0.0, 1.0));
             set_f32(gl, p, "u_time", opts.time);
-            set_f32(gl, p, "u_relief_lift", RELIEF_LIFT);
+            let has_4k = self.visual_4k.is_some();
+            set_f32(gl, p, "u_has_4k_mask", if has_4k { 1.0 } else { 0.0 });
+            set_f32(gl, p, "u_relief_exag", if has_4k { RELIEF_EXAG_4K } else { RELIEF_EXAG_SIM });
             set_i32(gl, p, "u_suez_open", opts.suez_open as i32);
             set_i32(gl, p, "u_panama_open", opts.panama_open as i32);
             set_f32(gl, p, "u_fog_enabled", if opts.fog_enabled { 1.0 } else { 0.0 });
 
             let [l03, l47] = sim.current_land_textures();
             let [s03, s47] = sim.current_sea_textures();
+            let (albedo_tex, elev_tex) = self.visual_4k.unwrap_or((sim.albedo_tex(), sim.terrain_tex()));
             let units = [
-                sim.terrain_tex(),
+                elev_tex,
                 sim.meta_tex(),
-                sim.albedo_tex(),
+                albedo_tex,
                 l03,
                 l47,
                 s03,
@@ -637,11 +683,18 @@ impl ContinuumGlobeRenderer {
             if let Some(loc) = gl.get_uniform_location(lp, "u_eye") {
                 gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
             }
+            set_f32(gl, lp, "u_alpha_mul", 1.0);
             if opts.show_rivers {
                 self.rivers.draw(gl);
             }
             if opts.show_coasts {
+                // The 4K mask draws its own crisp coast: fade the simplified
+                // vector coastline as the camera closes in.
+                let alt = camera.distance - 1.0;
+                let coast_mul = if has_4k { 0.12 + 0.88 * smoothstep(0.12, 0.60, alt) } else { 1.0 };
+                set_f32(gl, lp, "u_alpha_mul", coast_mul);
                 self.coasts.draw(gl);
+                set_f32(gl, lp, "u_alpha_mul", 1.0);
             }
             if opts.show_borders {
                 self.borders.draw(gl);
@@ -681,6 +734,40 @@ impl ContinuumGlobeRenderer {
             gl.disable(glow::CULL_FACE);
         }
     }
+}
+
+/// Upload the 4K atlas as `(albedo_land_rgba RGBA8, elev R16F = m / 6000)`,
+/// REPEAT in s, CLAMP_TO_EDGE in t, trilinear mipmaps (no shimmer when the
+/// whole globe is in view, razor-sharp magnified close-ups).
+unsafe fn upload_visual_4k(gl: &glow::Context, a: &VisualAtlas) -> Result<(glow::Texture, glow::Texture), String> {
+    let albedo = crate::gpu_sim::create_texture(
+        gl,
+        a.width,
+        a.height,
+        glow::RGBA8,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        glow::LINEAR,
+        Some(&a.albedo_land_rgba),
+    )?;
+    let elev_f: Vec<f32> = a.elev_i16.iter().map(|&e| e as f32 / 6000.0).collect();
+    let elev = crate::gpu_sim::create_texture(
+        gl,
+        a.width,
+        a.height,
+        glow::R16F,
+        glow::RED,
+        glow::FLOAT,
+        glow::LINEAR,
+        Some(bytemuck::cast_slice(&elev_f)),
+    )?;
+    for t in [albedo, elev] {
+        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+        gl.generate_mipmap(glow::TEXTURE_2D);
+    }
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    Ok((albedo, elev))
 }
 
 /// Densify on the sphere so no segment exceeds `max_step_rad`.
@@ -798,11 +885,11 @@ fn build_static_lines(grid: &RadiusGrid, lines: &[OverlayPolyline], base: [f32; 
 // ---------------------------------------------------------------------------
 
 const GLOBE_VERT_SHADER: &str = r#"#version 330 core
-layout(location = 0) in vec2 a_uv;
+// (u, v, displaced radius): radii are precomputed on the CPU (RadiusGrid) so
+// markers and overlays sit exactly on the triangles.
+layout(location = 0) in vec3 a_uvr;
 
 uniform mat4 u_vp;
-uniform sampler2D u_terrain;
-uniform float u_relief_lift;
 
 out vec2 v_uv;
 out vec3 v_unit_pos;
@@ -812,12 +899,11 @@ const float PI = 3.14159265358979;
 const float TAU = 6.28318530717959;
 
 void main() {
+    vec2 a_uv = a_uvr.xy;
     float lat = 0.5 * PI - a_uv.y * PI;
     float lon = a_uv.x * TAU - PI;
     vec3 unit_pos = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
-    float elev = textureLod(u_terrain, a_uv, 0.0).r * 6000.0;
-    float r = 1.0 + u_relief_lift * clamp(elev, 0.0, 6500.0) / 6500.0;
-    vec3 world = unit_pos * r;
+    vec3 world = unit_pos * a_uvr.z;
     v_uv = a_uv;
     v_unit_pos = unit_pos;
     v_world_pos = world;
@@ -830,7 +916,8 @@ in vec2 v_uv;
 in vec3 v_unit_pos;
 in vec3 v_world_pos;
 
-uniform sampler2D u_terrain;
+// Elevation (R = m / 6000): the 4K atlas, or the 0.25 deg sim terrain.
+uniform sampler2D u_elev;
 uniform sampler2D u_meta;
 uniform sampler2D u_albedo;
 uniform sampler2D u_land03;
@@ -848,13 +935,16 @@ uniform float u_time;
 uniform int u_suez_open;
 uniform int u_panama_open;
 uniform float u_fog_enabled;
+// 1 when u_albedo / u_elev are the 4K atlas (albedo A = anti-aliased land mask).
+uniform float u_has_4k_mask;
+uniform float u_relief_exag;
 
 out vec4 f_color;
 
 const float PI = 3.14159265358979;
 
 float height_m(vec2 uv) {
-    return max(texture(u_terrain, uv).r * 6000.0, 0.0);
+    return max(texture(u_elev, uv).r * 6000.0, 0.0);
 }
 
 void weighted(vec4 a, vec4 b, out float sum_v, out vec3 col, out float m1, out float m2) {
@@ -873,6 +963,44 @@ void weighted(vec4 a, vec4 b, out float sum_v, out vec3 col, out float m1, out f
     col = sum_v > 1e-5 ? col / sum_v : vec3(0.0);
 }
 
+// Masked (normalized) bilinear sampling of the fluid fields for the 4K
+// coast: the land field is interpolated only from sim-land texels and the sea
+// field only from sim-sea texels, then renormalized. Plain bilinear filtering
+// of a field that drops to ~0 across the 0.25 deg coast leaves a blurred
+// pixel staircase; this leaves no grid imprint at all, so the crisp 4K mask
+// alone decides where each wash ends. Falls back smoothly to plain bilinear
+// where no texel of the wanted kind is in reach (tiny islands, fjords).
+void coast_fields(vec2 uv, out vec4 l03, out vec4 l47, out vec4 s03, out vec4 s47) {
+    ivec2 size = textureSize(u_land03, 0);
+    vec2 f = uv * vec2(size) - 0.5;
+    vec2 fl = floor(f);
+    vec2 t = f - fl;
+    ivec2 i0 = ivec2(fl);
+    vec4 al = vec4(0.0), bl = vec4(0.0), as = vec4(0.0), bs = vec4(0.0);
+    float wl = 0.0, ws = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 c = ivec2(((i0.x + o.x) % size.x + size.x) % size.x, clamp(i0.y + o.y, 0, size.y - 1));
+        float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+        int cls = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
+        float land = (cls == 0 || cls >= 5) ? 1.0 : 0.0;
+        al += texelFetch(u_land03, c, 0) * (w * land);
+        bl += texelFetch(u_land47, c, 0) * (w * land);
+        as += texelFetch(u_sea03, c, 0) * (w * (1.0 - land));
+        bs += texelFetch(u_sea47, c, 0) * (w * (1.0 - land));
+        wl += w * land;
+        ws += w * (1.0 - land);
+    }
+    vec4 pl03 = textureLod(u_land03, uv, 0.0), pl47 = textureLod(u_land47, uv, 0.0);
+    vec4 ps03 = textureLod(u_sea03, uv, 0.0), ps47 = textureLod(u_sea47, uv, 0.0);
+    float kl = smoothstep(0.0, 0.2, wl);
+    float ks = smoothstep(0.0, 0.2, ws);
+    l03 = mix(pl03, al / max(wl, 1e-4), kl);
+    l47 = mix(pl47, bl / max(wl, 1e-4), kl);
+    s03 = mix(ps03, as / max(ws, 1e-4), ks);
+    s47 = mix(ps47, bs / max(ws, 1e-4), ks);
+}
+
 void main() {
     vec3 up = normalize(v_unit_pos);
     vec3 V = normalize(u_eye - v_world_pos);
@@ -884,8 +1012,51 @@ void main() {
     bool canal_open = (wc == 5 && u_suez_open != 0) || (wc == 6 && u_panama_open != 0);
     bool water = (wc >= 1 && wc <= 4) || canal_open;
 
+    // On-screen texel footprint (texels per pixel; < 1 when magnified).
+    vec2 tex_size = vec2(textureSize(u_elev, 0));
+    float foot = max(length(dFdx(v_uv * tex_size)), length(dFdy(v_uv * tex_size)));
+
+    // ---- 4K coast mask: fluids hug every island, peninsula and fjord ----
+    vec4 alb_mask = texture(u_albedo, v_uv);
+    bool hi_res = u_has_4k_mask > 0.5;
+    vec3 albedo = alb_mask.rgb;
+    float cov = alb_mask.a;
+    float cov_aa = max(fwidth(cov), 1e-4);   // outside branches: derivatives
+    float cov_s = cov;
+    // Magnified close-ups: treat the bilinear coverage like a distance field
+    // and resolve its 0.5 iso-line to one pixel (resolution-independent
+    // coastline), re-compositing colour from just inland / just offshore.
+    float sharpen = hi_res ? 1.0 - smoothstep(0.3, 0.9, foot) : 0.0;
+    if (sharpen > 0.0 && cov > 0.003 && cov < 0.997) {
+        float hard = clamp((cov - 0.5) / (1.4 * cov_aa) + 0.5, 0.0, 1.0);
+        cov_s = mix(cov, hard, sharpen);
+        vec2 tx = 1.0 / tex_size;
+        vec2 g = vec2(textureLod(u_albedo, v_uv + vec2(tx.x, 0.0), 0.0).a - textureLod(u_albedo, v_uv - vec2(tx.x, 0.0), 0.0).a,
+                      textureLod(u_albedo, v_uv + vec2(0.0, tx.y), 0.0).a - textureLod(u_albedo, v_uv - vec2(0.0, tx.y), 0.0).a);
+        vec2 dir = length(g) > 1e-4 ? normalize(g) : vec2(0.0);   // toward land
+        // Un-premultiply only the *other* side's colour (sampled just across
+        // the coast) so the local water / land colour is kept and the fix
+        // fades to nothing at the edge of the coverage support.
+        if (cov_s < cov) {
+            vec3 land_col = textureLod(u_albedo, v_uv + dir * 1.5 * tx, 0.0).rgb;
+            vec3 sea_here = clamp((albedo - land_col * cov) / max(1.0 - cov, 1e-3), 0.0, 1.0);
+            albedo = mix(sea_here, land_col, cov_s);
+        } else if (cov_s > cov) {
+            vec3 sea_col = textureLod(u_albedo, v_uv - dir * 1.5 * tx, 0.0).rgb;
+            vec3 land_here = clamp((albedo - sea_col * (1.0 - cov)) / max(cov, 1e-3), 0.0, 1.0);
+            albedo = mix(sea_col, land_here, cov_s);
+        }
+    }
+    float hi_land = hi_res ? smoothstep(0.22, 0.68, cov_s) : 1.0;
+    float hi_sea = hi_res ? 1.0 - smoothstep(0.32, 0.78, cov_s) : 1.0;
+    // Water weight for shading (normal, glint, mist tint).
+    float water_f = hi_res ? hi_sea : (water ? 1.0 : 0.0);
+
     // ---- Sobel heightfield normal in the local tangent frame ----
-    vec2 ts = 1.0 / vec2(textureSize(u_terrain, 0));
+    // Step = on-screen texel footprint (>= 1 texel), so the mipmapped 4K
+    // relief keeps the same contrast zoomed out and turns razor-sharp up close.
+    float step_tx = clamp(foot, 1.0, 8.0);
+    vec2 ts = step_tx / tex_size;
     float h00 = height_m(v_uv + ts * vec2(-1.0, -1.0));
     float h10 = height_m(v_uv + ts * vec2( 0.0, -1.0));
     float h20 = height_m(v_uv + ts * vec2( 1.0, -1.0));
@@ -901,23 +1072,22 @@ void main() {
     float lon = v_uv.x * 2.0 * PI - PI;
     vec3 east = vec3(cos(lon), 0.0, -sin(lon));
     vec3 north = cross(up, east);
-    float texel_m = 6371000.0 * PI / float(textureSize(u_terrain, 0).y);
-    float exag = 28.0;
+    float texel_m = step_tx * 6371000.0 * PI / tex_size.y;
+    float exag = u_relief_exag;
     float slope_e = exag * dh_du / (texel_m * max(cos(lat), 0.15));
     float slope_n = -exag * dh_dv / texel_m;
-    vec3 N = water ? up : normalize(up - slope_e * east - slope_n * north);
+    vec3 N = normalize(mix(up - slope_e * east - slope_n * north, up, water_f));
 
     // ---- Physical base: albedo, sun + cartographic NW hillshade ----
-    vec3 albedo = texture(u_albedo, v_uv).rgb;
     float ndl = max(dot(N, L), 0.0);
     vec3 nw = normalize(up * 1.1 + north * 0.7 - east * 0.7);
     float carto = max(dot(N, nw), 0.0) / max(dot(up, nw), 1e-3);
     float light = 0.26 + 0.50 * ndl + 0.20 * clamp(carto, 0.0, 1.6);
     vec3 col = albedo * light;
-    if (water) {
+    if (water_f > 0.0) {
         vec3 H = normalize(L + V);
         float spec = pow(max(dot(up, H), 0.0), 90.0);
-        col += vec3(0.85, 0.92, 1.0) * spec * 0.35;
+        col += vec3(0.85, 0.92, 1.0) * spec * 0.35 * water_f;
     }
 
     // ---- Military fog of war: live vision (1) vs. rumor (0) ----
@@ -929,10 +1099,21 @@ void main() {
     // ---- Live land influence: soft luminous fluid wash ----
     float sumL, m1, m2;
     vec3 pcol;
-    weighted(texture(u_land03, v_uv), texture(u_land47, v_uv), sumL, pcol, m1, m2);
-    if (land_alpha > 0.0 && sumL > 1e-3) {
-        float wash = smoothstep(0.02, 0.75, sumL) * land_alpha;
-        if (water) wash *= 0.45;   // shelf bridging reads as a faint halo
+    vec4 la, lb, sa, sb;
+    if (hi_res) {
+        coast_fields(v_uv, la, lb, sa, sb);
+    } else {
+        la = texture(u_land03, v_uv);
+        lb = texture(u_land47, v_uv);
+        sa = texture(u_sea03, v_uv);
+        sb = texture(u_sea47, v_uv);
+    }
+    weighted(la, lb, sumL, pcol, m1, m2);
+    // 4K: the wash stops crisply at the true coastline; 0.25 deg fallback:
+    // shelf bridging reads as a faint halo.
+    float land_mask = hi_res ? hi_land : (water ? 0.45 : 1.0);
+    if (land_alpha > 0.0 && sumL > 1e-3 && land_mask > 0.0) {
+        float wash = smoothstep(0.02, 0.75, sumL) * land_alpha * land_mask;
         vec3 lit_pol = pcol * (0.50 + 0.55 * light);
         // Iso-contour ripples on the outer slopes reveal the pressure gradient.
         float slope_band = smoothstep(0.04, 0.22, m1) * (1.0 - smoothstep(0.55, 1.05, m1));
@@ -940,23 +1121,25 @@ void main() {
         lit_pol *= 1.0 + 0.16 * (ripple - 0.5) * slope_band;
         col = mix(col, mix(col, lit_pol, 0.82), wash);
         // Core glow.
-        col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * land_alpha;
+        col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * land_alpha * (hi_res ? hi_land : 1.0);
         // Contested marchland shimmer.
         float ratio = m2 / max(m1, 1e-4);
         float contested = smoothstep(0.15, 0.30, m2) * smoothstep(0.45, 0.90, ratio);
         if (contested > 0.0) {
             float shimmer = 0.5 + 0.5 * sin(u_time * 2.6 + dot(up, vec3(173.0, 211.0, 197.0)));
-            col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light), contested * (0.22 + 0.18 * shimmer) * land_alpha);
+            col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light),
+                      contested * (0.22 + 0.18 * shimmer) * land_alpha * (hi_res ? hi_land : 1.0));
         }
     }
 
     // ---- Maritime control sheen ----
-    if (water && sea_alpha > 0.0) {
+    bool sea_px = hi_res ? hi_sea > 0.001 : water;
+    if (sea_px && sea_alpha > 0.0) {
         float sumS, s1, s2;
         vec3 scol;
-        weighted(texture(u_sea03, v_uv), texture(u_sea47, v_uv), sumS, scol, s1, s2);
+        weighted(sa, sb, sumS, scol, s1, s2);
         if (sumS > 1e-3) {
-            float a = smoothstep(0.02, 0.6, sumS) * sea_alpha;
+            float a = smoothstep(0.02, 0.6, sumS) * sea_alpha * hi_sea;
             float flow = 0.5 + 0.5 * sin(u_time * 1.3 + (v_uv.x * 900.0 + v_uv.y * 450.0) + s1 * 4.0);
             float swell = 0.5 + 0.5 * sin(u_time * 0.7 - dot(up, vec3(61.0, 47.0, 53.0)));
             vec3 sheen = scol * (0.75 + 0.25 * flow) + vec3(0.10, 0.14, 0.18) * swell * 0.4;
@@ -972,7 +1155,7 @@ void main() {
         // Slow drifting parchment-mist over land, cool haze over the sea.
         float drift = 0.5 + 0.5 * sin(u_time * 0.21 + dot(up, vec3(23.0, 31.0, 17.0)))
                           * sin(u_time * 0.13 - dot(up, vec3(11.0, 7.0, 29.0)));
-        vec3 fog_tint = water ? vec3(0.34, 0.40, 0.48) : vec3(0.62, 0.60, 0.55);
+        vec3 fog_tint = mix(vec3(0.62, 0.60, 0.55), vec3(0.34, 0.40, 0.48), water_f);
         fog_tint *= 0.62 + 0.38 * light;
         col = mix(col, fog_tint, fog * (0.32 + 0.08 * drift));
         // Soft luminous rim where live sight meets the mist.
@@ -993,11 +1176,12 @@ layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec4 a_color;
 uniform mat4 u_vp;
 uniform vec3 u_eye;
+uniform float u_alpha_mul;
 out vec4 v_color;
 void main() {
     // Fade lines on the limb so they never shimmer against the horizon.
     float facing = dot(normalize(a_pos), normalize(u_eye - a_pos));
-    v_color = vec4(a_color.rgb, a_color.a * smoothstep(0.0, 0.25, facing));
+    v_color = vec4(a_color.rgb, a_color.a * u_alpha_mul * smoothstep(0.0, 0.25, facing));
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }
 "#;

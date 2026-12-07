@@ -86,6 +86,11 @@ pub fn shipyard_days(era: Era) -> f32 {
 
 pub const CITY_MIN_SPACING_KM: f32 = 180.0;
 pub const PORT_MIN_SPACING_KM: f32 = 140.0;
+/// Founding a City / Port picks the best unused real place (`data/places.bin`)
+/// within this radius before falling back to a generated name.
+pub const PLACE_NAME_RADIUS_KM: f32 = 160.0;
+/// A port this close to a City is that City's harbour (`"Paris Harbour"`).
+pub const PORT_CITY_NAME_KM: f32 = 30.0;
 pub const FOUND_CITY_MIN_INFLUENCE: f32 = 0.16;
 pub const BUILD_PORT_MIN_INFLUENCE: f32 = 0.14;
 /// Raise armies / fleets within this distance of a friendly City or Port.
@@ -1366,8 +1371,8 @@ impl Campaign {
         let era = self.era;
         let (lat, lon) = world.nearest_land_near(lat, lon, era, 1).ok_or("Pick a land location")?;
         let name = world
-            .nearest_city(lat, lon, 90.0)
-            .map(|(c, _)| c.name.clone())
+            .nearest_unused_place(lat, lon, PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n))
+            .map(|c| c.name.clone())
             .unwrap_or_else(|| "New Capital".to_string());
         self.add_polity("Your Realm", PALETTE[0], true);
         self.seed_city(world, 0, &name, (lat, lon), true);
@@ -2673,9 +2678,8 @@ impl Campaign {
         let cost = self.can_found_city(world, snapshot, pid, lat, lon)?;
         self.polities[pid].treasury -= cost;
         let name = world
-            .nearest_city(lat, lon, 70.0)
-            .filter(|(c, _)| !self.cities.iter().any(|x| x.name == c.name))
-            .map(|(c, _)| c.name.clone())
+            .nearest_unused_place(lat, lon, PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n))
+            .map(|c| c.name.clone())
             .unwrap_or_else(|| self.generate_name(world, lat, lon));
         let capital = !self.cities.iter().any(|c| c.owner == pid);
         let id = self.next_id();
@@ -2696,18 +2700,33 @@ impl Campaign {
         Ok(id)
     }
 
+    /// A City or Port already carries this name (ports also as `"<name> Harbour"`).
+    fn name_in_use(&self, name: &str) -> bool {
+        self.cities.iter().any(|c| c.name == name)
+            || self
+                .ports
+                .iter()
+                .any(|p| p.name == name || p.name.strip_suffix(" Harbour") == Some(name))
+    }
+
+    /// Last-resort name when every real place within [`PLACE_NAME_RADIUS_KM`]
+    /// is taken: a stem on the nearest real place (`"New Hamburg"`).
     fn generate_name(&mut self, world: &ContinuumWorld, lat: f32, lon: f32) -> String {
         const STEMS: [&str; 12] = [
             "Nova", "Fort", "Port", "Saint", "New", "Castel", "Burg", "Villa", "Mount", "Haven", "March", "Gate",
         ];
+        // Prefer a far-flung real place nobody uses yet, before stems.
+        if let Some(p) = world.nearest_unused_place(lat, lon, 2.0 * PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n)) {
+            return p.name.clone();
+        }
         let base = world
-            .nearest_city(lat, lon, 900.0)
-            .map(|(c, _)| c.name.clone())
+            .nearest_unused_place(lat, lon, 2500.0, |_| false)
+            .map(|c| c.name.clone())
             .unwrap_or_else(|| format!("{:.0}°{:.0}°", lat.to_degrees(), lon.to_degrees()));
         let stem = STEMS[(self.rand() * STEMS.len() as f32) as usize % STEMS.len()];
         let mut name = format!("{stem} {base}");
         let mut k = 2;
-        while self.cities.iter().any(|c| c.name == name) {
+        while self.name_in_use(&name) {
             name = format!("{stem} {base} {k}");
             k += 1;
         }
@@ -2746,13 +2765,30 @@ impl Campaign {
     pub fn build_port(&mut self, world: &ContinuumWorld, snapshot: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
         let (cost, wl, wo) = self.can_build_port(world, snapshot, pid, lat, lon)?;
         self.polities[pid].treasury -= cost;
-        let name = match self.cities.iter().find(|c| great_circle_km(lat, lon, c.lat, c.lon) < 120.0) {
-            Some(c) => format!("{} Harbour", c.name),
-            None => {
+        // A harbour right beside a City takes its name; otherwise the nearest
+        // unused real port town (`"Rotterdam"`, `"Kiel"`), then a nearby City's
+        // harbour, and only then a generated name.
+        let near_city = |km: f32| {
+            self.cities
+                .iter()
+                .filter(|c| great_circle_km(lat, lon, c.lat, c.lon) < km)
+                .min_by(|a, b| {
+                    great_circle_km(lat, lon, a.lat, a.lon).total_cmp(&great_circle_km(lat, lon, b.lat, b.lon))
+                })
+                .map(|c| format!("{} Harbour", c.name))
+                .filter(|n| !self.ports.iter().any(|p| &p.name == n))
+        };
+        let name = near_city(PORT_CITY_NAME_KM)
+            .or_else(|| {
+                world
+                    .nearest_unused_place(lat, lon, PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n))
+                    .map(|p| p.name.clone())
+            })
+            .or_else(|| near_city(120.0))
+            .unwrap_or_else(|| {
                 let n = self.generate_name(world, lat, lon);
                 format!("{n} Harbour")
-            }
-        };
+            });
         let id = self.next_id();
         self.ports.push(Port::new(id, pid, &name, (lat, lon), (wl, wo)));
         self.lanes_dirty = true;
@@ -5031,6 +5067,51 @@ mod tests {
         let fid = c.try_build_fleet(w, &snap, 0, marseille.land_lat, marseille.land_lon).unwrap();
         let f = c.fleet(fid).unwrap();
         assert!(w.is_navigable_water(f.lat, f.lon, c.era));
+    }
+
+    #[test]
+    fn founding_picks_real_local_place_names() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        // A blank slate: the player's first city needs no prior influence.
+        c.cities.clear();
+        c.ports.clear();
+        c.polities[0].treasury = 10_000.0;
+        let snap = FieldSnapshot::new();
+        let found = |c: &mut Campaign, lat: f32, lon: f32| {
+            let (la, lo) = (lat.to_radians(), lon.to_radians());
+            let (la, lo) = w.nearest_land_near(la, lo, c.era, 2).unwrap_or((la, lo));
+            let id = c.found_city(w, &snap, 0, la, lo).expect("found city");
+            // Later foundings are not "fresh": waive the influence check.
+            c.cities.iter_mut().for_each(|x| x.owner = 1);
+            c.cities.iter().find(|x| x.id == id).unwrap().name.clone()
+        };
+        assert_eq!(found(&mut c, 52.37, 4.90), "Amsterdam");
+        assert_eq!(found(&mut c, 45.44, 12.33), "Venice");
+        assert_eq!(found(&mut c, 64.18, -51.72), "Nuuk");
+        assert_eq!(found(&mut c, 64.15, -21.94), "Reykjavík");
+        assert_eq!(found(&mut c, 47.56, -52.71), "St. John's");
+        // With Hamburg taken by a (far-away) city, a neighbouring real town wins.
+        c.cities[0].name = "Hamburg".into();
+        let n = found(&mut c, 53.55, 10.0);
+        assert_ne!(n, "Hamburg");
+        assert!(w.places.iter().any(|p| p.name == n), "{n} is not a real place");
+        for x in &c.cities {
+            assert!(!x.name.starts_with("Gate ") && !x.name.contains('°'), "{}", x.name);
+        }
+
+        // Ports: a real port town, or "<City> Harbour" right beside a City.
+        c.cities.iter_mut().for_each(|x| x.owner = 0);
+        let snap_own = fake_snapshot(&c);
+        let port_at = |c: &mut Campaign, lat: f32, lon: f32| {
+            let (la, lo) = (lat.to_radians(), lon.to_radians());
+            let (la, lo) = w.nearest_land_near(la, lo, c.era, 2).unwrap_or((la, lo));
+            let id = c.build_port(w, &snap_own, 0, la, lo).expect("build port");
+            c.ports.iter().find(|p| p.id == id).unwrap().name.clone()
+        };
+        assert_eq!(port_at(&mut c, 45.43, 12.36), "Venice Harbour");
+        let n = port_at(&mut c, 51.95, 4.10); // Maas mouth, ~60 km from Amsterdam
+        assert!(w.places.iter().any(|p| p.name == n), "port {n} is not a real place");
     }
 
     #[test]

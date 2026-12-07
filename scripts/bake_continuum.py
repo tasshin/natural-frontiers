@@ -27,10 +27,24 @@ Binary layout (little-endian):
     albedo_rgb   u8[N*3]     display colour
 Pixel (x, y) centre: lon = -180 + (x + 0.5) * 360 / W, lat = 90 - (y + 0.5) * 180 / H.
 
+Companion assets (Phase 5a, render-only; the simulation never reads them):
+
+`data/visual_4k.bin` (gitignored, 50,331,664 bytes), same pixel convention:
+    magic  b"NFRV0001"  | width u32 = 4096 | height u32 = 2048
+    albedo_land_rgba  u8[N*4]   RGB 4K relief / bathymetry colour, A anti-aliased
+                                land mask (ne_50m_land minus scalerank <= 4 lakes,
+                                2x supersampled)
+    elev_i16          i16[N]    metres, clamped -11000..=9000, bilinear from ETOPO
+
+`data/places.bin` (tracked, tiny): real place names for city / port founding:
+    magic  b"NFRP0001"  | count u32
+    count x { lat_rad f32 | lon_rad f32 | pop_rank u8 (0..=10) | name_len u8 | name utf8 }
+
 Usage:
-    uv run scripts/bake_continuum.py              # bake + verify
-    uv run scripts/bake_continuum.py --verify     # verify existing file only
-    uv run scripts/bake_continuum.py --no-verify  # bake only
+    uv run scripts/bake_continuum.py                # bake continuum + visual_4k + places, verify
+    uv run scripts/bake_continuum.py --verify       # verify existing files only
+    uv run scripts/bake_continuum.py --no-verify    # bake only
+    uv run scripts/bake_continuum.py --visual-only  # (re)bake visual_4k.bin + places.bin only
     uv run scripts/bake_continuum.py --preview DIR  # also dump debug PNGs
 """
 
@@ -54,6 +68,8 @@ Image.MAX_IMAGE_PIXELS = None
 ROOT = Path(__file__).resolve().parent.parent
 RAW_DIR = ROOT / "data" / "raw"
 OUT_PATH = ROOT / "data" / "continuum.bin"
+VISUAL_PATH = ROOT / "data" / "visual_4k.bin"
+PLACES_PATH = ROOT / "data" / "places.bin"
 
 MAGIC = b"NFRC0001"
 W, H = 1440, 720
@@ -184,9 +200,9 @@ def shape_parts(shp) -> list[np.ndarray]:
     return [pts[idx[i]: idx[i + 1]] for i in range(len(idx) - 1) if idx[i + 1] - idx[i] >= 2]
 
 
-def rasterize_rings_hi(rings: list[np.ndarray]) -> np.ndarray:
-    """Even-odd rasterize polygon rings into an SS x supersampled boolean mask."""
-    hw, hh = W * SS, H * SS
+def rasterize_rings_hi(rings: list[np.ndarray], hw: int = W * SS, hh: int = H * SS) -> np.ndarray:
+    """Even-odd rasterize polygon rings into an `hw x hh` boolean mask (by
+    default the SS x supersampled continuum grid)."""
     hi = np.zeros((hh, hw), dtype=bool)
     for ring in rings:
         if len(ring) < 3:
@@ -864,16 +880,397 @@ def verify(path: Path = OUT_PATH) -> bool:
     return ok_all
 
 
+# --------------------------------------------------------------------------
+# Phase 5a: 4K visual atlas (render-only) & real-world place names
+# --------------------------------------------------------------------------
+
+VISUAL_MAGIC = b"NFRV0001"
+VW, VH = 4096, 2048
+VN = VW * VH
+VSS = 4  # land-mask supersampling (16 coverage levels per 4K texel edge)
+VISUAL_EXPECTED_SIZE = 16 + VN * 6
+
+PLACES_MAGIC = b"NFRP0001"
+PLACE_DEDUPE_KM = 20.0
+
+# Strategic / historic ports and cities that ne_50m_populated_places_simple
+# lacks (it is sparse in Germany, the Low Countries and the Med). Added only
+# when no Natural Earth place lies within PLACE_DEDUPE_KM. (name, lat, lon, pop_rank)
+EXTRA_PLACES: list[tuple[str, float, float, int]] = [
+    ("Cologne", 50.9375, 6.9603, 6), ("Rotterdam", 51.9244, 4.4777, 6), ("Antwerp", 51.2194, 4.4025, 5),
+    ("Bremen", 53.0793, 8.8017, 5), ("Lübeck", 53.8655, 10.6866, 4), ("Kiel", 54.3233, 10.1228, 4),
+    ("Hanover", 52.3759, 9.7320, 5), ("Leipzig", 51.3397, 12.3731, 5), ("Nuremberg", 49.4521, 11.0767, 5),
+    ("Stuttgart", 48.7758, 9.1829, 5), ("Düsseldorf", 51.2277, 6.7735, 5), ("Mainz", 49.9929, 8.2473, 4),
+    ("Aachen", 50.7753, 6.0839, 4), ("Magdeburg", 52.1205, 11.6276, 4), ("Szczecin", 53.4285, 14.5528, 4),
+    ("Wrocław", 51.1079, 17.0385, 5), ("Poznań", 52.4064, 16.9252, 5), ("Klaipėda", 55.7033, 21.1443, 3),
+    ("Riga", 56.9496, 24.1052, 5), ("Tallinn", 59.4370, 24.7536, 4), ("Turku", 60.4518, 22.2666, 3),
+    ("Visby", 57.6348, 18.2948, 2), ("Kalmar", 56.6634, 16.3568, 2), ("Malmö", 55.6050, 13.0038, 4),
+    ("Gothenburg", 57.7089, 11.9746, 5), ("Bergen", 60.3913, 5.3221, 4), ("Trondheim", 63.4305, 10.3951, 3),
+    ("Utrecht", 52.0907, 5.1214, 4), ("Groningen", 53.2194, 6.5665, 3), ("Ghent", 51.0543, 3.7174, 4),
+    ("Bruges", 51.2093, 3.2247, 3), ("Ostend", 51.2154, 2.9286, 2), ("Dunkirk", 51.0343, 2.3768, 3),
+    ("Calais", 50.9513, 1.8587, 3), ("Cherbourg", 49.6337, -1.6222, 3), ("Brest", 48.3904, -4.4861, 4),
+    ("La Rochelle", 46.1603, -1.1511, 3), ("Bayonne", 43.4929, -1.4748, 3), ("Toulon", 43.1242, 5.9280, 4),
+    ("Nice", 43.7102, 7.2620, 4), ("Livorno", 43.5485, 10.3106, 3), ("Pisa", 43.7228, 10.4017, 3),
+    ("Taranto", 40.4644, 17.2470, 3), ("Brindisi", 40.6327, 17.9418, 3), ("Messina", 38.1938, 15.5540, 3),
+    ("Syracuse", 37.0755, 15.2866, 3), ("Corfu", 39.6243, 19.9217, 2), ("Split", 43.5081, 16.4402, 3),
+    ("Dubrovnik", 42.6507, 18.0944, 3), ("Heraklion", 35.3387, 25.1442, 3), ("Rhodes", 36.4341, 28.2176, 2),
+    ("Famagusta", 35.1149, 33.9192, 2), ("Acre", 32.9281, 35.0818, 2), ("Varna", 43.2141, 27.9147, 4),
+    ("Constanța", 44.1598, 28.6348, 4), ("Kherson", 46.6354, 32.6169, 4), ("Kerch", 45.3566, 36.4734, 3),
+    ("Trabzon", 41.0027, 39.7168, 4), ("Sinop", 42.0231, 35.1531, 2), ("Cádiz", 36.5271, -6.2886, 4),
+    ("Cartagena", 37.6257, -0.9966, 3), ("Málaga", 36.7213, -4.4214, 4), ("Porto", 41.1579, -8.6291, 5),
+    ("A Coruña", 43.3623, -8.4115, 3), ("Ceuta", 35.8894, -5.3213, 2), ("Tangier", 35.7595, -5.8340, 4),
+    ("Plymouth", 50.3755, -4.1427, 4), ("Portsmouth", 50.8198, -1.0880, 4), ("Bristol", 51.4545, -2.5879, 5),
+    ("Liverpool", 53.4084, -2.9916, 5), ("Newcastle", 54.9783, -1.6178, 5), ("Aberdeen", 57.1497, -2.0943, 4),
+    ("Cork", 51.8985, -8.4756, 4),
+    # Iberia
+    ("Toledo", 39.8628, -4.0273, 4), ("Salamanca", 40.9701, -5.6635, 4), ("Burgos", 42.3439, -3.6969, 4),
+    ("León", 42.5987, -5.5671, 3), ("Granada", 37.1773, -3.5986, 5), ("Murcia", 37.9922, -1.1307, 4),
+    ("Alicante", 38.3452, -0.4810, 4), ("Badajoz", 38.8794, -6.9707, 3), ("Pamplona", 42.8125, -1.6458, 4),
+    ("Santander", 43.4623, -3.8100, 3), ("Oviedo", 43.3614, -5.8494, 3), ("Segovia", 40.9429, -4.1088, 2),
+    ("Cuenca", 40.0704, -2.1374, 2), ("Albacete", 38.9943, -1.8585, 3), ("Mérida", 38.9161, -6.3437, 2),
+    ("Guadalajara", 40.6328, -3.1669, 2), ("Teruel", 40.3456, -1.1065, 2), ("Soria", 41.7636, -2.4649, 2),
+    ("Logroño", 42.4627, -2.4450, 3), ("Huesca", 42.1401, -0.4089, 2), ("Lleida", 41.6176, 0.6200, 3),
+    ("Tarragona", 41.1189, 1.2445, 3), ("Girona", 41.9794, 2.8214, 3), ("Almería", 36.8340, -2.4637, 3),
+    ("Jaén", 37.7796, -3.7849, 3), ("Cáceres", 39.4753, -6.3724, 2), ("Ciudad Real", 38.9848, -3.9274, 2),
+    ("Zamora", 41.5034, -5.7467, 2), ("Coimbra", 40.2033, -8.4103, 3), ("Braga", 41.5454, -8.4265, 3),
+    ("Évora", 38.5714, -7.9135, 2), ("Faro", 37.0194, -7.9304, 2),
+    # France
+    ("Grenoble", 45.1885, 5.7245, 4), ("Avignon", 43.9493, 4.8055, 3), ("Metz", 49.1193, 6.1757, 4),
+    ("Tours", 47.3941, 0.6848, 4), ("Le Mans", 48.0061, 0.1996, 3), ("Angers", 47.4784, -0.5632, 3),
+    ("Pau", 43.2951, -0.3708, 3), ("Perpignan", 42.6887, 2.8948, 3), ("Troyes", 48.2973, 4.0744, 3),
+    # Italy
+    ("Verona", 45.4384, 10.9916, 4), ("Padua", 45.4064, 11.8768, 4), ("Parma", 44.8015, 10.3279, 3),
+    ("Ravenna", 44.4184, 12.2035, 3), ("Pescara", 42.4618, 14.2161, 3), ("Foggia", 41.4622, 15.5446, 3),
+    ("Salerno", 40.6824, 14.7681, 3), ("Reggio Calabria", 38.1113, 15.6473, 3), ("Brescia", 45.5416, 10.2118, 3),
+    ("Bergamo", 45.6983, 9.6773, 3), ("Siena", 43.3188, 11.3308, 2),
+    # Germany & Central Europe
+    ("Würzburg", 49.7913, 9.9534, 3), ("Augsburg", 48.3705, 10.8978, 4), ("Regensburg", 49.0134, 12.1016, 3),
+    ("Kassel", 51.3127, 9.4797, 3), ("Erfurt", 50.9848, 11.0299, 3), ("Münster", 51.9607, 7.6261, 4),
+    ("Brunswick", 52.2689, 10.5268, 3), ("Rostock", 54.0924, 12.0991, 3), ("Freiburg", 47.9990, 7.8421, 3),
+    ("Karlsruhe", 49.0069, 8.4037, 3), ("Mannheim", 49.4875, 8.4660, 4), ("Dortmund", 51.5136, 7.4653, 5),
+    ("Essen", 51.4556, 7.0116, 5), ("Graz", 47.0707, 15.4395, 4), ("Linz", 48.3069, 14.2858, 3),
+    ("Salzburg", 47.8095, 13.0550, 3), ("Innsbruck", 47.2692, 11.4041, 3), ("Brno", 49.1951, 16.6068, 4),
+    ("Košice", 48.7164, 21.2611, 3), ("Debrecen", 47.5316, 21.6273, 3), ("Szeged", 46.2530, 20.1414, 3),
+    ("Pécs", 46.0727, 18.2323, 3), ("Cluj", 46.7712, 23.6236, 4), ("Timisoara", 45.7489, 21.2087, 4),
+    ("Lublin", 51.2465, 22.5684, 4), ("Łódź", 51.7592, 19.4560, 5), ("Toruń", 53.0138, 18.5984, 3),
+    ("Białystok", 53.1325, 23.1688, 3), ("Kaunas", 54.8985, 23.9036, 4),
+    # Balkans & Anatolia
+    ("Niš", 43.3209, 21.8958, 3), ("Mostar", 43.3438, 17.8078, 2), ("Zadar", 44.1194, 15.2314, 3),
+    ("Rijeka", 45.3271, 14.4422, 3), ("Plovdiv", 42.1354, 24.7453, 4), ("Edirne", 41.6771, 26.5557, 3),
+    ("Ioannina", 39.6650, 20.8537, 3), ("Patras", 38.2466, 21.7346, 3), ("Larissa", 39.6390, 22.4191, 3),
+    ("Erzurum", 39.9055, 41.2658, 4), ("Sivas", 39.7477, 37.0179, 3), ("Kayseri", 38.7205, 35.4826, 4),
+    ("Antalya", 36.8969, 30.7133, 4), ("Eskisehir", 39.7767, 30.5206, 4),
+    # Britain & Ireland
+    ("York", 53.9600, -1.0873, 3), ("Leeds", 53.8008, -1.5491, 5), ("Norwich", 52.6309, 1.2974, 3),
+    ("Southampton", 50.9097, -1.4044, 4), ("Dover", 51.1279, 1.3134, 2), ("Exeter", 50.7184, -3.5339, 3),
+    ("Inverness", 57.4778, -4.2247, 2), ("Dundee", 56.4620, -2.9707, 3), ("Limerick", 52.6638, -8.6267, 3),
+    ("Galway", 53.2707, -9.0568, 3), ("Waterford", 52.2593, -7.1101, 2), ("Swansea", 51.6214, -3.9436, 3),
+    # Scandinavia & the Baltic
+    ("Uppsala", 59.8586, 17.6389, 3), ("Aarhus", 56.1629, 10.2039, 4), ("Aalborg", 57.0488, 9.9217, 3),
+    ("Odense", 55.4038, 10.4024, 3), ("Stavanger", 58.9700, 5.7331, 3), ("Kristiansand", 58.1599, 8.0182, 2),
+    ("Luleå", 65.5848, 22.1547, 2), ("Umeå", 63.8258, 20.2630, 2), ("Sundsvall", 62.3908, 17.3069, 2),
+    ("Vaasa", 63.0951, 21.6165, 2), ("Oulu", 65.0121, 25.4651, 3), ("Tampere", 61.4978, 23.7610, 3),
+    ("Vyborg", 60.7096, 28.7490, 3),
+    # Russia, Belarus & Ukraine
+    ("Novgorod", 58.5228, 31.2699, 3), ("Tula", 54.1931, 37.6177, 4), ("Kaluga", 54.5293, 36.2754, 3),
+    ("Kursk", 51.7304, 36.1926, 4), ("Oryol", 52.9671, 36.0696, 3), ("Poltava", 49.5883, 34.5514, 3),
+    ("Vinnytsia", 49.2331, 28.4682, 3), ("Chernihiv", 51.4982, 31.2893, 3), ("Mykolaiv", 46.9750, 31.9946, 4),
+    ("Simferopol", 44.9521, 34.1024, 3), ("Taganrog", 47.2362, 38.8969, 3), ("Azov", 47.1078, 39.4165, 2),
+    ("Vitebsk", 55.1904, 30.2049, 3), ("Mogilev", 53.9007, 30.3314, 3), ("Gomel", 52.4345, 30.9754, 4),
+    ("Grodno", 53.6694, 23.8131, 3), ("Brest-Litovsk", 52.0976, 23.7341, 3),
+    # Maghreb
+    ("Bizerte", 37.2744, 9.8739, 3), ("Sousse", 35.8256, 10.6084, 3), ("Annaba", 36.9000, 7.7667, 3),
+    ("Béjaïa", 36.7509, 5.0567, 3), ("Tétouan", 35.5785, -5.3684, 3),
+]
+
+
+def resample_bilinear(src: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Pixel-centre bilinear resample of a full-globe raster (x wraps, y clamps)."""
+    sh, sw = src.shape[:2]
+    fx = (np.arange(out_w) + 0.5) * (sw / out_w) - 0.5
+    fy = np.clip((np.arange(out_h) + 0.5) * (sh / out_h) - 0.5, 0.0, sh - 1.0)
+    x0 = np.floor(fx).astype(np.int64)
+    tx = (fx - x0).astype(np.float32)
+    y0 = np.floor(fy).astype(np.int64)
+    ty = (fy - y0).astype(np.float32)
+    xa, xb = x0 % sw, (x0 + 1) % sw
+    ya, yb = y0, np.minimum(y0 + 1, sh - 1)
+    src = src.astype(np.float32, copy=False)
+    rows = src[:, xa] * (1.0 - tx) + src[:, xb] * tx
+    return rows[ya] * (1.0 - ty)[:, None] + rows[yb] * ty[:, None]
+
+
+def bake_visual(preview_dir: Path | None = None) -> None:
+    """Bake `data/visual_4k.bin` (render-only 4K relief, land mask, elevation)."""
+    t0 = time.perf_counter()
+    etopo_path = RAW_DIR / f"etopo_{ETOPO_W}x{ETOPO_H}.f32"
+    fine = np.fromfile(etopo_path, dtype=np.float32).reshape(ETOPO_H, ETOPO_W)
+    elev4 = resample_bilinear(fine, VW, VH)
+    del fine
+    elev_i16 = np.clip(np.round(elev4), -11000, 9000).astype("<i2")
+    print(f"[visual] ETOPO -> {VW}x{VH} bilinear ({time.perf_counter() - t0:.2f}s)")
+
+    # ---- Anti-aliased land mask: ne_50m_land minus major lakes -------------
+    hw, hh = VW * VSS, VH * VSS
+    land_rings = [r for shp, _ in read_shapes("ne_50m_land") for r in shape_parts(shp)]
+    lake_rings = [
+        r for shp, rec in read_shapes("ne_50m_lakes")
+        if (rec.get("scalerank") if rec.get("scalerank") is not None else 99) <= 4
+        for r in shape_parts(shp)
+    ]
+    hi = rasterize_rings_hi(land_rings, hw, hh)
+    lake_hi = rasterize_rings_hi(lake_rings, hw, hh)
+    hi &= ~lake_hi
+    land_cov = hi.reshape(VH, VSS, VW, VSS).mean(axis=(1, 3), dtype=np.float32)
+    lake_cov = lake_hi.reshape(VH, VSS, VW, VSS).mean(axis=(1, 3), dtype=np.float32)
+    # 2x-supersampled land mask for coast-clean colour sampling.
+    c2 = VSS // 2
+    m2 = hi.reshape(VH * 2, c2, VW * 2, c2).mean(axis=(1, 3), dtype=np.float32) >= 0.5
+    del hi, lake_hi
+    print(f"[visual] land mask {hw}x{hh} -> {VW}x{VH} ({len(land_rings)} land, {len(lake_rings)} lake rings) "
+          f"({time.perf_counter() - t0:.2f}s)")
+
+    # Strategic islands the 50m polygons render thinner than one texel.
+    for is_name, is_lat, is_lon, r_km in [("Malta", 35.90, 14.45, 9.0)]:
+        lat_c = 90.0 - (np.arange(VH) + 0.5) * (180.0 / VH)
+        lon_c = -180.0 + (np.arange(VW) + 0.5) * (360.0 / VW)
+        ys = np.nonzero(np.abs(lat_c - is_lat) < 0.3)[0]
+        xs = np.nonzero(np.abs(lon_c - is_lon) < 0.4)[0]
+        dy = (lat_c[ys, None] - is_lat) * 111.32
+        dx = (lon_c[None, xs] - is_lon) * 111.32 * np.cos(np.radians(is_lat))
+        disc = np.clip((r_km - np.hypot(dx, dy)) / 4.0 + 0.5, 0.0, 1.0).astype(np.float32)
+        before = float(land_cov[ys[:, None], xs[None, :]].max())
+        land_cov[ys[:, None], xs[None, :]] = np.maximum(land_cov[ys[:, None], xs[None, :]], disc)
+        print(f"  [island] {is_name}: peak 4K land coverage {before:.2f} -> "
+              f"{float(land_cov[ys[:, None], xs[None, :]].max()):.2f}")
+
+    # ---- Relief colour from native NE1_50M_SR, land-masked at 2x -----------
+    sr_tifs = sorted((RAW_DIR / "NE1_50M_SR").rglob("*.tif"))
+    sr2 = np.asarray(Image.open(sr_tifs[0]).convert("RGB").resize((VW * 2, VH * 2), Image.Resampling.BOX),
+                     dtype=np.uint8)
+    land_rgb = np.empty((VH, VW, 3), dtype=np.float32)
+    rows = 256
+    for y in range(0, VH, rows):
+        s = sr2[2 * y: 2 * (y + rows)].astype(np.float32) / 255.0
+        m = m2[2 * y: 2 * (y + rows)]
+        hgt = s.shape[0] // 2
+        wsum = m.reshape(hgt, 2, VW, 2).sum(axis=(1, 3)).astype(np.float32)
+        csum = (s * m[..., None]).reshape(hgt, 2, VW, 2, 3).sum(axis=(1, 3))
+        plain = s.reshape(hgt, 2, VW, 2, 3).mean(axis=(1, 3))
+        land_rgb[y: y + hgt] = np.where(wsum[..., None] > 0, csum / np.maximum(wsum, 1.0)[..., None], plain)
+    del sr2, m2
+    gray = land_rgb.mean(axis=-1, keepdims=True)
+    land_rgb = gray + (land_rgb - gray) * 1.3          # same grading as continuum.bin
+    land_rgb = np.clip((land_rgb - 0.5) * 1.12 + 0.49, 0, 1) ** 1.25
+    print(f"[visual] NE1_50M_SR relief sampled ({time.perf_counter() - t0:.2f}s)")
+
+    # ---- Water colour: depth-graded bathymetry, lakes, polar pack ice ------
+    depth = np.maximum(-elev4, 0.0)
+    stops_d = np.array([0.0, 50.0, 200.0, 1000.0, 3000.0, 6000.0])
+    stops_c = np.array([
+        [96, 168, 172], [76, 148, 162], [52, 114, 150],
+        [32, 77, 126], [18, 45, 92], [9, 22, 56],
+    ], dtype=np.float32) / 255.0
+    water_rgb = np.stack([np.interp(depth, stops_d, stops_c[:, c]).astype(np.float32) for c in range(3)], axis=-1)
+    lake_rgb = np.stack([np.interp(np.clip(depth, 0, 400), [0, 400], [c0, c1]).astype(np.float32)
+                         for c0, c1 in ((88 / 255, 40 / 255), (150 / 255, 92 / 255), (168 / 255, 140 / 255))],
+                        axis=-1)
+    lake_f = lake_cov
+    ice_f = None
+    if OUT_PATH.exists():  # harmonise with continuum.bin's landlocked lakes & sea ice
+        wc = load_continuum(OUT_PATH)["water_class"]
+        lake_src = dilate_cheb(wc == WC_LAKE, 1).astype(np.float32)
+        lake_f = np.maximum(lake_f, np.clip(resample_bilinear(lake_src, VW, VH) * 1.6 - 0.3, 0.0, 1.0))
+        is_ocean_like = np.isin(wc, (WC_SHELF, WC_OCEAN, WC_ICE))
+        ice_d = ndimage.distance_transform_edt(wc != WC_ICE)
+        ice_a = np.where(wc == WC_ICE, 0.82, 0.82 * np.exp(-ice_d / 2.5) * is_ocean_like).astype(np.float32)
+        ice_f = resample_bilinear(ice_a, VW, VH)
+    water_rgb = water_rgb * (1.0 - lake_f[..., None]) + lake_rgb * lake_f[..., None]
+    if ice_f is not None:
+        ice_rgb = np.array([214, 226, 234], dtype=np.float32) / 255.0
+        water_rgb = water_rgb * (1.0 - ice_f[..., None]) + ice_rgb * ice_f[..., None]
+    del depth, lake_rgb
+
+    a = land_cov[..., None]
+    rgb = land_rgb * a + water_rgb * (1.0 - a)
+    rgba = np.empty((VH, VW, 4), dtype=np.uint8)
+    rgba[..., :3] = np.round(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    rgba[..., 3] = np.round(np.clip(land_cov, 0.0, 1.0) * 255.0).astype(np.uint8)
+    del rgb, land_rgb, water_rgb
+
+    with open(VISUAL_PATH, "wb") as f:
+        f.write(struct.pack("<8sII", VISUAL_MAGIC, VW, VH))
+        f.write(rgba.tobytes())
+        f.write(elev_i16.tobytes())
+    size = VISUAL_PATH.stat().st_size
+    print(f"[write] {VISUAL_PATH} {size:,} bytes (expected {VISUAL_EXPECTED_SIZE:,}) "
+          f"in {time.perf_counter() - t0:.2f}s")
+    if size != VISUAL_EXPECTED_SIZE:
+        sys.exit("visual_4k size mismatch!")
+    if preview_dir is not None:
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(rgba[..., :3]).save(preview_dir / "visual_4k_albedo.png")
+        Image.fromarray(rgba[..., 3]).save(preview_dir / "visual_4k_mask.png")
+        # Europe close-up crop (lon -12..32, lat 34..60).
+        x0, x1 = int((168 / 360) * VW), int((212 / 360) * VW)
+        y0, y1 = int((30 / 180) * VH), int((56 / 180) * VH)
+        Image.fromarray(rgba[y0:y1, x0:x1, :3]).save(preview_dir / "visual_4k_europe.png")
+        print(f"[preview] wrote 4K PNGs to {preview_dir}")
+
+
+def clean_place_name(name: str, ascii_name: str) -> str:
+    """Prefer the native UTF-8 name when it stays in Latin-1 / Latin Extended-A
+    (glyphs egui's default font covers), else Natural Earth's ASCII name."""
+    def ok(s: str) -> bool:
+        return bool(s) and all(ch.isprintable() and ord(ch) <= 0x17F for ch in s)
+    n = " ".join(str(name or "").split())
+    a = " ".join(str(ascii_name or "").split())
+    return n if ok(n) else a
+
+
+def bake_places() -> list[tuple[str, float, float, int]]:
+    """Bake `data/places.bin` from ne_50m_populated_places_simple (+ EXTRA_PLACES)."""
+    t0 = time.perf_counter()
+    cands = []  # (scalerank, -pop, name, lat, lon, pop_rank)
+    for _, rec in read_shapes("ne_50m_places"):
+        name = clean_place_name(rec.get("name"), rec.get("nameascii"))
+        if not name or len(name.encode("utf-8")) > 255:
+            continue
+        lat, lon = float(rec["latitude"]), float(rec["longitude"])
+        pop = max(float(rec.get("pop_max") or 0.0), 1.0)
+        sr = int(rec.get("scalerank") if rec.get("scalerank") is not None else 10)
+        pr = int(np.clip(round((np.log10(pop) - 3.6) * 3.0), 0, 10))
+        pr = int(np.clip(max(pr, 7 - sr), 0, 10))
+        cands.append((sr, -pop, name, lat, lon, pr))
+    cands.sort()
+    kept: list[tuple[str, float, float, int]] = []
+    kept_xyz = np.zeros((0, 3))
+
+    def xyz(lat: float, lon: float) -> np.ndarray:
+        la, lo = np.radians(lat), np.radians(lon)
+        return np.array([np.cos(la) * np.sin(lo), np.sin(la), np.cos(la) * np.cos(lo)])
+
+    def near_kept(p: np.ndarray, km: float) -> bool:
+        if len(kept_xyz) == 0:
+            return False
+        chord = 2.0 * np.sin(km / 6371.0 / 2.0)
+        return bool((np.linalg.norm(kept_xyz - p, axis=1) < chord).any())
+
+    names: set[str] = set()
+    n_dupe = 0
+    for _, _, name, lat, lon, pr in cands:
+        p = xyz(lat, lon)
+        if near_kept(p, PLACE_DEDUPE_KM) or name in names:
+            n_dupe += 1
+            continue
+        kept.append((name, lat, lon, pr))
+        kept_xyz = np.vstack([kept_xyz, p])
+        names.add(name)
+    n_ne = len(kept)
+    for name, lat, lon, pr in EXTRA_PLACES:
+        p = xyz(lat, lon)
+        if near_kept(p, PLACE_DEDUPE_KM) or name in names:
+            continue
+        kept.append((name, lat, lon, pr))
+        kept_xyz = np.vstack([kept_xyz, p])
+        names.add(name)
+    with open(PLACES_PATH, "wb") as f:
+        f.write(struct.pack("<8sI", PLACES_MAGIC, len(kept)))
+        for name, lat, lon, pr in kept:
+            b = name.encode("utf-8")
+            f.write(struct.pack("<ffBB", np.radians(lat), np.radians(lon), pr, len(b)))
+            f.write(b)
+    print(f"[places] {n_ne} Natural Earth places ({n_dupe} near-duplicates dropped) + "
+          f"{len(kept) - n_ne} curated extras -> {PLACES_PATH} {PLACES_PATH.stat().st_size:,} bytes "
+          f"({time.perf_counter() - t0:.2f}s)")
+    return kept
+
+
+def load_places(path: Path = PLACES_PATH) -> list[tuple[str, float, float, int]]:
+    buf = path.read_bytes()
+    magic, count = struct.unpack_from("<8sI", buf, 0)
+    assert magic == PLACES_MAGIC, f"bad magic {magic!r}"
+    off, out = 12, []
+    for _ in range(count):
+        la, lo, pr, n = struct.unpack_from("<ffBB", buf, off)
+        off += 10
+        out.append((buf[off: off + n].decode("utf-8"), float(np.degrees(la)), float(np.degrees(lo)), pr))
+        off += n
+    assert off == len(buf), f"trailing bytes in places.bin: {off} vs {len(buf)}"
+    return out
+
+
+def verify_visual() -> bool:
+    t0 = time.perf_counter()
+    ok_all = True
+
+    def check(cond: bool, msg: str) -> None:
+        nonlocal ok_all
+        ok_all &= bool(cond)
+        print(f"  [{'PASS' if cond else 'FAIL'}] {msg}")
+
+    print(f"[verify] {VISUAL_PATH}")
+    size = VISUAL_PATH.stat().st_size if VISUAL_PATH.exists() else 0
+    check(size == VISUAL_EXPECTED_SIZE, f"file size {size:,} == {VISUAL_EXPECTED_SIZE:,}")
+    if size == VISUAL_EXPECTED_SIZE:
+        buf = np.memmap(VISUAL_PATH, dtype=np.uint8, mode="r")
+        magic, w, h = struct.unpack("<8sII", bytes(buf[:16]))
+        check(magic == VISUAL_MAGIC and (w, h) == (VW, VH), f"header {magic!r} {w}x{h}")
+        rgba = np.asarray(buf[16: 16 + VN * 4]).reshape(VH, VW, 4)
+        elev = np.frombuffer(buf, dtype="<i2", count=VN, offset=16 + VN * 4).reshape(VH, VW)
+
+        def px(lat: float, lon: float) -> tuple[int, int]:
+            return (int((lon + 180.0) / 360.0 * VW) % VW, int(np.clip((90.0 - lat) / 180.0 * VH, 0, VH - 1)))
+
+        for name, la, lo, lo_a, hi_a in [("Paris", 48.86, 2.35, 201, 255), ("Mid-Atlantic", 30.0, -40.0, 0, 9),
+                                         ("Malta", 35.90, 14.45, 101, 255), ("Moscow", 55.76, 37.62, 201, 255),
+                                         ("Lake Superior", 47.7, -87.5, 0, 60)]:
+            x, y = px(la, lo)
+            a = int(rgba[y, x, 3])
+            check(lo_a <= a <= hi_a, f"{name:14s} land mask {a:3d} in [{lo_a}, {hi_a}]")
+        for name, la, lo, emin in [("Alps (Jungfrau)", 46.54, 7.96, 2000), ("Everest", 27.99, 86.93, 5500)]:
+            x, y = px(la, lo)
+            e = int(elev[max(0, y - 1): y + 2, max(0, x - 1): x + 2].max())
+            check(e > emin, f"{name:14s} elev {e} m > {emin}")
+        x, y = px(11.35, 142.2)
+        e = int(elev[y - 3: y + 4, x - 3: x + 4].min())
+        check(e < -8000, f"Mariana Trench elev {e} m < -8000")
+        partial = int(((rgba[..., 3] > 0) & (rgba[..., 3] < 255)).sum())
+        check(partial > 50_000, f"anti-aliased coast texels: {partial:,}")
+    if PLACES_PATH.exists():
+        places = load_places()
+        check(len(places) > 500, f"places.bin: {len(places)} places ({PLACES_PATH.stat().st_size:,} bytes)")
+        by_name = {p[0]: p for p in places}
+        for name in ("Amsterdam", "Nuuk", "St. John's", "Venice", "Reykjavík", "Hamburg", "Gdańsk", "Cologne",
+                     "Lisbon", "Odessa", "Valletta", "Gibraltar"):
+            check(name in by_name, f"place {name!r} present")
+    else:
+        check(False, f"{PLACES_PATH} missing")
+    print(f"[verify] visual {'ALL CHECKS PASSED' if ok_all else 'SOME CHECKS FAILED'} "
+          f"({time.perf_counter() - t0:.2f}s)")
+    return ok_all
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--verify", action="store_true", help="only verify an existing data/continuum.bin")
+    ap.add_argument("--verify", action="store_true", help="only verify existing baked files")
     ap.add_argument("--no-verify", action="store_true", help="skip post-bake verification")
+    ap.add_argument("--visual-only", action="store_true",
+                    help="only (re)bake data/visual_4k.bin + data/places.bin (continuum.bin untouched)")
     ap.add_argument("--preview", type=Path, default=None, help="write debug PNGs to this directory")
     args = ap.parse_args()
     if not args.verify:
-        bake(args.preview)
+        t0 = time.perf_counter()
+        if not args.visual_only:
+            bake(args.preview)
+        bake_visual(args.preview)
+        bake_places()
+        print(f"[bake] total {time.perf_counter() - t0:.2f}s")
     if args.verify or not args.no_verify:
-        if not verify():
+        ok = verify_visual()
+        if not args.visual_only:
+            ok = verify() and ok
+        if not ok:
             sys.exit(1)
 
 

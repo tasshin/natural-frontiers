@@ -115,8 +115,8 @@ pub const SCOUT_COST: f32 = 20.0;
 pub const SCOUT_MEN_K: f32 = 1.0;
 /// Daily gold upkeep of a scout detachment.
 pub const SCOUT_UPKEEP: f32 = 0.08;
-/// Live sight radius of a scout detachment (km).
-pub const SCOUT_VISION_KM: f32 = 620.0;
+/// Live sight radius of a scout detachment on flat ground (km); boosted on high ground.
+pub const SCOUT_VISION_KM: f32 = 320.0;
 /// Overland speed relative to an army on the same ground.
 pub const SCOUT_SPEED_MULT: f32 = 1.85;
 /// Sea speed relative to an embarked army convoy (fast dispatch boats).
@@ -133,12 +133,12 @@ pub const SCOUT_CATCH_ARMY_KM: f32 = 95.0;
 pub const SCOUT_CATCH_FLEET_KM: f32 = 130.0;
 /// Enemy scouts skirmish within this distance.
 pub const SCOUT_CATCH_SCOUT_KM: f32 = 75.0;
-/// Live sight radii (km) of the player's assets.
-pub const CITY_VISION_KM: f32 = 360.0;
-pub const PORT_VISION_KM: f32 = 380.0;
-pub const ARMY_VISION_KM: f32 = 340.0;
-pub const FLEET_VISION_KM: f32 = 520.0;
-pub const LANE_VISION_KM: f32 = 180.0;
+/// Live sight radii (km) of the player's assets on flat ground.
+pub const CITY_VISION_KM: f32 = 280.0;
+pub const PORT_VISION_KM: f32 = 300.0;
+pub const ARMY_VISION_KM: f32 = 240.0;
+pub const FLEET_VISION_KM: f32 = 380.0;
+pub const LANE_VISION_KM: f32 = 140.0;
 /// Shipping lanes above this throughput carry merchant eyes.
 pub const LANE_VISION_MIN_THROUGHPUT: f32 = 0.15;
 /// `vision_at >= VISIBLE_LEVEL` counts as live sight.
@@ -891,6 +891,13 @@ pub struct Campaign {
     /// Derived from the world raster: rebuilt by [`Campaign::restore_after_load`].
     #[serde(skip)]
     snap_cells: Vec<SnapCell>,
+    /// Compact 0.25 deg elevation grid (m, clamped >= 0) for ridge line-of-sight.
+    #[serde(skip)]
+    elev_grid: Vec<u16>,
+    #[serde(skip)]
+    elev_w: usize,
+    #[serde(skip)]
+    elev_h: usize,
     /// Pathfinding cache (derived, not saved).
     #[serde(skip)]
     lane_cache: HashMap<(u32, u32), Option<SeaRoute>>,
@@ -1312,6 +1319,9 @@ impl Campaign {
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
             snap_cells: build_snap_cells(world),
+            elev_grid: build_elev_grid(world),
+            elev_w: world.width,
+            elev_h: world.height,
             lane_cache: HashMap::new(),
             last_snapshot_day: None,
             ai_turn_rr: 0,
@@ -1583,6 +1593,9 @@ impl Campaign {
     /// snapshot-cell statistics, lane security samples and pathfinding caches.
     pub fn restore_after_load(&mut self, world: &ContinuumWorld) {
         self.snap_cells = build_snap_cells(world);
+        self.elev_grid = build_elev_grid(world);
+        self.elev_w = world.width;
+        self.elev_h = world.height;
         // Phase 0 saves have no demographic grid: every basin starts healthy.
         if self.manpower_health.len() != SNAP_CELLS {
             self.manpower_health = vec![1.0; SNAP_CELLS];
@@ -1681,7 +1694,7 @@ impl Campaign {
         !self.fog_enabled || self.vision_at(lat, lon) >= VISIBLE_LEVEL
     }
 
-    /// Sight radius (km) of one of the player's units.
+    /// Sight radius (km) of one of the player's units on flat ground.
     pub fn sight_km(target: PursuitTarget) -> f32 {
         match target {
             PursuitTarget::Army(_) => ARMY_VISION_KM,
@@ -1690,26 +1703,113 @@ impl Campaign {
         }
     }
 
-    /// Sight discs `(lat, lon, radius_km)` of `pid`'s cities, ports, units and
-    /// busy shipping lanes.
-    fn sight_discs(&self, pid: usize) -> Vec<(f32, f32, f32)> {
+    /// Exact raster elevation (m, >= 0) at `(lat, lon)` from the cached 0.25 deg grid.
+    fn elev_m_at(&self, lat: f32, lon: f32) -> f32 {
+        if self.elev_w == 0 || self.elev_h == 0 || self.elev_grid.len() != self.elev_w * self.elev_h {
+            return 0.0;
+        }
+        let (u, v) = crate::continuum::latlon_to_uv(lat, lon);
+        let x = ((u * self.elev_w as f32) as usize).min(self.elev_w - 1);
+        let y = ((v * self.elev_h as f32) as usize).min(self.elev_h - 1);
+        self.elev_grid[y * self.elev_w + x] as f32
+    }
+
+    /// Elevation-boosted sight radius (km) from `(lat, lon)` for a given flat-ground `base_r`.
+    /// Standing on highlands/ridges expands the horizon by up to +35% at 2,000 m.
+    pub fn effective_vision_km(&self, lat: f32, lon: f32, base_r: f32) -> f32 {
+        let elev = self.elev_m_at(lat, lon);
+        base_r * (1.0 + 0.35 * (elev / 2000.0).clamp(0.0, 1.0))
+    }
+
+    /// Elevation-boosted sight radius (km) of a specific unit at its current position.
+    pub fn unit_vision_km(&self, target: PursuitTarget, lat: f32, lon: f32) -> f32 {
+        let base = Self::sight_km(target);
+        if matches!(target, PursuitTarget::Fleet(_)) {
+            base
+        } else {
+            self.effective_vision_km(lat, lon, base)
+        }
+    }
+
+    /// Line-of-sight transmittance (`0.0` blocked by a mountain wall .. `1.0` clear)
+    /// between an observer at `(lat1, lon1)` and a target at `(lat2, lon2)`.
+    /// Samples the 0.25 deg (~27 km) elevation grid along 7 intermediate steps.
+    pub fn los_transmittance(&self, lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
+        if self.elev_grid.is_empty() {
+            return 1.0;
+        }
+        let d = great_circle_km(lat1, lon1, lat2, lon2);
+        if d <= 65.0 {
+            return 1.0;
+        }
+        let obs_h = self.elev_m_at(lat1, lon1);
+        let tgt_h = self.elev_m_at(lat2, lon2);
+        let mut dlon = lon2 - lon1;
+        if dlon > std::f32::consts::PI {
+            dlon -= std::f32::consts::TAU;
+        } else if dlon < -std::f32::consts::PI {
+            dlon += std::f32::consts::TAU;
+        }
+        let mut max_obstruction = 0.0f32;
+        for step in 1..=7 {
+            let t = step as f32 / 8.0;
+            let ml = lat1 + (lat2 - lat1) * t;
+            let mo = lon1 + dlon * t;
+            let ridge_h = self.elev_m_at(ml, mo);
+            let los_h = obs_h * (1.0 - t) + tgt_h * t + 220.0;
+            let over = ridge_h - los_h;
+            if over > max_obstruction {
+                max_obstruction = over;
+            }
+        }
+        1.0 - smoothstep(550.0, 1250.0, max_obstruction)
+    }
+
+    /// Distance (km) along `bearing_rad` from `(lat, lon)` where live vision drops
+    /// below `VISIBLE_LEVEL` (used to draw the true mountain-clipped sight contour).
+    pub fn horizon_distance_km(&self, lat: f32, lon: f32, bearing_rad: f32, base_r: f32, high_ground: bool) -> f32 {
+        let max_r = if high_ground {
+            self.effective_vision_km(lat, lon, base_r)
+        } else {
+            base_r
+        };
+        let inner = 0.78 * max_r;
+        let steps = 24;
+        let mut prev_d = 0.0f32;
+        let mut prev_v = 1.0f32;
+        let mut reach = max_r;
+        for s in 1..=steps {
+            let d = max_r * (s as f32 / steps as f32);
+            let (la, lo) = destination_ll(lat, lon, bearing_rad, d);
+            let v = (1.0 - smoothstep(inner, max_r, d)) * self.los_transmittance(lat, lon, la, lo);
+            if v < VISIBLE_LEVEL {
+                let denom = (prev_v - v).max(1e-4);
+                let frac = ((prev_v - VISIBLE_LEVEL) / denom).clamp(0.0, 1.0);
+                reach = prev_d + (d - prev_d) * frac;
+                break;
+            }
+            prev_d = d;
+            prev_v = v;
+        }
+        reach.max(60.0)
+    }
+
+    /// Sight discs `(lat, lon, base_radius_km, high_ground_bonus)` of `pid`'s assets.
+    fn sight_discs(&self, pid: usize) -> Vec<(f32, f32, f32, bool)> {
         let mut d = Vec::new();
-        d.extend(self.cities.iter().filter(|c| c.owner == pid).map(|c| (c.lat, c.lon, CITY_VISION_KM)));
-        d.extend(self.ports.iter().filter(|p| p.owner == pid).map(|p| (p.land_lat, p.land_lon, PORT_VISION_KM)));
-        d.extend(self.armies.iter().filter(|a| a.owner == pid).map(|a| (a.lat, a.lon, ARMY_VISION_KM)));
-        d.extend(self.fleets.iter().filter(|f| f.owner == pid).map(|f| (f.lat, f.lon, FLEET_VISION_KM)));
-        d.extend(self.scouts.iter().filter(|s| s.owner == pid).map(|s| (s.lat, s.lon, SCOUT_VISION_KM)));
+        d.extend(self.cities.iter().filter(|c| c.owner == pid).map(|c| (c.lat, c.lon, CITY_VISION_KM, true)));
+        d.extend(self.ports.iter().filter(|p| p.owner == pid).map(|p| (p.land_lat, p.land_lon, PORT_VISION_KM, false)));
+        d.extend(self.armies.iter().filter(|a| a.owner == pid).map(|a| (a.lat, a.lon, ARMY_VISION_KM, !a.embarked)));
+        d.extend(self.fleets.iter().filter(|f| f.owner == pid).map(|f| (f.lat, f.lon, FLEET_VISION_KM, false)));
+        d.extend(self.scouts.iter().filter(|s| s.owner == pid).map(|s| (s.lat, s.lon, SCOUT_VISION_KM, !s.embarked)));
         for l in self.lanes.iter().filter(|l| l.owner == pid && l.throughput > LANE_VISION_MIN_THROUGHPUT) {
-            // Samples sit ~60 km apart; every second one keeps the 180 km discs overlapping.
-            d.extend(l.samples.iter().step_by(2).map(|&(la, lo)| (la, lo, LANE_VISION_KM)));
+            d.extend(l.samples.iter().step_by(2).map(|&(la, lo)| (la, lo, LANE_VISION_KM, false)));
         }
         d
     }
 
     /// Recompute the player's live vision grid: the snapshot base (own land /
-    /// sea fields) maxed with smooth sight discs (1.0 inside `0.78 r`, fading
-    /// to 0 at `r`). Cheap (~30 discs over a 240x120 grid), so it runs every
-    /// tick and units push back the mist smoothly between readbacks.
+    /// sea fields) maxed with elevation-aware, ridge-shadowed sight discs.
     pub fn refresh_vision(&mut self) {
         if self.vision.len() != SNAP_CELLS {
             self.vision = vec![0.0; SNAP_CELLS];
@@ -1726,7 +1826,8 @@ impl Campaign {
         vis.copy_from_slice(&self.vision_base);
         let row_deg = 180.0 / SNAP_H as f32;
         let col_deg = 360.0 / SNAP_W as f32;
-        for (lat, lon, r) in discs {
+        for (lat, lon, base_r, hg) in discs {
+            let r = if hg { self.effective_vision_km(lat, lon, base_r) } else { base_r };
             let inner = 0.78 * r;
             let dlat_deg = r / 111.2 + row_deg;
             let lat_deg = lat.to_degrees();
@@ -1747,7 +1848,11 @@ impl Campaign {
                     if d >= r {
                         continue;
                     }
-                    let v = 1.0 - smoothstep(inner, r, d);
+                    let falloff = 1.0 - smoothstep(inner, r, d);
+                    if falloff <= vis[i] {
+                        continue;
+                    }
+                    let v = falloff * self.los_transmittance(lat, lon, la, lo);
                     if v > vis[i] {
                         vis[i] = v;
                     }
@@ -4407,10 +4512,10 @@ impl Campaign {
                     !pinned_elsewhere
                 })
                 .min_by(|a, b| great_circle_km(a.1, a.2, tl, to).total_cmp(&great_circle_km(b.1, b.2, tl, to)));
-            if let Some(&(id, _, _, _)) = candidate {
-                // If an enemy army is actively inside our territory near this site, march to intercept them!
+            if let Some(&(id, _, _, cand_men)) = candidate {
+                // Hold the city walls unless we clearly outnumber the invader; otherwise sally out.
                 let (dest_lat, dest_lon) = match enemy_pos {
-                    Some((el, eo)) if great_circle_km(el, eo, tl, to) < 220.0 => (el, eo),
+                    Some((el, eo)) if great_circle_km(el, eo, tl, to) < 200.0 && cand_men > enemy_men * 1.15 => (el, eo),
                     _ => (tl, to),
                 };
                 if self.order_army(world, id, dest_lat, dest_lon).is_ok() {
@@ -4419,14 +4524,22 @@ impl Campaign {
             }
         }
 
-        // 2b. Intercept any enemy army deep inside our own land influence even if > 500 km from a city.
+        // 2b. Intercept any enemy army deep inside our own land influence (never charging into their fortified city).
         if let Some((el, eo, emen)) = self
             .armies
             .iter()
             .filter(|a| {
-                a.owner != pid
-                    && !a.embarked
-                    && snap.sample_land(a.lat, a.lon)[pid.min(MAX_POLITIES - 1)] >= SUPPLIED_LEVEL
+                if a.owner == pid || a.embarked {
+                    return false;
+                }
+                let f = snap.sample_land(a.lat, a.lon);
+                let ours = f[pid.min(MAX_POLITIES - 1)];
+                let theirs = f[a.owner.min(MAX_POLITIES - 1)];
+                let in_own_city = self
+                    .cities
+                    .iter()
+                    .any(|c| c.owner == a.owner && great_circle_km(a.lat, a.lon, c.lat, c.lon) < 115.0);
+                ours >= SUPPLIED_LEVEL && ours > theirs && !in_own_city
             })
             .map(|a| (a.lat, a.lon, a.men_k))
             .max_by(|a, b| a.2.total_cmp(&b.2))
@@ -4439,7 +4552,7 @@ impl Campaign {
             if !already_engaged {
                 if let Some(&(id, ..)) = idle
                     .iter()
-                    .filter(|&&(_, al, ao, men)| men >= emen * 0.55 && great_circle_km(al, ao, el, eo) < 650.0)
+                    .filter(|&&(_, al, ao, men)| men >= emen * 0.85 && great_circle_km(al, ao, el, eo) < 650.0)
                     .min_by(|a, b| great_circle_km(a.1, a.2, el, eo).total_cmp(&great_circle_km(b.1, b.2, el, eo)))
                 {
                     if self.order_army(world, id, el, eo).is_ok() {
@@ -4458,15 +4571,15 @@ impl Campaign {
                     .filter(|&&(_, xl, xo, _)| great_circle_km(al, ao, xl, xo) < 280.0)
                     .map(|x| x.3)
                     .sum();
-                let mut best: Option<(f32, f32, f32)> = None;
+                let mut best: Option<(f32, f32, f32, f32)> = None; // (lat, lon, score, effective_guard_men)
                 let sites = self
                     .cities
                     .iter()
                     .filter(|c| c.owner != pid)
-                    .map(|c| (c.lat, c.lon, c.owner, if c.is_capital { 0.45 } else { 0.0 }))
-                    .chain(self.ports.iter().filter(|p| p.owner != pid).map(|p| (p.land_lat, p.land_lon, p.owner, 0.0)))
+                    .map(|c| (c.lat, c.lon, c.owner, if c.is_capital { 0.55 } else { 0.0 }, 5.0 * c.size))
+                    .chain(self.ports.iter().filter(|p| p.owner != pid).map(|p| (p.land_lat, p.land_lon, p.owner, 0.0, 2.0)))
                     .collect::<Vec<_>>();
-                for (sl, so, owner, cap) in sites {
+                for (sl, so, owner, cap, militia_eq) in sites {
                     let d = great_circle_km(al, ao, sl, so);
                     if d > 950.0 {
                         continue;
@@ -4486,35 +4599,43 @@ impl Campaign {
                     let guard_men: f32 = self
                         .armies
                         .iter()
-                        .filter(|a| a.owner == owner && great_circle_km(a.lat, a.lon, sl, so) < 240.0)
+                        .filter(|a| a.owner == owner && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
                         .map(|a| a.men_k)
                         .sum();
-                    // Allow pushing if our local stacked force can match or outnumber the garrison.
-                    if guard_men > local_friendly * 0.95 {
+                    // Respect real city fortifications and home-ground defense: never throw a lone
+                    // equal-sized army into a fortified garrison!
+                    let def_mult = self.defense_at(world, snap, owner, sl, so).clamp(1.0, 3.0);
+                    let eff_guard = guard_men * def_mult + militia_eq;
+                    if guard_men > 1.0 && (local_friendly < guard_men * 1.55 || local_friendly < eff_guard * 0.85) {
                         continue;
                     }
-                    let guard = guard_men / TARGET_ARMY_LEVY_K;
-                    let score = d / 650.0 + 1.4 * guard + 0.7 * hold + cap - 0.5 * self.rand();
+                    if local_friendly < militia_eq * 1.4 {
+                        continue;
+                    }
+                    let guard_pen = eff_guard / TARGET_ARMY_LEVY_K;
+                    let score = d / 650.0 + 1.35 * guard_pen + 0.7 * hold + cap - 0.45 * self.rand();
                     if best.map_or(true, |b| score < b.2) {
-                        best = Some((sl, so, score));
+                        best = Some((sl, so, score, eff_guard));
                     }
                 }
-                if let Some((sl, so, score)) = best {
-                    if score < 2.8 && self.order_army(world, id, sl, so).is_ok() {
-                        // If heavily guarded, send a second stacked idle army alongside for a coordinated push.
-                        let guard_men: f32 = self
-                            .armies
-                            .iter()
-                            .filter(|a| a.owner != pid && great_circle_km(a.lat, a.lon, sl, so) < 240.0)
-                            .map(|a| a.men_k)
-                            .sum();
-                        if guard_men > st * 0.75 {
-                            if let Some(&(id2, ..)) = idle
+                if let Some((sl, so, score, eff_guard)) = best {
+                    if score < 3.1 && self.order_army(world, id, sl, so).is_ok() {
+                        // Commit additional stacked idle armies together when assaulting a guarded site.
+                        let mut committed = st;
+                        if eff_guard > committed * 0.75 {
+                            let mut helpers: Vec<(u32, f32)> = idle
                                 .iter()
                                 .filter(|&&(oid, xl, xo, men)| oid != id && men >= 12.0 && great_circle_km(al, ao, xl, xo) < 280.0)
-                                .max_by(|a, b| a.3.total_cmp(&b.3))
-                            {
-                                let _ = self.order_army(world, id2, sl, so);
+                                .map(|&(oid, _, _, men)| (oid, men))
+                                .collect();
+                            helpers.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            for (hid, hmen) in helpers.into_iter().take(2) {
+                                if self.order_army(world, hid, sl, so).is_ok() {
+                                    committed += hmen;
+                                    if committed >= eff_guard * 1.15 {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4839,6 +4960,19 @@ fn ordinal(n: u32) -> String {
         _ => "th",
     };
     format!("{n}{suffix}")
+}
+
+fn build_elev_grid(world: &ContinuumWorld) -> Vec<u16> {
+    world.elev_m.iter().map(|&e| e.clamp(0.0, 9000.0).round() as u16).collect()
+}
+
+fn destination_ll(lat: f32, lon: f32, bearing: f32, km: f32) -> (f32, f32) {
+    let ang = km / crate::continuum::EARTH_RADIUS_KM;
+    let (sl, cl) = lat.sin_cos();
+    let (sa, ca) = ang.sin_cos();
+    let la = (sl * ca + cl * sa * bearing.cos()).clamp(-1.0, 1.0).asin();
+    let lo = lon + (bearing.sin() * sa * cl).atan2(ca - sl * la.sin());
+    (la, lo)
 }
 
 fn build_snap_cells(world: &ContinuumWorld) -> Vec<SnapCell> {
@@ -5846,34 +5980,34 @@ mod tests {
             let x = city(&c, far);
             assert!(!c.is_visible_to_player(x.lat, x.lon), "{far} must sit in the fog (vision {})", c.vision_at(x.lat, x.lon));
         }
-        // A scout deep in Russia sees ~620 km around it, no further.
+        // A scout on the flat Russian plain sees ~320 km around it, no further.
         let moscow = city(&c, "Moscow");
         test_scout(&mut c, 0, (moscow.lat, moscow.lon));
         c.refresh_vision();
         assert!(c.is_visible_to_player(moscow.lat, moscow.lon));
-        let near = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 540.0);
-        let beyond = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 760.0);
-        assert!(c.is_visible_to_player(near.0, near.1), "540 km from the scout: {}", c.vision_at(near.0, near.1));
-        assert!(!c.is_visible_to_player(beyond.0, beyond.1), "760 km from the scout: {}", c.vision_at(beyond.0, beyond.1));
-        // An army sees ~340 km.
+        let near = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 240.0);
+        let beyond = destination(moscow.lat, moscow.lon, std::f32::consts::FRAC_PI_2, 430.0);
+        assert!(c.is_visible_to_player(near.0, near.1), "240 km from the scout: {}", c.vision_at(near.0, near.1));
+        assert!(!c.is_visible_to_player(beyond.0, beyond.1), "430 km from the scout: {}", c.vision_at(beyond.0, beyond.1));
+        // An army sees ~240 km on flat ground.
         let kiev = city(&c, "Kiev");
         let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
         c.armies.iter_mut().find(|a| a.id == aid).unwrap().lat = kiev.lat;
         c.armies.iter_mut().find(|a| a.id == aid).unwrap().lon = kiev.lon;
         c.refresh_vision();
-        let a_near = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 240.0);
-        let a_far = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 470.0);
+        let a_near = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 165.0);
+        let a_far = destination(kiev.lat, kiev.lon, std::f32::consts::PI, 350.0);
         assert!(c.is_visible_to_player(a_near.0, a_near.1));
         assert!(!c.is_visible_to_player(a_far.0, a_far.1), "{}", c.vision_at(a_far.0, a_far.1));
-        // A fleet sees ~520 km of open sea.
+        // A fleet sees ~380 km of open sea.
         let (fl, fo) = deg(35.0, 19.0);
         let fid = c.fleets.iter().find(|f| f.owner == 0).unwrap().id;
         let f = c.fleets.iter_mut().find(|f| f.id == fid).unwrap();
         f.lat = fl;
         f.lon = fo;
         c.refresh_vision();
-        let f_near = destination(fl, fo, std::f32::consts::PI, 430.0);
-        let f_far = destination(fl, fo, std::f32::consts::PI, 680.0);
+        let f_near = destination(fl, fo, std::f32::consts::PI, 290.0);
+        let f_far = destination(fl, fo, std::f32::consts::PI, 500.0);
         assert!(c.is_visible_to_player(f_near.0, f_near.1));
         assert!(!c.is_visible_to_player(f_far.0, f_far.1));
         // Fog off: omniscient again.
@@ -6206,5 +6340,62 @@ mod tests {
         }
         let after_men = c.army(raider_id).unwrap().men_k;
         assert!(after_men < start_men - 1.5, "Capital militia should bleed besiegers ({start_men:.1}k -> {after_men:.1}k)");
+    }
+
+    #[test]
+    fn elevation_vision_shadows_across_alps_and_boosts_high_ground() {
+        let w = world();
+        let c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        // High ground in the Swiss Alps boosts sight radius over lowland plains.
+        let (alps_la, alps_lo) = deg(46.5, 8.5);
+        let (paris_la, paris_lo) = deg(48.86, 2.35);
+        let r_alps = c.effective_vision_km(alps_la, alps_lo, SCOUT_VISION_KM);
+        let r_paris = c.effective_vision_km(paris_la, paris_lo, SCOUT_VISION_KM);
+        assert!(r_alps > r_paris + 45.0, "High ground should expand horizon: alps={r_alps:.0} vs paris={r_paris:.0}");
+
+        // Looking from lowlands north of the Alps (Zurich/Basel) across the main crest
+        // into Milan (Po Valley) is strongly shadowed by the Alps, whereas looking across
+        // flat northern plains at the same distance is completely clear.
+        let (north_la, north_lo) = deg(47.8, 8.8);
+        let (milan_la, milan_lo) = deg(45.46, 9.19);
+        let los_alps = c.los_transmittance(north_la, north_lo, milan_la, milan_lo);
+        let (flat_a_la, flat_a_lo) = deg(48.86, 2.35);
+        let (flat_b_la, flat_b_lo) = deg(47.2, 0.7);
+        let los_flat = c.los_transmittance(flat_a_la, flat_a_lo, flat_b_la, flat_b_lo);
+        assert!(los_flat > 0.95, "Flat plains LOS should be clear: {los_flat}");
+        assert!(los_alps < 0.35, "Alpine wall should shadow lowlands behind it: {los_alps}");
+
+        // Standing ON the Alpine ridge sees cleanly down into Milan.
+        let los_from_crest = c.los_transmittance(alps_la, alps_lo, milan_la, milan_lo);
+        assert!(los_from_crest > 0.75, "Ridge vantage should overlook valley below: {los_from_crest}");
+    }
+
+    #[test]
+    fn ai_avoids_suicidal_assault_into_defended_city() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.sim_days = 60.0; // past calm days
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let stras = city(&c, "Strasbourg");
+        // Put 1 French 25k defender inside Strasbourg, and 1 lone Austrian 25k army nearby.
+        c.armies.clear();
+        c.seed_army(w, 0, "Strasbourg Guard", (stras.lat, stras.lon));
+        let att_lat = stras.lat + 0.01;
+        let att_lon = stras.lon + 0.035; // ~160 km east of Strasbourg
+        c.seed_army(w, aus, "Lone Austrian", (att_lat, att_lon));
+        let att_id = c.armies.iter().find(|a| a.owner == aus).unwrap().id;
+        // Remove all other non-Austrian cities except Strasbourg so Strasbourg is the only target.
+        c.cities.retain(|ci| ci.owner == aus || ci.id == stras.id);
+        c.ports.retain(|p| p.owner == aus);
+        let snap = fake_snapshot(&c);
+        c.ai_act(w, &snap, aus);
+        let wp = &c.army(att_id).unwrap().waypoints;
+        let charging_strasbourg = wp
+            .last()
+            .is_some_and(|w| great_circle_km(w.0, w.1, stras.lat, stras.lon) < 120.0);
+        assert!(
+            !charging_strasbourg,
+            "Lone 25k Austrian army should not suicidally charge into a 25k garrison inside Strasbourg"
+        );
     }
 }

@@ -2047,8 +2047,14 @@ impl App {
                 let col = if sc.harried { BAD } else { Color32::WHITE };
                 ui.label(RichText::new(status.join("  •  ")).small().color(col));
                 pursuit_line(ui, c, sc.pursue);
+                let eff_sight = if sc.embarked {
+                    SCOUT_VISION_KM
+                } else {
+                    c.effective_vision_km(sc.lat, sc.lon, SCOUT_VISION_KM)
+                };
+                let hg = if eff_sight > SCOUT_VISION_KM + 15.0 { " (high ground)" } else { "" };
                 ui.label(
-                    RichText::new(format!("Sight {SCOUT_VISION_KM:.0} km  •  Upkeep −{SCOUT_UPKEEP:.2}/day  •  No influence, no captures"))
+                    RichText::new(format!("Sight {eff_sight:.0} km{hg}  •  Upkeep −{SCOUT_UPKEEP:.2}/day  •  No influence, no captures"))
                         .small()
                         .color(TEXT_DIM),
                 );
@@ -2547,16 +2553,34 @@ impl App {
             }
         }
 
-        // Pass 2c: Live sight radius of the selected unit (fog only).
+        // Pass 2c: Terrain-clipped live sight contour of the selected unit (fog only).
         if fog {
             if let Some(unit) = self.selection.unit() {
-                if let Some((owner, lat, lon, _, _)) = c.target_info(unit).filter(|i| i.0 == me) {
-                    let r_km = Campaign::sight_km(unit);
+                if let Some((owner, lat, lon, _, embarked)) = c.target_info(unit).filter(|i| i.0 == me) {
+                    let base_r = Campaign::sight_km(unit);
+                    let hg = !embarked && !matches!(unit, PursuitTarget::Fleet(_));
                     let n = 96;
-                    let pts: Vec<Option<Pos2>> = (0..=n)
+                    let mut radii: Vec<f32> = (0..n)
                         .map(|k| {
                             let b = k as f32 / n as f32 * std::f32::consts::TAU;
-                            let (la, lo) = destination(lat, lon, b, r_km);
+                            c.horizon_distance_km(lat, lon, b, base_r, hg)
+                        })
+                        .collect();
+                    // Two circular 3-point smoothing passes keep ridge shadows legible without radial zig-zags.
+                    for _ in 0..2 {
+                        let prev = radii.clone();
+                        for k in 0..n {
+                            let a = prev[(k + n - 1) % n];
+                            let m = prev[k];
+                            let d = prev[(k + 1) % n];
+                            radii[k] = 0.25 * a + 0.5 * m + 0.25 * d;
+                        }
+                    }
+                    let pts: Vec<Option<Pos2>> = (0..=n)
+                        .map(|k| {
+                            let idx = k % n;
+                            let b = idx as f32 / n as f32 * std::f32::consts::TAU;
+                            let (la, lo) = destination(lat, lon, b, radii[idx]);
                             self.screen(la, lo, rect)
                         })
                         .collect();

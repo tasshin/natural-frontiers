@@ -3734,6 +3734,49 @@ impl Campaign {
         }
     }
 
+    /// Territory-backed land supply for `owner` at `(lat, lon)`.
+    ///
+    /// Armies project their own local influence bubble onto the GPU field; reading
+    /// only `snap.sample_land(lat, lon)` would let an isolated army self-supply
+    /// indefinitely even after losing every city. Beyond `220 km` from any friendly
+    /// City or Port we therefore bound supply by a `200 km` ring outside the army's
+    /// own peak and by distance to the nearest friendly City or Port.
+    pub fn land_supply_at(&self, snap: &FieldSnapshot, owner: usize, lat: f32, lon: f32) -> f32 {
+        let o = owner.min(MAX_POLITIES - 1);
+        let local = snap.sample_land(lat, lon)[o];
+        let d_anchor = self
+            .cities
+            .iter()
+            .filter(|c| c.owner == owner)
+            .map(|c| great_circle_km(lat, lon, c.lat, c.lon))
+            .chain(
+                self.ports
+                    .iter()
+                    .filter(|p| p.owner == owner)
+                    .map(|p| great_circle_km(lat, lon, p.land_lat, p.land_lon)),
+            )
+            .fold(f32::INFINITY, f32::min);
+        if !d_anchor.is_finite() {
+            return 0.0;
+        }
+        if d_anchor <= 220.0 {
+            return local;
+        }
+        // Sample 6 points on a 200 km ring (outside army_source's ~70 km core)
+        // so supply must flow from friendly territory behind the army.
+        let r_rad = 200.0 / crate::continuum::EARTH_RADIUS_KM;
+        let cos_lat = lat.cos().max(0.15);
+        let mut ring_max = 0.0f32;
+        for k in 0..6 {
+            let ang = k as f32 * std::f32::consts::TAU / 6.0;
+            let rlat = (lat + r_rad * ang.sin()).clamp(-1.55, 1.55);
+            let rlon = lon + r_rad * ang.cos() / cos_lat;
+            ring_max = ring_max.max(snap.sample_land(rlat, rlon)[o]);
+        }
+        let anchor_cap = (1.0 - ((d_anchor - 450.0) / 550.0).clamp(0.0, 1.0)).max(0.0);
+        local.min(ring_max * 1.15) * anchor_cap
+    }
+
     fn update_supply(&mut self, snap: &FieldSnapshot, dt: f32) {
         let port_water: Vec<(usize, f32, f32)> = self.ports.iter().map(|p| (p.owner, p.water_lat, p.water_lon)).collect();
         let port_reach = |owner: usize, lat: f32, lon: f32| -> f32 {
@@ -3744,13 +3787,19 @@ impl Campaign {
                 .fold(f32::INFINITY, f32::min);
             (1.0 - d / 1500.0).clamp(0.0, 1.0) * 0.5
         };
-        for a in &mut self.armies {
-            let o = a.owner.min(MAX_POLITIES - 1);
-            let level = if a.embarked {
-                snap.sample_sea(a.lat, a.lon)[o].max(port_reach(a.owner, a.lat, a.lon))
-            } else {
-                snap.sample_land(a.lat, a.lon)[o]
-            };
+        let army_levels: Vec<f32> = self
+            .armies
+            .iter()
+            .map(|a| {
+                let o = a.owner.min(MAX_POLITIES - 1);
+                if a.embarked {
+                    snap.sample_sea(a.lat, a.lon)[o].max(port_reach(a.owner, a.lat, a.lon))
+                } else {
+                    self.land_supply_at(snap, a.owner, a.lat, a.lon)
+                }
+            })
+            .collect();
+        for (a, level) in self.armies.iter_mut().zip(army_levels) {
             a.supply = SupplyStatus::from_level(level);
         }
         for f in &mut self.fleets {
@@ -3841,21 +3890,32 @@ impl Campaign {
         if world.elev_at(lat, lon) > 1000.0 {
             d += 0.25;
         }
-        if self
+        // Size- and capital-scaled city fortification bonus within 115 km.
+        let city_bonus = self
             .cities
             .iter()
-            .any(|c| c.owner == owner && great_circle_km(lat, lon, c.lat, c.lon) < CAPTURE_KM)
-        {
-            d += 0.4;
+            .filter(|c| c.owner == owner)
+            .map(|c| {
+                let dist = great_circle_km(lat, lon, c.lat, c.lon);
+                if dist < 115.0 {
+                    let prox = (1.0 - (dist / 115.0).powi(2)).clamp(0.4, 1.0);
+                    (0.45 + 0.22 * c.size + if c.is_capital { 0.30 } else { 0.0 }) * prox
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0f32, f32::max);
+        if city_bonus > 0.0 {
+            d += city_bonus;
         } else if self
             .ports
             .iter()
-            .any(|p| p.owner == owner && great_circle_km(lat, lon, p.land_lat, p.land_lon) < CAPTURE_KM)
+            .any(|p| p.owner == owner && great_circle_km(lat, lon, p.land_lat, p.land_lon) < 95.0)
         {
-            d += 0.2;
+            d += 0.35;
         }
-        let home = snap.sample_land(lat, lon)[owner.min(MAX_POLITIES - 1)].min(1.0);
-        d * (1.0 + 0.3 * home)
+        let home = self.land_supply_at(snap, owner, lat, lon).min(1.0);
+        d * (1.0 + 0.35 * home)
     }
 
     fn resolve_combat(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, dt: f32, pulse_now: bool) {
@@ -3928,6 +3988,26 @@ impl Campaign {
                 if pulse_now {
                     pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
                 }
+            }
+        }
+
+        // City militia / fortress attrition against armies actively besieging a city.
+        for c in &self.cities {
+            let besiegers: Vec<usize> = self
+                .armies
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !a.embarked && a.owner != c.owner && great_circle_km(c.lat, c.lon, a.lat, a.lon) < CAPTURE_KM)
+                .map(|(idx, _)| idx)
+                .collect();
+            if besiegers.is_empty() {
+                continue;
+            }
+            let garrison_dps = 0.25 + 0.20 * c.size + if c.is_capital { 0.30 } else { 0.0 };
+            let share = garrison_dps * dt / besiegers.len() as f32;
+            for idx in besiegers {
+                army_dmg[idx] += share;
+                army_fight[idx] = true;
             }
         }
 
@@ -6061,5 +6141,70 @@ mod tests {
         c.refresh_vision();
         assert!(c.order_scout_pursue(w, sid, PursuitTarget::Fleet(gb)).unwrap().contains("shadow"));
         assert!(c.scout(sid).unwrap().waypoints.iter().any(|w| w.2), "dispatch boats put to sea");
+    }
+
+    #[test]
+    fn isolated_army_cannot_self_supply() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        // Keep France alive at Paris/Brest, and drop a French army far east near Moscow
+        // with its own local GPU bubble painted at Moscow (no friendly cities nearby).
+        let moscow = city(&c, "Moscow");
+        c.armies.retain(|a| a.owner == 0);
+        let a = c.armies.iter_mut().find(|a| a.owner == 0).unwrap();
+        let aid = a.id;
+        a.lat = moscow.lat;
+        a.lon = moscow.lon;
+        let mut snap = fake_snapshot(&c);
+        // Simulate the army's own GPU power-projection bubble right at Moscow.
+        let (u, v) = crate::continuum::latlon_to_uv(moscow.lat, moscow.lon);
+        let sx = ((u * SNAP_W as f32) as usize).min(SNAP_W - 1);
+        let sy = ((v * SNAP_H as f32) as usize).min(SNAP_H - 1);
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let x = (sx as i32 + dx).rem_euclid(SNAP_W as i32) as usize;
+                let y = (sy as i32 + dy).clamp(0, SNAP_H as i32 - 1) as usize;
+                snap.land[y * SNAP_W + x][0] = 0.9;
+            }
+        }
+        assert!(snap.sample_land(moscow.lat, moscow.lon)[0] > 0.5, "army projects its own local bubble");
+        c.tick(0.5, w, &snap);
+        assert_eq!(c.army(aid).unwrap().supply, SupplyStatus::CutOff, "isolated army must not self-supply");
+    }
+
+    #[test]
+    fn city_defender_beats_equal_attacker_and_militia_bleeds_besiegers() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let paris = city(&c, "Paris");
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        // Set up an exact 25k vs 25k clash at Paris (French capital).
+        c.armies.clear();
+        c.fleets.clear();
+        c.seed_army(w, 0, "Paris Guard", (paris.lat, paris.lon));
+        c.seed_army(w, aus, "Austrian Assault", (paris.lat, paris.lon + 0.008));
+        let snap = fake_snapshot(&c);
+        for _ in 0..80 {
+            c.tick(0.25, w, &snap);
+            if c.armies.len() < 2 {
+                break;
+            }
+        }
+        let def = c.armies.iter().find(|a| a.owner == 0);
+        let att = c.armies.iter().find(|a| a.owner == aus);
+        assert!(att.is_none(), "Equal 25k attacker should be shattered assaulting Paris");
+        let surv = def.expect("Paris defender should survive").men_k;
+        assert!(surv > 12.0, "Paris defender should win decisively (survived with {surv:.1}k)");
+
+        // Even an undefended capital inflicts militia casualties on besiegers.
+        c.armies.clear();
+        c.seed_army(w, aus, "Raider", (paris.lat, paris.lon));
+        let raider_id = c.armies[0].id;
+        let start_men = c.armies[0].men_k;
+        for _ in 0..8 {
+            c.tick(0.25, w, &snap);
+        }
+        let after_men = c.army(raider_id).unwrap().men_k;
+        assert!(after_men < start_men - 1.5, "Capital militia should bleed besiegers ({start_men:.1}k -> {after_men:.1}k)");
     }
 }

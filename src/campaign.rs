@@ -1439,8 +1439,18 @@ impl Campaign {
     /// March (or ship) an army to `(lat, lon)` by the fastest land or amphibious route.
     pub fn order_army(&mut self, world: &ContinuumWorld, army_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
         let a = self.army(army_id).ok_or("No such army")?;
+        // Clicking near any Port (including tiny 1-pixel islands like Malta) snaps
+        // cleanly onto that port's landing pixel so coastal assaults never miss.
+        let (t_lat, t_lon) = self
+            .ports
+            .iter()
+            .map(|p| (p, great_circle_km(target_lat, target_lon, p.land_lat, p.land_lon)))
+            .filter(|&(_, d)| d <= 55.0)
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .map(|(p, _)| (p.land_lat, p.land_lon))
+            .unwrap_or((target_lat, target_lon));
         let ports = self.friendly_ports(a.owner);
-        let route = find_army_route(world, self.era, (a.lat, a.lon), (target_lat, target_lon), &ports)
+        let route = find_army_route(world, self.era, (a.lat, a.lon), (t_lat, t_lon), &ports)
             .ok_or("No route: unreachable overland and no friendly port to embark")?;
         let a = self.armies.iter_mut().find(|a| a.id == army_id).unwrap();
         a.waypoints = route.waypoints;
@@ -2519,5 +2529,42 @@ mod tests {
         let ai_built = c.cities.len() > 26 || c.armies.len() > 11 || c.fleets.len() > 9 || c.ports.len() > 17;
         let moved = c.armies.iter().any(|x| x.owner != 0 && !x.waypoints.is_empty()) || c.log.len() > 3;
         assert!(ai_built || moved, "AI idle");
+    }
+
+    #[test]
+    fn malta_can_be_invaded_and_captured() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let malta = c.ports.iter().find(|p| p.name == "Malta").unwrap().clone();
+        assert!(w.is_land(malta.land_lat, malta.land_lon, c.era), "Malta must sit on a real land pixel");
+
+        // Order a French army (near Marseille) to invade Malta even if clicked slightly offshore.
+        let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        let offshore_lat = malta.land_lat - 0.15_f32.to_radians();
+        let offshore_lon = malta.land_lon + 0.15_f32.to_radians();
+        c.order_army(w, aid, offshore_lat, offshore_lon)
+            .expect("French army should find an amphibious route to Malta");
+        assert!(c.army(aid).unwrap().waypoints.iter().any(|w| w.2), "Route to Malta should include a sea leg");
+
+        // Place the landed army on Malta with clear seas and tick until Malta flips to France.
+        c.fleets.clear();
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.lat = malta.land_lat;
+            a.lon = malta.land_lon;
+            a.embarked = false;
+            a.waypoints.clear();
+        }
+        let snap = fake_snapshot(&c);
+        for _ in 0..30 {
+            c.tick(0.25, w, &snap);
+        }
+        let malta_after = c.ports.iter().find(|p| p.name == "Malta").unwrap();
+        assert_eq!(malta_after.owner, 0, "France should capture Malta");
+
+        // Once Malta belongs to France, the army can embark right back off Malta to Marseille!
+        let marseille = c.ports.iter().find(|p| p.name == "Marseille").unwrap().clone();
+        c.order_army(w, aid, marseille.land_lat, marseille.land_lon)
+            .expect("Army on captured Malta should embark back to mainland");
     }
 }

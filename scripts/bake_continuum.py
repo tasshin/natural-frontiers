@@ -279,6 +279,14 @@ def bake(preview_dir: Path | None = None) -> None:
           f"({time.perf_counter() - t0:.2f}s)")
 
     land = land_poly & ~lake_poly
+    # Preserve key strategic islands smaller than half a 0.25 deg pixel (e.g. Malta)
+    # so armies can actually land on and contest them.
+    for is_name, is_lat, is_lon in [("Malta", 35.90, 14.51)]:
+        ix, iy = latlon_to_px(is_lat, is_lon)
+        if not land[iy, ix]:
+            land[iy, ix] = True
+            elev[iy, ix] = max(float(elev[iy, ix]), 65.0)
+            print(f"  [island] {is_name:14s} preserved as land at ({ix}, {iy})")
     water = ~land
 
     # ---- Carve strategic straits -----------------------------------------

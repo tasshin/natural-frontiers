@@ -47,6 +47,10 @@ pub const TARGET_ARMY_LEVY_K: f32 = 25.0;
 pub const MIN_ARMY_LEVY_K: f32 = 8.0;
 /// Command span of one corps (merging stops here).
 pub const MAX_CORPS_MEN_K: f32 = 45.0;
+/// Minimum army size (k men) required to split into two detachments.
+pub const MIN_SPLIT_ARMY_K: f32 = 8.0;
+/// Minimum size (k men) of either half after splitting an army.
+pub const MIN_SPLIT_HALF_K: f32 = 4.0;
 /// Armies below this dissolve.
 pub const ARMY_DISSOLVE_K: f32 = 1.0;
 /// Sailors of a full-strength (100) squadron.
@@ -511,6 +515,11 @@ pub struct Army {
     /// abstract `strength` instead; see [`Campaign::restore_after_load`].
     #[serde(default = "unset_men_k")]
     pub men_k: f32,
+    /// Commanded establishment (k men) that peacetime reinforcement refills up to.
+    /// Splitting divides establishment proportionally so detachments cannot print
+    /// free corps; merging sums it up to [`MAX_CORPS_MEN_K`].
+    #[serde(default = "default_target_men_k")]
+    pub target_men_k: f32,
     /// Phase 0 `strength` (0..100), read from old saves only.
     #[serde(default, rename = "strength", skip_serializing)]
     legacy_strength: Option<f32>,
@@ -528,10 +537,34 @@ pub struct Army {
     pub pursue: Option<PursuitTarget>,
     #[serde(skip)]
     pub pursue_repath_cd: f32,
+    /// Friendly army id this army is marching to rendezvous and auto-merge into.
+    #[serde(default)]
+    pub merge_into: Option<u32>,
+    #[serde(skip)]
+    pub merge_repath_cd: f32,
 }
 
 fn unset_men_k() -> f32 {
     -1.0
+}
+
+fn default_target_men_k() -> f32 {
+    TARGET_ARMY_LEVY_K
+}
+
+/// Result of [`Campaign::combine_armies`].
+#[derive(Clone, Debug)]
+pub struct CombineOutcome {
+    /// Surviving/rallying army ids (lead first) so the UI can keep them selected.
+    pub survivors: Vec<u32>,
+    /// Number of armies folded immediately into another corps.
+    pub merged_count: usize,
+    /// Number of distant armies ordered to march and auto-merge on arrival.
+    pub rallying_count: usize,
+    /// Name of the lead corps.
+    pub lead_name: String,
+    /// Total men across the immediate surviving lead corps.
+    pub lead_men_k: f32,
 }
 
 fn default_true() -> bool {
@@ -1547,6 +1580,7 @@ impl Campaign {
             lat,
             lon,
             men_k: TARGET_ARMY_LEVY_K,
+            target_men_k: TARGET_ARMY_LEVY_K,
             legacy_strength: None,
             embarked: false,
             waypoints: Vec::new(),
@@ -1556,6 +1590,8 @@ impl Campaign {
             reinforce_k_per_day: 0.0,
             pursue: None,
             pursue_repath_cd: 0.0,
+            merge_into: None,
+            merge_repath_cd: 0.0,
         });
     }
 
@@ -1605,6 +1641,11 @@ impl Campaign {
             if a.men_k < 0.0 {
                 let s = a.legacy_strength.take().unwrap_or(100.0);
                 a.men_k = (TARGET_ARMY_LEVY_K * s / 100.0).clamp(ARMY_DISSOLVE_K + 0.1, MAX_CORPS_MEN_K);
+            }
+            if a.target_men_k <= 0.0 {
+                a.target_men_k = a.men_k.max(TARGET_ARMY_LEVY_K).min(MAX_CORPS_MEN_K);
+            } else {
+                a.target_men_k = a.target_men_k.clamp(ARMY_DISSOLVE_K, MAX_CORPS_MEN_K);
             }
             a.legacy_strength = None;
         }
@@ -2970,6 +3011,7 @@ impl Campaign {
             lat: m.at.0,
             lon: m.at.1,
             men_k: drawn,
+            target_men_k: TARGET_ARMY_LEVY_K,
             legacy_strength: None,
             embarked: false,
             waypoints: Vec::new(),
@@ -2979,6 +3021,8 @@ impl Campaign {
             reinforce_k_per_day: 0.0,
             pursue: None,
             pursue_repath_cd: 0.0,
+            merge_into: None,
+            merge_repath_cd: 0.0,
         });
         let left = (m.basin.available_k - drawn).max(0.0);
         self.push_log(
@@ -3194,19 +3238,33 @@ impl Campaign {
         if a.men_k >= MAX_CORPS_MEN_K - 0.05 {
             return Err(format!("{} is already at full corps strength ({MAX_CORPS_MEN_K:.0}k)", a.name));
         }
-        let (owner, a_name, b_name) = (a.owner, a.name.clone(), b.name.clone());
-        let total = a.men_k + b.men_k;
+        let (owner, a_name, b_name, a_target, b_target, b_men) = (a.owner, a.name.clone(), b.name.clone(), a.target_men_k, b.target_men_k, b.men_k);
+        let total = a.men_k + b_men;
         let kept = total.min(MAX_CORPS_MEN_K);
+        let moved = (kept - a.men_k).max(0.0);
         let rest = total - kept;
+        let move_frac = if b_men > 1e-4 { (moved / b_men).clamp(0.0, 1.0) } else { 1.0 };
+        let moved_target = b_target * move_frac;
+        let new_a_target = (a_target + moved_target).clamp(kept, MAX_CORPS_MEN_K);
+        let new_b_target = (b_target - moved_target).clamp(rest, MAX_CORPS_MEN_K);
         if let Some(x) = self.armies.iter_mut().find(|x| x.id == into) {
             x.men_k = kept;
+            x.target_men_k = new_a_target;
         }
         if rest > ARMY_DISSOLVE_K {
             if let Some(x) = self.armies.iter_mut().find(|x| x.id == other) {
                 x.men_k = rest;
+                x.target_men_k = new_b_target;
+                x.merge_into = None;
             }
         } else {
             self.armies.retain(|x| x.id != other);
+            // Redirect any third army that was rallying to the absorbed `other`.
+            for x in &mut self.armies {
+                if x.merge_into == Some(other) {
+                    x.merge_into = if x.id == into { None } else { Some(into) };
+                }
+            }
         }
         self.polities[owner].merged += 1;
         let pn = self.polity_name(owner).to_string();
@@ -3217,6 +3275,223 @@ impl Campaign {
         };
         self.push_log(Some(owner), txt);
         Ok(kept)
+    }
+
+    /// Preview splitting `id` by `frac` (default `0.5`). Returns `(kept_men_k, detached_men_k)`.
+    pub fn can_split_army(&self, id: u32, frac: f32) -> Result<(f32, f32), String> {
+        let a = self.army(id).ok_or("No such army")?;
+        if a.embarked {
+            return Err("Armies split on land, not at sea".into());
+        }
+        if a.in_combat {
+            return Err("Cannot split an army while in combat".into());
+        }
+        if a.men_k < MIN_SPLIT_ARMY_K - 0.05 {
+            return Err(format!("Need at least {MIN_SPLIT_ARMY_K:.0}k men to split ({} has {})", a.name, fmt_men(a.men_k)));
+        }
+        let detach = (a.men_k * frac).clamp(MIN_SPLIT_HALF_K, (a.men_k - MIN_SPLIT_HALF_K).max(MIN_SPLIT_HALF_K));
+        let keep = a.men_k - detach;
+        Ok((keep, detach))
+    }
+
+    /// Split a land army into two detachments, conserving men and establishment
+    /// (`target_men_k`). The parent keeps its current march/pursuit; the new
+    /// detachment starts holding at the same spot and its id is returned.
+    pub fn split_army(&mut self, id: u32, frac: f32) -> Result<u32, String> {
+        let (keep, detach) = self.can_split_army(id, frac)?;
+        let a = self.army(id).ok_or("No such army")?.clone();
+        let detach_ratio = (detach / a.men_k.max(1e-4)).clamp(0.0, 1.0);
+        let detach_target = (a.target_men_k * detach_ratio).clamp(detach, MAX_CORPS_MEN_K);
+        let keep_target = (a.target_men_k - detach_target).clamp(keep, MAX_CORPS_MEN_K);
+
+        self.polities[a.owner].raised += 1;
+        let n = self.polities[a.owner].raised;
+        let new_id = self.next_id();
+        let new_name = format!("{} Army", ordinal(n));
+
+        if let Some(orig) = self.armies.iter_mut().find(|x| x.id == id) {
+            orig.men_k = keep;
+            orig.target_men_k = keep_target;
+            orig.merge_into = None;
+        }
+        self.armies.push(Army {
+            id: new_id,
+            owner: a.owner,
+            name: new_name.clone(),
+            lat: a.lat,
+            lon: a.lon,
+            men_k: detach,
+            target_men_k: detach_target,
+            legacy_strength: None,
+            embarked: false,
+            waypoints: Vec::new(),
+            supply: a.supply,
+            in_combat: false,
+            landing_penalty_days: a.landing_penalty_days,
+            reinforce_k_per_day: 0.0,
+            pursue: None,
+            pursue_repath_cd: 0.0,
+            merge_into: None,
+            merge_repath_cd: 0.0,
+        });
+        let pn = self.polity_name(a.owner).to_string();
+        self.push_log(
+            Some(a.owner),
+            format!("{pn} splits {} off the {} into the {new_name} ({} remain).", fmt_men(detach), a.name, fmt_men(keep)),
+        );
+        Ok(new_id)
+    }
+
+    /// Combine a group of friendly land armies:
+    /// - Armies already within [`MERGE_RADIUS_KM`] of the lead (largest) corps pack
+    ///   greedily into the fewest corps up to [`MAX_CORPS_MEN_K`] (e.g. `25+25+25 -> 45+30`).
+    /// - Distant selected armies are ordered to march to the lead corps and auto-merge
+    ///   as soon as they arrive within [`MERGE_RADIUS_KM`].
+    pub fn combine_armies(&mut self, world: &ContinuumWorld, ids: &[u32]) -> Result<CombineOutcome, String> {
+        let mut unique: Vec<u32> = Vec::new();
+        for &id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if unique.len() < 2 {
+            return Err("Select at least two armies to combine".into());
+        }
+        let first = self.army(unique[0]).ok_or("No such army")?;
+        let owner = first.owner;
+        let mut land_ids: Vec<u32> = Vec::new();
+        for &id in &unique {
+            let a = self.army(id).ok_or("No such army")?;
+            if a.owner != owner {
+                return Err("Only your own armies can combine".into());
+            }
+            if !a.embarked {
+                land_ids.push(id);
+            }
+        }
+        if land_ids.len() < 2 {
+            return Err("Need at least two armies on land to combine".into());
+        }
+        // Lead army: largest men_k (tie-break: lowest id).
+        land_ids.sort_by(|&x, &y| {
+            let mx = self.army(x).map_or(0.0, |a| a.men_k);
+            let my = self.army(y).map_or(0.0, |a| a.men_k);
+            my.total_cmp(&mx).then_with(|| x.cmp(&y))
+        });
+        let lead_id = land_ids[0];
+        let (lead_lat, lead_lon, lead_name) = {
+            let l = self.army(lead_id).unwrap();
+            (l.lat, l.lon, l.name.clone())
+        };
+
+        let mut nearby: Vec<u32> = vec![lead_id];
+        let mut distant: Vec<u32> = Vec::new();
+        for &id in &land_ids[1..] {
+            let a = self.army(id).unwrap();
+            if great_circle_km(lead_lat, lead_lon, a.lat, a.lon) <= MERGE_RADIUS_KM {
+                nearby.push(id);
+            } else {
+                distant.push(id);
+            }
+        }
+
+        // Pack nearby armies into the fewest corps up to MAX_CORPS_MEN_K:
+        // pull men from the smallest corps into the first corps with room.
+        let mut merged_count = 0usize;
+        let mut dst_i = 0usize;
+        while dst_i + 1 < nearby.len() {
+            let into = nearby[dst_i];
+            let into_men = self.army(into).map_or(MAX_CORPS_MEN_K, |a| a.men_k);
+            if into_men >= MAX_CORPS_MEN_K - 0.05 {
+                dst_i += 1;
+                continue;
+            }
+            let src = *nearby.last().unwrap();
+            if src == into {
+                break;
+            }
+            if self.merge_army(into, src).is_ok() {
+                merged_count += 1;
+                if self.army(src).is_none() {
+                    nearby.pop();
+                } else {
+                    // `into` is now full; advance destination so any remaining corps pack together.
+                    dst_i += 1;
+                }
+            } else {
+                dst_i += 1;
+            }
+        }
+
+        // Choose which surviving nearby corps has room for rallying armies (prefer lead if room).
+        let rally_target = nearby
+            .iter()
+            .copied()
+            .find(|&id| self.army(id).is_some_and(|a| a.men_k < MAX_CORPS_MEN_K - 0.05))
+            .unwrap_or(lead_id);
+        let (t_lat, t_lon, t_name) = self
+            .army(rally_target)
+            .map(|a| (a.lat, a.lon, a.name.clone()))
+            .unwrap_or((lead_lat, lead_lon, lead_name.clone()));
+
+        let mut rallying_count = 0usize;
+        let mut survivors: Vec<u32> = nearby.into_iter().filter(|&id| self.army(id).is_some()).collect();
+        for id in distant {
+            if self.order_army(world, id, t_lat, t_lon).is_ok() {
+                if let Some(a) = self.armies.iter_mut().find(|x| x.id == id) {
+                    a.merge_into = Some(rally_target);
+                    a.merge_repath_cd = PURSUIT_REPATH_DAYS;
+                }
+                rallying_count += 1;
+            }
+            if self.army(id).is_some() {
+                survivors.push(id);
+            }
+        }
+
+        if merged_count == 0 && rallying_count == 0 {
+            return Err(format!("{t_name} and selected armies are already at full corps strength or unreachable"));
+        }
+        let lead_men_k = self.army(rally_target).map_or(0.0, |a| a.men_k);
+        Ok(CombineOutcome {
+            survivors,
+            merged_count,
+            rallying_count,
+            lead_name: t_name,
+            lead_men_k,
+        })
+    }
+
+    /// Halt a unit in place, clearing its march route, pursuit, and any pending rendezvous merge.
+    pub fn halt_unit(&mut self, unit: PursuitTarget) -> bool {
+        match unit {
+            PursuitTarget::Army(id) => {
+                if let Some(a) = self.armies.iter_mut().find(|a| a.id == id) {
+                    let had = !a.waypoints.is_empty() || a.pursue.is_some() || a.merge_into.is_some();
+                    a.waypoints.clear();
+                    a.pursue = None;
+                    a.merge_into = None;
+                    return had;
+                }
+            }
+            PursuitTarget::Fleet(id) => {
+                if let Some(f) = self.fleets.iter_mut().find(|f| f.id == id) {
+                    let had = !f.waypoints.is_empty() || f.pursue.is_some();
+                    f.waypoints.clear();
+                    f.pursue = None;
+                    return had;
+                }
+            }
+            PursuitTarget::Scout(id) => {
+                if let Some(s) = self.scouts.iter_mut().find(|s| s.id == id) {
+                    let had = !s.waypoints.is_empty() || s.pursue.is_some();
+                    s.waypoints.clear();
+                    s.pursue = None;
+                    return had;
+                }
+            }
+        }
+        false
     }
 
     /// March (or ship) an army to `(lat, lon)` by the fastest land or amphibious route.
@@ -3238,6 +3513,7 @@ impl Campaign {
         let a = self.armies.iter_mut().find(|a| a.id == army_id).unwrap();
         a.waypoints = route.waypoints;
         a.pursue = None;
+        a.merge_into = None;
         Ok(())
     }
 
@@ -3520,6 +3796,9 @@ impl Campaign {
                 if let Some(a) = self.armies.iter_mut().find(|a| a.id == id) {
                     a.pursue = quarry;
                     a.pursue_repath_cd = cd;
+                    if quarry.is_some() {
+                        a.merge_into = None;
+                    }
                 }
             }
             PursuitTarget::Fleet(id) => {
@@ -3757,8 +4036,74 @@ impl Campaign {
         }
         self.pulses.retain(|p| p.age < PULSE_DAYS);
         self.refresh_vision();
+        self.update_pending_merges(world, dt);
         self.update_pursuits(world, dt);
         self.update_intel();
+    }
+
+    /// Advance armies marching under a `merge_into` rendezvous order: re-plot if
+    /// the target army moves, and auto-merge as soon as both are on land within
+    /// [`MERGE_RADIUS_KM`].
+    fn update_pending_merges(&mut self, world: &ContinuumWorld, dt: f32) {
+        let pending: Vec<(u32, u32)> = self
+            .armies
+            .iter()
+            .filter_map(|a| a.merge_into.map(|t| (a.id, t)))
+            .collect();
+        for (aid, tid) in pending {
+            let Some(a) = self.army(aid).cloned() else { continue };
+            let Some(t) = self.army(tid).cloned() else {
+                if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                    x.merge_into = None;
+                }
+                continue;
+            };
+            if a.owner != t.owner || aid == tid {
+                if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                    x.merge_into = None;
+                }
+                continue;
+            }
+            if !a.embarked && !t.embarked && great_circle_km(a.lat, a.lon, t.lat, t.lon) <= MERGE_RADIUS_KM {
+                if t.men_k >= MAX_CORPS_MEN_K - 0.05 {
+                    if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                        x.merge_into = None;
+                        x.waypoints.clear();
+                    }
+                    self.push_log(
+                        Some(a.owner),
+                        format!("{} reached {} (already at full {MAX_CORPS_MEN_K:.0}k cap).", a.name, t.name),
+                    );
+                } else {
+                    let _ = self.merge_army(tid, aid);
+                    if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                        x.merge_into = None;
+                        x.waypoints.clear();
+                    }
+                }
+                continue;
+            }
+            let cd = a.merge_repath_cd - dt;
+            if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                x.merge_repath_cd = cd.max(0.0);
+            }
+            if cd <= 0.0 {
+                let end = a.waypoints.last().map(|w| (w.0, w.1));
+                let drifted = end.map_or(true, |(el, eo)| great_circle_km(el, eo, t.lat, t.lon) > PURSUIT_REPATH_KM);
+                if drifted {
+                    if self.order_army(world, aid, t.lat, t.lon).is_ok() {
+                        if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                            x.merge_into = Some(tid);
+                            x.merge_repath_cd = PURSUIT_REPATH_DAYS;
+                        }
+                    } else if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                        x.merge_into = None;
+                    }
+                } else if let Some(x) = self.armies.iter_mut().find(|x| x.id == aid) {
+                    x.merge_repath_cd = PURSUIT_REPATH_DAYS;
+                }
+            }
+        }
     }
 
     fn move_units(&mut self, world: &ContinuumWorld, dt: f32) {
@@ -3921,8 +4266,9 @@ impl Campaign {
             let paid = treasury.get(a.owner).copied().unwrap_or(0.0) > 0.0;
             let lost = match a.supply {
                 SupplyStatus::Supplied(_) => {
-                    if paid && !a.in_combat && !a.embarked && a.men_k < TARGET_ARMY_LEVY_K {
-                        let want = (REINFORCE_K_PER_DAY * dt).min(TARGET_ARMY_LEVY_K - a.men_k);
+                    let cap = a.target_men_k.clamp(ARMY_DISSOLVE_K, MAX_CORPS_MEN_K);
+                    if paid && !a.in_combat && !a.embarked && a.men_k < cap {
+                        let want = (REINFORCE_K_PER_DAY * dt).min(cap - a.men_k);
                         army_drafts.push((k, a.owner, a.lat, a.lon, want));
                     }
                     0.0
@@ -6397,5 +6743,100 @@ mod tests {
             !charging_strasbourg,
             "Lone 25k Austrian army should not suicidally charge into a 25k garrison inside Strasbourg"
         );
+    }
+
+    #[test]
+    fn split_army_conserves_men_and_establishment() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        let paris = city(&c, "Paris");
+        let id = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == id).unwrap();
+            a.lat = paris.lat;
+            a.lon = paris.lon;
+            a.men_k = 25.0;
+            a.target_men_k = 25.0;
+        }
+        let child_id = c.split_army(id, 0.5).unwrap();
+        let parent = c.army(id).unwrap().clone();
+        let child = c.army(child_id).unwrap().clone();
+        assert!((parent.men_k - 12.5).abs() < 1e-3 && (child.men_k - 12.5).abs() < 1e-3);
+        assert!((parent.target_men_k + child.target_men_k - 25.0).abs() < 1e-3);
+
+        // Bruise the child down to 10k and tick: it refills to its 12.5k establishment, never ballooning to 25k.
+        c.armies.iter_mut().find(|a| a.id == child_id).unwrap().men_k = 10.0;
+        for _ in 0..20 {
+            c.tick(1.0, w, &snap);
+        }
+        let after = c.army(child_id).unwrap().men_k;
+        assert!(after > 12.0 && after <= 12.55, "Split detachment should cap at 12.5k establishment, got {after:.2}k");
+
+        // Re-merging restores the 25k corps and 25k establishment.
+        let merged = c.merge_army(id, child_id).unwrap();
+        assert!((merged - 25.0).abs() < 0.2, "Re-merged men {merged:.2}k");
+        assert!(c.army(child_id).is_none());
+        assert!((c.army(id).unwrap().target_men_k - 25.0).abs() < 0.2);
+
+        // Refuses embarked, in-combat, and undersized armies.
+        c.armies.iter_mut().find(|a| a.id == id).unwrap().men_k = 7.0;
+        assert!(c.split_army(id, 0.5).is_err());
+        c.armies.iter_mut().find(|a| a.id == id).unwrap().men_k = 20.0;
+        c.armies.iter_mut().find(|a| a.id == id).unwrap().in_combat = true;
+        assert!(c.split_army(id, 0.5).is_err());
+        c.armies.iter_mut().find(|a| a.id == id).unwrap().in_combat = false;
+        c.armies.iter_mut().find(|a| a.id == id).unwrap().embarked = true;
+        assert!(c.split_army(id, 0.5).is_err());
+    }
+
+    #[test]
+    fn combine_armies_packs_nearby_and_rallies_distant_to_auto_merge() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let paris = city(&c, "Paris");
+        let lyon = city(&c, "Lyon");
+        c.armies.clear();
+        // Three 25k corps at Paris should pack cleanly into 45k + 30k (no tiny 5k leftover).
+        c.seed_army(w, 0, "1st Army", (paris.lat, paris.lon));
+        c.seed_army(w, 0, "2nd Army", (paris.lat, paris.lon));
+        c.seed_army(w, 0, "3rd Army", (paris.lat, paris.lon));
+        let ids: Vec<u32> = c.armies.iter().map(|a| a.id).collect();
+        let out = c.combine_armies(w, &ids).unwrap();
+        assert_eq!(out.survivors.len(), 2, "3x25k should pack into 2 corps");
+        let mut strengths: Vec<f32> = out.survivors.iter().map(|&id| c.army(id).unwrap().men_k).collect();
+        strengths.sort_by(|a, b| b.total_cmp(a));
+        assert!((strengths[0] - MAX_CORPS_MEN_K).abs() < 1e-3 && (strengths[1] - 30.0).abs() < 1e-3, "{strengths:?}");
+
+        // Distant army at Lyon rallying to merge into a 15k corps at Paris auto-merges on arrival.
+        c.armies.clear();
+        c.seed_army(w, 0, "Paris Corps", (paris.lat, paris.lon));
+        c.seed_army(w, 0, "Lyon Corps", (lyon.lat, lyon.lon));
+        let p_id = c.armies[0].id;
+        let l_id = c.armies[1].id;
+        c.armies[0].men_k = 15.0;
+        c.armies[1].men_k = 12.0;
+        let out2 = c.combine_armies(w, &[p_id, l_id]).unwrap();
+        assert_eq!(out2.merged_count, 0);
+        assert_eq!(out2.rallying_count, 1);
+        assert_eq!(c.army(l_id).unwrap().merge_into, Some(p_id));
+        assert!(!c.army(l_id).unwrap().waypoints.is_empty());
+
+        // Halt clears march and pending merge cleanly.
+        assert!(c.halt_unit(PursuitTarget::Army(l_id)));
+        assert!(c.army(l_id).unwrap().merge_into.is_none());
+        assert!(c.army(l_id).unwrap().waypoints.is_empty());
+
+        // Re-issue combine and tick until arrival: Lyon Corps merges automatically into Paris Corps.
+        let _ = c.combine_armies(w, &[p_id, l_id]).unwrap();
+        let snap = fake_snapshot(&c);
+        for _ in 0..25 {
+            c.tick(1.0, w, &snap);
+            if c.army(l_id).is_none() {
+                break;
+            }
+        }
+        assert!(c.army(l_id).is_none(), "Lyon Corps should have auto-merged into Paris Corps upon arrival");
+        assert!(c.army(p_id).unwrap().men_k >= 26.5, "Combined corps men: {:.1}k", c.army(p_id).unwrap().men_k);
     }
 }

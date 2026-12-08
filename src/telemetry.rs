@@ -718,6 +718,8 @@ mod tests {
         for a in camp["armies"].as_array_mut().unwrap() {
             let a = a.as_object_mut().unwrap();
             a.remove("men_k");
+            a.remove("target_men_k");
+            a.remove("merge_into");
             a.insert("strength".into(), serde_json::json!(60.0));
         }
         for p in camp["ports"].as_array_mut().unwrap() {

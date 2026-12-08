@@ -10,8 +10,8 @@ use glam::Vec3;
 use natural_frontiers::campaign::{
     destination, fmt_men, warmup_substeps, Campaign, ContactKind, IntelContact, PursuitTarget, SupplyStatus, TradeTrunk,
     ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K,
-    PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS,
-    TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K,
+    THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -73,27 +73,33 @@ impl Tool {
 
     fn hint(self) -> &'static str {
         match self {
-            Tool::Command => "Left-click selects; right-click orders the selected unit (right-click a visible rival unit to pursue it).",
+            Tool::Command => "Click selects; Shift-click or Shift-drag multi-selects; double-click grabs nearby units. Right-click orders or pursues. [S] split  [M] combine  [H] hold.",
             Tool::FoundCity => "Click fertile land inside your influence (>= 16%), 180 km from other cities.",
             Tool::BuildPort => "Click a coast inside your influence (>= 14%), 140 km from other ports.",
             Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
             Tool::BuildFleet => "Click near your Port (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
-            Tool::RaiseScout => "Click near your City or Port (120 km). 1k fast riders, 620 km sight; no influence, fragile if caught.",
+            Tool::RaiseScout => "Click near your City or Port (120 km). 1k fast riders, 320 km sight (+35% on high ground); no influence, fragile if caught.",
         }
     }
 }
 
 /// Inspector / hotkey unit commands (applied after the UI borrow ends).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum UnitAction {
     DisbandArmy(u32),
     DisbandFleet(u32),
     DisbandScout(u32),
     /// `(into, other)`
     Merge(u32, u32),
+    /// Split one or more friendly land armies in half, selecting the new detachments.
+    SplitArmies(Vec<u32>),
+    /// Combine two or more friendly land armies (packing nearby and rallying distant).
+    CombineArmies(Vec<u32>),
+    /// Halt one or more friendly units in place.
+    HaltUnits(Vec<PursuitTarget>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Selection {
     None,
     Army(u32),
@@ -103,16 +109,49 @@ enum Selection {
     Scout(u32),
     /// A last-seen ghost contact (by entity id).
     Contact(u32),
+    /// Two or more player units selected together.
+    Group(Vec<PursuitTarget>),
 }
 
 impl Selection {
-    /// The unit behind a selection, as a pursuit handle.
-    fn unit(self) -> Option<PursuitTarget> {
-        match self {
+    /// Single unit behind a single-unit selection, as a pursuit handle.
+    fn unit(&self) -> Option<PursuitTarget> {
+        match *self {
             Selection::Army(id) => Some(PursuitTarget::Army(id)),
             Selection::Fleet(id) => Some(PursuitTarget::Fleet(id)),
             Selection::Scout(id) => Some(PursuitTarget::Scout(id)),
             _ => None,
+        }
+    }
+
+    /// All units in the selection (0 for sites/contacts/none, 1 for single unit, N for Group).
+    fn units(&self) -> Vec<PursuitTarget> {
+        match self {
+            Selection::Army(id) => vec![PursuitTarget::Army(*id)],
+            Selection::Fleet(id) => vec![PursuitTarget::Fleet(*id)],
+            Selection::Scout(id) => vec![PursuitTarget::Scout(*id)],
+            Selection::Group(v) => v.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `target` is currently selected (either solo or inside a Group).
+    fn is_unit_selected(&self, target: PursuitTarget) -> bool {
+        match self {
+            Selection::Army(id) => target == PursuitTarget::Army(*id),
+            Selection::Fleet(id) => target == PursuitTarget::Fleet(*id),
+            Selection::Scout(id) => target == PursuitTarget::Scout(*id),
+            Selection::Group(v) => v.contains(&target),
+            _ => false,
+        }
+    }
+
+    /// Whether a single-entity `Selection` marker is currently selected.
+    fn contains_single(&self, s: &Selection) -> bool {
+        if let Some(u) = s.unit() {
+            self.is_unit_selected(u)
+        } else {
+            self == s
         }
     }
 
@@ -122,6 +161,39 @@ impl Selection {
             PursuitTarget::Fleet(id) => Selection::Fleet(id),
             PursuitTarget::Scout(id) => Selection::Scout(id),
         }
+    }
+
+    /// Build a normalized selection from a list of player units (deduplicated).
+    fn from_units(units: impl IntoIterator<Item = PursuitTarget>) -> Selection {
+        let mut out: Vec<PursuitTarget> = Vec::new();
+        for u in units {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        match out.len() {
+            0 => Selection::None,
+            1 => Selection::of_unit(out[0]),
+            _ => Selection::Group(out),
+        }
+    }
+
+    /// Toggle a player unit in/out of the current selection (Shift-click).
+    /// Non-unit or rival selections are replaced by the toggled unit.
+    fn toggle_player_unit(&mut self, unit: PursuitTarget, current_owned: impl Fn(PursuitTarget) -> bool) {
+        let mut cur: Vec<PursuitTarget> = self.units().into_iter().filter(|&u| current_owned(u)).collect();
+        if let Some(pos) = cur.iter().position(|&u| u == unit) {
+            cur.remove(pos);
+        } else {
+            cur.push(unit);
+        }
+        *self = Selection::from_units(cur);
+    }
+
+    /// Remove a single unit from a Group (or clear if solo).
+    fn remove_unit(&mut self, unit: PursuitTarget) {
+        let cur: Vec<PursuitTarget> = self.units().into_iter().filter(|&u| u != unit).collect();
+        *self = Selection::from_units(cur);
     }
 
     /// Inverse of the `Debug` form stored in saves (`"Army(3)"`, `"None"`).
@@ -164,13 +236,19 @@ enum UnitKind {
 
 #[derive(Clone, Copy, Debug)]
 struct UnitBadge {
-    selection: Selection,
+    unit: PursuitTarget,
     owner: usize,
     kind: UnitKind,
     id: u32,
     anchor: Pos2,
     pos: Pos2,
     fanned: bool,
+}
+
+impl UnitBadge {
+    fn selection(&self) -> Selection {
+        Selection::of_unit(self.unit)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -215,6 +293,10 @@ struct App {
     speed: f32,
     tool: Tool,
     selection: Selection,
+    /// Active Shift/Cmd+drag marquee selection rectangle `(start, current)` in screen px.
+    box_select: Option<(Pos2, Pos2)>,
+    /// Last primary click `(time, unit, screen_pos)` for double-click nearby selection.
+    last_click: Option<(Instant, PursuitTarget, Pos2)>,
     overlays: Overlays,
     hover: Option<(f32, f32)>,
     toast: Option<(String, bool, Instant)>,
@@ -338,6 +420,8 @@ impl App {
             speed: 1.0,
             tool: Tool::Command,
             selection: Selection::None,
+            box_select: None,
+            last_click: None,
             overlays: Overlays {
                 sea: true,
                 lanes: true,
@@ -392,6 +476,17 @@ impl App {
                 if let Some(a) = app.campaign.armies.iter().find(|a| a.owner == me) {
                     app.selection = Selection::Army(a.id);
                 }
+            }
+            if std::env::var("NF_SELECT_ARMIES").is_ok() {
+                let me = app.player();
+                let ids: Vec<PursuitTarget> = app
+                    .campaign
+                    .armies
+                    .iter()
+                    .filter(|a| a.owner == me)
+                    .map(|a| PursuitTarget::Army(a.id))
+                    .collect();
+                app.selection = Selection::from_units(ids);
             }
             if let Some((la, lo)) = std::env::var("NF_DEMO_SCOUT").ok().and_then(|v| {
                 let (a, b) = v.split_once(',')?;
@@ -935,7 +1030,7 @@ impl App {
         let me = self.player();
         let mut out = Vec::new();
         for a in &self.campaign.armies {
-            let selected = self.selection == Selection::Army(a.id);
+            let selected = self.selection.is_unit_selected(PursuitTarget::Army(a.id));
             if a.waypoints.is_empty() || !(selected || a.owner == me) {
                 continue;
             }
@@ -955,7 +1050,7 @@ impl App {
             out.push(RibbonPath::new(leg, color, 1.0, leg_sea));
         }
         for f in &self.campaign.fleets {
-            let selected = self.selection == Selection::Fleet(f.id);
+            let selected = self.selection.is_unit_selected(PursuitTarget::Fleet(f.id));
             if f.waypoints.is_empty() || !(selected || f.owner == me) {
                 continue;
             }
@@ -965,7 +1060,7 @@ impl App {
             out.push(RibbonPath::new(pts, [base[0], base[1], base[2], if selected { 1.0 } else { 0.38 }], 1.0, true));
         }
         for s in &self.campaign.scouts {
-            let selected = self.selection == Selection::Scout(s.id);
+            let selected = self.selection.is_unit_selected(PursuitTarget::Scout(s.id));
             if s.waypoints.is_empty() || !(selected || s.owner == me) {
                 continue;
             }
@@ -995,6 +1090,9 @@ impl App {
         let mut deselect = false;
         let mut report = false;
         let mut disband = false;
+        let mut split = false;
+        let mut combine = false;
+        let mut halt = false;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) {
                 self.paused = !self.paused;
@@ -1017,18 +1115,71 @@ impl App {
             }
             deselect = i.key_pressed(egui::Key::Escape);
             disband = i.key_pressed(egui::Key::X);
+            split = i.key_pressed(egui::Key::S);
+            combine = i.key_pressed(egui::Key::M);
+            halt = i.key_pressed(egui::Key::H);
         });
         if disband {
             match self.selection {
                 Selection::Army(id) => self.apply_unit_action(UnitAction::DisbandArmy(id)),
                 Selection::Fleet(id) => self.apply_unit_action(UnitAction::DisbandFleet(id)),
                 Selection::Scout(id) => self.apply_unit_action(UnitAction::DisbandScout(id)),
+                Selection::Group(_) => self.set_toast("Disband one unit at a time (select a single unit first)", false),
                 _ => {}
+            }
+        }
+        if split {
+            let me = self.player();
+            let army_ids: Vec<u32> = self
+                .selection
+                .units()
+                .into_iter()
+                .filter_map(|u| match u {
+                    PursuitTarget::Army(id) if self.campaign.army(id).is_some_and(|a| a.owner == me) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            if !army_ids.is_empty() {
+                self.apply_unit_action(UnitAction::SplitArmies(army_ids));
+            }
+        }
+        if combine {
+            let me = self.player();
+            let army_ids: Vec<u32> = self
+                .selection
+                .units()
+                .into_iter()
+                .filter_map(|u| match u {
+                    PursuitTarget::Army(id) if self.campaign.army(id).is_some_and(|a| a.owner == me) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            if army_ids.len() >= 2 {
+                self.apply_unit_action(UnitAction::CombineArmies(army_ids));
+            } else if let [id] = army_ids.as_slice() {
+                if let Some(&other) = self.campaign.merge_candidates(*id).first() {
+                    self.apply_unit_action(UnitAction::Merge(*id, other));
+                } else {
+                    self.set_toast("No friendly army within 110 km to merge (Shift-select two armies to rally & combine)", false);
+                }
+            }
+        }
+        if halt {
+            let me = self.player();
+            let mine: Vec<PursuitTarget> = self
+                .selection
+                .units()
+                .into_iter()
+                .filter(|&u| self.campaign.target_info(u).is_some_and(|i| i.0 == me))
+                .collect();
+            if !mine.is_empty() {
+                self.apply_unit_action(UnitAction::HaltUnits(mine));
             }
         }
         if deselect {
             self.tool = Tool::Command;
             self.selection = Selection::None;
+            self.box_select = None;
             self.ribbons_dirty = true;
         }
         if report {
@@ -1107,17 +1258,17 @@ impl App {
         let units = c
             .armies
             .iter()
-            .map(|a| (Selection::Army(a.id), UnitKind::Army, a.id, a.owner, a.lat, a.lon))
-            .chain(c.fleets.iter().map(|f| (Selection::Fleet(f.id), UnitKind::Fleet, f.id, f.owner, f.lat, f.lon)))
-            .chain(c.scouts.iter().map(|s| (Selection::Scout(s.id), UnitKind::Scout, s.id, s.owner, s.lat, s.lon)));
+            .map(|a| (PursuitTarget::Army(a.id), UnitKind::Army, a.id, a.owner, a.lat, a.lon))
+            .chain(c.fleets.iter().map(|f| (PursuitTarget::Fleet(f.id), UnitKind::Fleet, f.id, f.owner, f.lat, f.lon)))
+            .chain(c.scouts.iter().map(|s| (PursuitTarget::Scout(s.id), UnitKind::Scout, s.id, s.owner, s.lat, s.lon)));
         let mut badges: Vec<UnitBadge> = Vec::new();
-        for (selection, kind, id, owner, lat, lon) in units {
+        for (unit, kind, id, owner, lat, lon) in units {
             if !seen(owner, lat, lon) {
                 continue;
             }
             if let Some(sp) = self.screen(lat, lon, rect) {
                 badges.push(UnitBadge {
-                    selection,
+                    unit,
                     owner,
                     kind,
                     id,
@@ -1254,7 +1405,7 @@ impl App {
         for b in badges {
             let d = b.pos.distance(pos);
             if d <= PICK_PX {
-                hits.push((d, b.selection));
+                hits.push((d, b.selection()));
             }
         }
         for c in &self.campaign.cities {
@@ -1293,14 +1444,31 @@ impl App {
             return Selection::None;
         }
         if hits.len() > 1 {
-            if let Some(cur) = hits.iter().position(|&(_, s)| s == self.selection) {
-                return hits[(cur + 1) % hits.len()].1;
+            if let Some(cur) = hits.iter().position(|(_, s)| *s == self.selection) {
+                return hits[(cur + 1) % hits.len()].1.clone();
             }
         }
-        hits[0].1
+        hits[0].1.clone()
     }
 
-    fn primary_click(&mut self, pos: Pos2, rect: Rect) {
+    fn finish_box_select(&mut self, box_rect: Rect, badges: &[UnitBadge]) {
+        let me = self.player();
+        let units: Vec<PursuitTarget> = badges
+            .iter()
+            .filter(|b| b.owner == me && (box_rect.contains(b.pos) || box_rect.contains(b.anchor)))
+            .map(|b| b.unit)
+            .collect();
+        self.selection = Selection::from_units(units.clone());
+        self.ribbons_dirty = true;
+        let msg = summarize_unit_counts(&units);
+        let r = Ok(if units.is_empty() { "None".to_string() } else { format!("Selected {msg}") });
+        self.log_action("box_select", self.hover, &r);
+        if !units.is_empty() {
+            self.set_toast(format!("Selected {msg}"), true);
+        }
+    }
+
+    fn primary_click(&mut self, pos: Pos2, rect: Rect, shift: bool) {
         let me = self.player();
         if self.campaign.awaiting_capital {
             if let Some((lat, lon)) = self.hover {
@@ -1321,6 +1489,64 @@ impl App {
             return;
         }
         if self.tool == Tool::Command {
+            let badges = self.layout_units(rect);
+            let hits = self.hits_at(pos, rect, &badges);
+            if shift {
+                // Shift-click toggles a friendly unit in/out of the current selection.
+                if let Some(unit) = hits
+                    .iter()
+                    .filter_map(|(_, s)| s.unit())
+                    .find(|&u| self.campaign.target_info(u).is_some_and(|i| i.0 == me))
+                {
+                    let c = &self.campaign;
+                    self.selection.toggle_player_unit(unit, |u| c.target_info(u).is_some_and(|i| i.0 == me));
+                    self.ribbons_dirty = true;
+                    let r = Ok(format!("{:?}", self.selection));
+                    self.log_action("select", self.hover, &r);
+                    return;
+                }
+            } else {
+                // Double-clicking a friendly unit grabs all nearby friendly units of the same kind on screen.
+                if let Some(unit) = hits
+                    .iter()
+                    .filter_map(|(_, s)| s.unit())
+                    .find(|&u| self.campaign.target_info(u).is_some_and(|i| i.0 == me))
+                {
+                    let now = Instant::now();
+                    let is_dbl = self.last_click.is_some_and(|(t, prev_u, prev_pos)| {
+                        prev_u == unit && now.duration_since(t).as_secs_f32() <= 0.38 && prev_pos.distance(pos) <= 14.0
+                    });
+                    if is_dbl {
+                        self.last_click = None;
+                        if let Some((_, la, lo, _, _)) = self.campaign.target_info(unit) {
+                            let kind = unit_kind_of(unit);
+                            let nearby: Vec<PursuitTarget> = badges
+                                .iter()
+                                .filter(|b| b.owner == me && b.kind == kind)
+                                .filter(|b| {
+                                    self.campaign
+                                        .target_info(b.unit)
+                                        .is_some_and(|(_, ula, ulo, _, _)| great_circle_km(la, lo, ula, ulo) <= 800.0)
+                                })
+                                .map(|b| b.unit)
+                                .collect();
+                            self.selection = Selection::from_units(nearby.clone());
+                            self.ribbons_dirty = true;
+                            let msg = summarize_unit_counts(&nearby);
+                            let r = Ok(format!("Selected {msg}"));
+                            self.log_action("select_nearby", self.hover, &r);
+                            if nearby.len() > 1 {
+                                self.set_toast(format!("Selected {msg} nearby"), true);
+                            }
+                            return;
+                        }
+                    } else {
+                        self.last_click = Some((now, unit, pos));
+                    }
+                } else {
+                    self.last_click = None;
+                }
+            }
             self.selection = self.pick(pos, rect);
             self.ribbons_dirty = true;
             let r = Ok(format!("{:?}", self.selection));
@@ -1379,18 +1605,37 @@ impl App {
     fn secondary_click(&mut self, click_pos: Option<Pos2>, rect: Rect) {
         let Some((lat, lon)) = self.hover else { return };
         let me = self.player();
-        // Right-clicking a visible rival unit with one of ours selected: pursue it.
-        if let (Some(pos), Some(unit)) = (click_pos, self.selection.unit()) {
-            let ours = self.campaign.target_info(unit).is_some_and(|i| i.0 == me);
-            if ours {
-                let badges = self.layout_units(rect);
-                let quarry = self
-                    .hits_at(pos, rect, &badges)
-                    .into_iter()
-                    .filter_map(|(_, sel)| sel.unit())
-                    .find(|t| self.campaign.target_info(*t).is_some_and(|i| i.0 != me));
-                if let Some(target) = quarry {
-                    let r = match (unit, target) {
+        let all_units = self.selection.units();
+        let own_units: Vec<PursuitTarget> = all_units
+            .iter()
+            .copied()
+            .filter(|&u| self.campaign.target_info(u).is_some_and(|i| i.0 == me))
+            .collect();
+        if own_units.is_empty() {
+            let err = if !all_units.is_empty() {
+                "That unit is not yours to command".to_string()
+            } else {
+                "Select one or more of your Armies, Fleets or Scouts first (tool [1])".to_string()
+            };
+            let r: Result<String, String> = Err(err.clone());
+            self.log_action("order", Some((lat, lon)), &r);
+            self.set_toast(err, false);
+            return;
+        }
+        // Right-clicking a visible rival unit with ours selected: all compatible selected units pursue it.
+        if let Some(pos) = click_pos {
+            let badges = self.layout_units(rect);
+            let quarry = self
+                .hits_at(pos, rect, &badges)
+                .into_iter()
+                .filter_map(|(_, sel)| sel.unit())
+                .find(|t| self.campaign.target_info(*t).is_some_and(|i| i.0 != me));
+            if let Some(target) = quarry {
+                let mut ok_units: Vec<PursuitTarget> = Vec::new();
+                let mut first_ok: Option<String> = None;
+                let mut first_err: Option<String> = None;
+                for &unit in &own_units {
+                    let res = match (unit, target) {
                         (PursuitTarget::Fleet(id), _) => self.campaign.order_fleet_pursue(&self.world, id, target),
                         (PursuitTarget::Army(id), PursuitTarget::Army(_) | PursuitTarget::Scout(_)) => {
                             self.campaign.order_army_pursue(&self.world, id, target)
@@ -1398,53 +1643,114 @@ impl App {
                         (PursuitTarget::Army(_), PursuitTarget::Fleet(_)) => Err("Armies cannot chase fleets: select a squadron".to_string()),
                         (PursuitTarget::Scout(id), _) => self.campaign.order_scout_pursue(&self.world, id, target),
                     };
-                    self.log_action("pursue", Some((lat, lon)), &r);
-                    match r {
+                    match res {
                         Ok(m) => {
-                            self.ribbons_dirty = true;
-                            self.set_toast(m, true);
+                            ok_units.push(unit);
+                            if first_ok.is_none() {
+                                first_ok = Some(m);
+                            }
                         }
-                        Err(e) => self.set_toast(e, false),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
                     }
-                    return;
                 }
+                let r = if !ok_units.is_empty() {
+                    if own_units.len() == 1 {
+                        Ok(first_ok.unwrap())
+                    } else {
+                        let qname = self.campaign.target_info(target).map_or("target", |i| i.3);
+                        Ok(format!("{} pursue {qname}", summarize_unit_counts(&ok_units)))
+                    }
+                } else {
+                    Err(first_err.unwrap_or_else(|| "Cannot pursue target".to_string()))
+                };
+                self.log_action("pursue", Some((lat, lon)), &r);
+                match r {
+                    Ok(m) => {
+                        self.ribbons_dirty = true;
+                        self.set_toast(m, true);
+                    }
+                    Err(e) => self.set_toast(e, false),
+                }
+                return;
             }
         }
-        let r = match self.selection {
-            Selection::Army(id) if self.campaign.army(id).is_some_and(|a| a.owner == me) => {
-                let t = Instant::now();
-                self.campaign.order_army(&self.world, id, lat, lon).map(|_| {
-                    let a = self.campaign.army(id).unwrap();
-                    let sea = a.waypoints.iter().any(|w| w.2);
-                    format!(
-                        "{} {} (route {:.0} ms)",
-                        a.name,
-                        if sea { "embarks for an amphibious landing" } else { "marches" },
-                        t.elapsed().as_secs_f32() * 1000.0
-                    )
-                })
-            }
-            Selection::Fleet(id) if self.campaign.fleet(id).is_some_and(|f| f.owner == me) => self
-                .campaign
-                .order_fleet(&self.world, id, lat, lon)
-                .map(|_| format!("{} sets sail", self.campaign.fleet(id).unwrap().name)),
-            Selection::Scout(id) if self.campaign.scout(id).is_some_and(|s| s.owner == me) => {
-                self.campaign.order_scout(&self.world, id, lat, lon).map(|_| {
+        // Single-unit move keeps the exact classic message; group move issues orders to every selected unit.
+        if own_units.len() == 1 {
+            let unit = own_units[0];
+            let r = match unit {
+                PursuitTarget::Army(id) => {
+                    let t = Instant::now();
+                    self.campaign.order_army(&self.world, id, lat, lon).map(|_| {
+                        let a = self.campaign.army(id).unwrap();
+                        let sea = a.waypoints.iter().any(|w| w.2);
+                        format!(
+                            "{} {} (route {:.0} ms)",
+                            a.name,
+                            if sea { "embarks for an amphibious landing" } else { "marches" },
+                            t.elapsed().as_secs_f32() * 1000.0
+                        )
+                    })
+                }
+                PursuitTarget::Fleet(id) => self
+                    .campaign
+                    .order_fleet(&self.world, id, lat, lon)
+                    .map(|_| format!("{} sets sail", self.campaign.fleet(id).unwrap().name)),
+                PursuitTarget::Scout(id) => self.campaign.order_scout(&self.world, id, lat, lon).map(|_| {
                     let s = self.campaign.scout(id).unwrap();
                     let sea = s.waypoints.iter().any(|w| w.2);
                     format!("{} {}", s.name, if sea { "take to the boats" } else { "ride out" })
-                })
+                }),
+            };
+            let action = match unit {
+                PursuitTarget::Army(_) => "order_army",
+                PursuitTarget::Fleet(_) => "order_fleet",
+                PursuitTarget::Scout(_) => "order_scout",
+            };
+            self.log_action(action, Some((lat, lon)), &r);
+            match r {
+                Ok(m) => {
+                    self.ribbons_dirty = true;
+                    self.set_toast(m, true);
+                }
+                Err(e) => self.set_toast(e, false),
             }
-            Selection::Army(_) | Selection::Fleet(_) | Selection::Scout(_) => Err("That unit is not yours to command".into()),
-            _ => Err("Select one of your Armies, Fleets or Scouts first (tool [1])".into()),
+            return;
+        }
+
+        // Multi-unit order.
+        let mut moved: Vec<PursuitTarget> = Vec::new();
+        let mut failed = 0usize;
+        let mut first_err: Option<String> = None;
+        for &unit in &own_units {
+            let res = match unit {
+                PursuitTarget::Army(id) => self.campaign.order_army(&self.world, id, lat, lon),
+                PursuitTarget::Fleet(id) => self.campaign.order_fleet(&self.world, id, lat, lon),
+                PursuitTarget::Scout(id) => self.campaign.order_scout(&self.world, id, lat, lon),
+            };
+            match res {
+                Ok(()) => moved.push(unit),
+                Err(e) => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        let r = if !moved.is_empty() {
+            let mut msg = format!("{} ordered", summarize_unit_counts(&moved));
+            if failed > 0 {
+                msg.push_str(&format!(" ({failed} could not reach)"));
+            }
+            Ok(msg)
+        } else {
+            Err(first_err.unwrap_or_else(|| "No route for selected units".to_string()))
         };
-        let action = match self.selection {
-            Selection::Army(_) => "order_army",
-            Selection::Fleet(_) => "order_fleet",
-            Selection::Scout(_) => "order_scout",
-            _ => "order",
-        };
-        self.log_action(action, Some((lat, lon)), &r);
+        self.log_action("order_group", Some((lat, lon)), &r);
         match r {
             Ok(m) => {
                 self.ribbons_dirty = true;
@@ -1512,6 +1818,75 @@ impl App {
                     _ => Err("No such army".to_string()),
                 };
                 ("merge_army", at, r)
+            }
+            UnitAction::SplitArmies(ref ids) => {
+                let at = ids.first().and_then(|&id| self.campaign.army(id)).map(|a| (a.lat, a.lon));
+                let mut created: Vec<PursuitTarget> = Vec::new();
+                let mut first_msg: Option<String> = None;
+                let mut first_err: Option<String> = None;
+                for &id in ids {
+                    let Some(a) = self.campaign.army(id) else { continue };
+                    if a.owner != me {
+                        continue;
+                    }
+                    let orig_name = a.name.clone();
+                    match self.campaign.split_army(id, 0.5) {
+                        Ok(new_id) => {
+                            created.push(PursuitTarget::Army(new_id));
+                            if first_msg.is_none() {
+                                let child = self.campaign.army(new_id).unwrap();
+                                first_msg = Some(format!(
+                                    "Split {orig_name} > {} ({} men) — new detachment selected",
+                                    child.name,
+                                    fmt_men(child.men_k)
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                let r = if !created.is_empty() {
+                    self.selection = Selection::from_units(created.clone());
+                    if created.len() == 1 {
+                        Ok(first_msg.unwrap())
+                    } else {
+                        Ok(format!("Split {} armies — {} new detachments selected", created.len(), created.len()))
+                    }
+                } else {
+                    Err(first_err.unwrap_or_else(|| "Cannot split selected army".to_string()))
+                };
+                ("split_army", at, r)
+            }
+            UnitAction::CombineArmies(ref ids) => {
+                let at = ids.first().and_then(|&id| self.campaign.army(id)).map(|a| (a.lat, a.lon));
+                let r = self.campaign.combine_armies(&self.world, ids).map(|out| {
+                    self.selection = Selection::from_units(out.survivors.iter().copied().map(PursuitTarget::Army));
+                    match (out.merged_count, out.rallying_count) {
+                        (m, 0) => format!("Combined into {} ({} men, {m} merged)", out.lead_name, fmt_men(out.lead_men_k)),
+                        (0, r) => format!("{r} {} marching to merge into {}", if r == 1 { "army" } else { "armies" }, out.lead_name),
+                        (m, r) => format!("{m} merged into {}; {r} marching to join", out.lead_name),
+                    }
+                });
+                ("combine_armies", at, r)
+            }
+            UnitAction::HaltUnits(ref units) => {
+                let at = units.first().and_then(|&u| self.campaign.target_info(u)).map(|i| (i.1, i.2));
+                let mut halted = 0usize;
+                for &u in units {
+                    if self.campaign.target_info(u).is_some_and(|i| i.0 == me) && self.campaign.halt_unit(u) {
+                        halted += 1;
+                    }
+                }
+                let r = if halted > 0 {
+                    Ok(format!("Halted {halted} {}", if halted == 1 { "unit" } else { "units" }))
+                } else {
+                    Ok("Already holding position".to_string())
+                };
+                ("halt_units", at, r)
             }
         };
         self.log_action(action, at, &r);
@@ -1896,8 +2271,10 @@ impl App {
         let c = &self.campaign;
         let snap = &self.snapshot;
         let mut action: Option<UnitAction> = None;
+        let mut next_selection: Option<Selection> = None;
+        let mut remove_from_group: Option<PursuitTarget> = None;
         let tint = |owner: usize| c32(lighten(c.polities[owner].color, 0.3), 1.0);
-        match self.selection {
+        match self.selection.clone() {
             Selection::Army(id) => {
                 let Some(a) = c.army(id) else { return };
                 ui.label(RichText::new(format!("{} — {}", a.name, c.polity_name(a.owner))).strong().color(tint(a.owner)));
@@ -1924,20 +2301,54 @@ impl App {
                 }
                 ui.label(RichText::new(status.join("  •  ")).small());
                 pursuit_line(ui, c, a.pursue);
+                if let Some(tid) = a.merge_into {
+                    if let Some(t) = c.army(tid) {
+                        ui.label(
+                            RichText::new(format!("Merging with {} ({})", t.name, fmt_men(t.men_k)))
+                                .small()
+                                .color(Color32::from_rgb(130, 225, 220)),
+                        );
+                    }
+                }
+                let cap = a.target_men_k.clamp(1.0, MAX_CORPS_MEN_K);
                 let mut pay = format!("Upkeep −{:.2}/day", a.upkeep() + a.reinforce_k_per_day);
+                if (cap - TARGET_ARMY_LEVY_K).abs() > 0.4 {
+                    pay.push_str(&format!("  •  Cap {}", fmt_men(cap)));
+                }
                 if a.reinforce_k_per_day > 0.0 {
                     pay.push_str(&format!("  •  Drafting {:.2}k/day", a.reinforce_k_per_day));
-                } else if a.men_k < TARGET_ARMY_LEVY_K - 0.05 && matches!(a.supply, SupplyStatus::Supplied(_)) && !a.in_combat && !a.embarked {
+                } else if a.men_k < cap - 0.05 && matches!(a.supply, SupplyStatus::Supplied(_)) && !a.in_combat && !a.embarked {
                     pay.push_str("  •  Basin bled dry: no replacements");
                 }
                 ui.label(RichText::new(pay).small().color(TEXT_DIM));
                 if a.owner == me {
                     ui.label(
-                        RichText::new("Right-click the globe to march (or ship) there; right-click a visible rival army or scouts to pursue.")
+                        RichText::new("Right-click to march or pursue. Shift-click / Shift-drag to select multiple armies.")
                             .small()
                             .color(TEXT_DIM),
                     );
                     ui.horizontal_wrapped(|ui| {
+                        match c.can_split_army(id, 0.5) {
+                            Ok((keep, det)) => {
+                                let label = format!("Split ({} / {})  [S]", fmt_men(keep), fmt_men(det));
+                                if ui
+                                    .button(RichText::new(label).small())
+                                    .on_hover_text("Split into two independent detachments (conserves establishment)")
+                                    .clicked()
+                                {
+                                    action = Some(UnitAction::SplitArmies(vec![id]));
+                                }
+                            }
+                            Err(e) => {
+                                ui.add_enabled(false, egui::Button::new(RichText::new("Split  [S]").small()))
+                                    .on_disabled_hover_text(e);
+                            }
+                        }
+                        if (!a.waypoints.is_empty() || a.pursue.is_some() || a.merge_into.is_some())
+                            && ui.button(RichText::new("Hold  [H]").small()).clicked()
+                        {
+                            action = Some(UnitAction::HaltUnits(vec![PursuitTarget::Army(id)]));
+                        }
                         match c.disband_army_preview(snap, id) {
                             Ok(k) => {
                                 let label = if k > 0.0 {
@@ -1954,10 +2365,11 @@ impl App {
                                     .on_disabled_hover_text(e);
                             }
                         }
-                        for other in c.merge_candidates(id) {
+                        for (idx, other) in c.merge_candidates(id).into_iter().enumerate() {
                             let Some(b) = c.army(other) else { continue };
                             let total = (a.men_k + b.men_k).min(MAX_CORPS_MEN_K);
-                            let label = format!("Merge with {} ({}) > {}", b.name, fmt_men(b.men_k), fmt_men(total));
+                            let key = if idx == 0 { "  [M]" } else { "" };
+                            let label = format!("Merge {} ({}) > {}{key}", b.name, fmt_men(b.men_k), fmt_men(total));
                             let full = a.men_k >= MAX_CORPS_MEN_K - 0.05;
                             let resp = ui.add_enabled(!full, egui::Button::new(RichText::new(label).small()));
                             if resp.clicked() {
@@ -2162,9 +2574,204 @@ impl App {
                     ui.label(RichText::new("Beyond your sight: garrison and sieges unknown.").small().color(TEXT_DIM));
                 }
             }
-            Selection::None => {
-                ui.label(RichText::new("Nothing selected. Click a unit, city or port.").small().color(TEXT_DIM));
+            Selection::Group(units) => {
+                let army_ids: Vec<u32> = units
+                    .iter()
+                    .filter_map(|&u| match u {
+                        PursuitTarget::Army(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                let fleet_ids: Vec<u32> = units
+                    .iter()
+                    .filter_map(|&u| match u {
+                        PursuitTarget::Fleet(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                let scout_ids: Vec<u32> = units
+                    .iter()
+                    .filter_map(|&u| match u {
+                        PursuitTarget::Scout(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                ui.label(
+                    RichText::new(format!("{} — {}", summarize_unit_counts(&units), c.polity_name(me)))
+                        .strong()
+                        .color(tint(me)),
+                );
+                let total_men: f32 = army_ids.iter().filter_map(|&id| c.army(id)).map(|a| a.men_k).sum();
+                let total_upkeep: f32 = army_ids
+                    .iter()
+                    .filter_map(|&id| c.army(id))
+                    .map(|a| a.upkeep() + a.reinforce_k_per_day)
+                    .sum::<f32>()
+                    + fleet_ids.iter().filter_map(|&id| c.fleet(id)).map(|f| f.upkeep()).sum::<f32>()
+                    + scout_ids.len() as f32 * SCOUT_UPKEEP;
+                let mut summary = Vec::new();
+                if !army_ids.is_empty() {
+                    summary.push(format!("{} soldiers", fmt_men(total_men)));
+                }
+                if !fleet_ids.is_empty() {
+                    let avg_str: f32 =
+                        fleet_ids.iter().filter_map(|&id| c.fleet(id)).map(|f| f.strength).sum::<f32>() / fleet_ids.len() as f32;
+                    summary.push(format!("{} fleets ({avg_str:.0}% avg)", fleet_ids.len()));
+                }
+                summary.push(format!("Upkeep −{total_upkeep:.2}/day"));
+                ui.label(RichText::new(summary.join("  •  ")).small().color(TEXT_DIM));
+
+                // Type filter pills when mixed unit types are selected.
+                let kinds_present = usize::from(!army_ids.is_empty()) + usize::from(!fleet_ids.is_empty()) + usize::from(!scout_ids.is_empty());
+                if kinds_present > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Filter:").small().color(TEXT_DIM));
+                        if !army_ids.is_empty() && ui.small_button(format!("Armies ({})", army_ids.len())).clicked() {
+                            next_selection = Some(Selection::from_units(army_ids.iter().copied().map(PursuitTarget::Army)));
+                        }
+                        if !fleet_ids.is_empty() && ui.small_button(format!("Fleets ({})", fleet_ids.len())).clicked() {
+                            next_selection = Some(Selection::from_units(fleet_ids.iter().copied().map(PursuitTarget::Fleet)));
+                        }
+                        if !scout_ids.is_empty() && ui.small_button(format!("Scouts ({})", scout_ids.len())).clicked() {
+                            next_selection = Some(Selection::from_units(scout_ids.iter().copied().map(PursuitTarget::Scout)));
+                        }
+                    });
+                }
+
+                // Group action bar: Combine [M], Split [S], Hold [H].
+                ui.horizontal_wrapped(|ui| {
+                    let land_armies: Vec<&natural_frontiers::campaign::Army> = army_ids
+                        .iter()
+                        .filter_map(|&id| c.army(id))
+                        .filter(|a| !a.embarked)
+                        .collect();
+                    if land_armies.len() >= 2 {
+                        let lead = land_armies
+                            .iter()
+                            .copied()
+                            .max_by(|a, b| a.men_k.total_cmp(&b.men_k).then_with(|| b.id.cmp(&a.id)))
+                            .unwrap();
+                        let all_near = land_armies
+                            .iter()
+                            .all(|a| great_circle_km(lead.lat, lead.lon, a.lat, a.lon) <= MERGE_RADIUS_KM);
+                        let target_corps = (total_men / MAX_CORPS_MEN_K).ceil().max(1.0) as usize;
+                        let label = if all_near {
+                            format!("Combine (> {target_corps} corps)  [M]")
+                        } else {
+                            "Rally & Combine  [M]".to_string()
+                        };
+                        let tip = if all_near {
+                            format!("Pack selected armies into as few corps as possible (up to {MAX_CORPS_MEN_K:.0}k each)")
+                        } else {
+                            format!("Merge nearby armies now and march distant ones to auto-merge into {}", lead.name)
+                        };
+                        if ui.button(RichText::new(label).small()).on_hover_text(tip).clicked() {
+                            action = Some(UnitAction::CombineArmies(army_ids.clone()));
+                        }
+                    }
+                    let splittable: Vec<u32> = army_ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| c.can_split_army(id, 0.5).is_ok())
+                        .collect();
+                    if !splittable.is_empty() {
+                        let label = if splittable.len() == 1 {
+                            "Split 1 army  [S]".to_string()
+                        } else {
+                            format!("Split {} armies  [S]", splittable.len())
+                        };
+                        if ui
+                            .button(RichText::new(label).small())
+                            .on_hover_text("Split each eligible army in half and select the new detachments")
+                            .clicked()
+                        {
+                            action = Some(UnitAction::SplitArmies(splittable));
+                        }
+                    }
+                    let any_moving = units.iter().any(|&u| match u {
+                        PursuitTarget::Army(id) => c
+                            .army(id)
+                            .is_some_and(|a| !a.waypoints.is_empty() || a.pursue.is_some() || a.merge_into.is_some()),
+                        PursuitTarget::Fleet(id) => c.fleet(id).is_some_and(|f| !f.waypoints.is_empty() || f.pursue.is_some()),
+                        PursuitTarget::Scout(id) => c.scout(id).is_some_and(|s| !s.waypoints.is_empty() || s.pursue.is_some()),
+                    });
+                    if any_moving && ui.button(RichText::new("Hold all  [H]").small()).clicked() {
+                        action = Some(UnitAction::HaltUnits(units.clone()));
+                    }
+                });
+
+                ui.label(
+                    RichText::new("Right-click the globe to move all; right-click a rival unit to pursue. Click a unit below to focus it.")
+                        .small()
+                        .color(TEXT_DIM),
+                );
+
+                // Compact roster of selected units (click name to focus, x to remove).
+                egui::ScrollArea::vertical().id_source("group_roster").max_height(130.0).show(ui, |ui| {
+                    for &u in &units {
+                        let Some((label, sub, col)) = (match u {
+                            PursuitTarget::Army(id) => c.army(id).map(|a| {
+                                let st = if a.in_combat {
+                                    "combat"
+                                } else if a.merge_into.is_some() {
+                                    "merging"
+                                } else if a.pursue.is_some() {
+                                    "pursuing"
+                                } else if !a.waypoints.is_empty() {
+                                    "marching"
+                                } else {
+                                    "holding"
+                                };
+                                (format!("{} ({})", a.name, fmt_men(a.men_k)), st, c32(a.supply.color(), 1.0))
+                            }),
+                            PursuitTarget::Fleet(id) => c.fleet(id).map(|f| {
+                                let st = if f.in_combat {
+                                    "engaged"
+                                } else if !f.waypoints.is_empty() {
+                                    "sailing"
+                                } else {
+                                    "on station"
+                                };
+                                (format!("{} ({:.0}%)", f.name, f.strength), st, c32(f.supply.color(), 1.0))
+                            }),
+                            PursuitTarget::Scout(id) => c.scout(id).map(|s| {
+                                let st = if s.harried {
+                                    "harried"
+                                } else if !s.waypoints.is_empty() {
+                                    "riding"
+                                } else {
+                                    "watching"
+                                };
+                                (s.name.clone(), st, Color32::from_rgb(160, 235, 228))
+                            }),
+                        }) else {
+                            continue;
+                        };
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(false, RichText::new(label).small().color(Color32::WHITE)).clicked() {
+                                next_selection = Some(Selection::of_unit(u));
+                            }
+                            ui.label(RichText::new(sub).small().color(col));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("x").on_hover_text("Remove from selection").clicked() {
+                                    remove_from_group = Some(u);
+                                }
+                            });
+                        });
+                    }
+                });
             }
+            Selection::None => {
+                ui.label(RichText::new("Nothing selected. Click a unit, city or port (Shift-drag to box-select).").small().color(TEXT_DIM));
+            }
+        }
+        if let Some(sel) = next_selection {
+            self.selection = sel;
+            self.ribbons_dirty = true;
+        }
+        if let Some(u) = remove_from_group {
+            self.selection.remove_unit(u);
+            self.ribbons_dirty = true;
         }
         if let Some(act) = action {
             self.apply_unit_action(act);
@@ -2173,36 +2780,41 @@ impl App {
     }
 
     fn nearby_stack_chips(&mut self, ui: &mut egui::Ui) {
-        let origin = match self.selection {
-            Selection::Army(id) => self.campaign.army(id).map(|a| (a.lat, a.lon)),
-            Selection::Fleet(id) => self.campaign.fleet(id).map(|f| (f.lat, f.lon)),
-            Selection::City(id) => self.campaign.cities.iter().find(|c| c.id == id).map(|c| (c.lat, c.lon)),
-            Selection::Port(id) => self.campaign.ports.iter().find(|p| p.id == id).map(|p| (p.land_lat, p.land_lon)),
-            Selection::Scout(id) => self.campaign.scout(id).map(|s| (s.lat, s.lon)),
-            Selection::Contact(_) | Selection::None => None,
+        let origin = match &self.selection {
+            Selection::Army(id) => self.campaign.army(*id).map(|a| (a.lat, a.lon)),
+            Selection::Fleet(id) => self.campaign.fleet(*id).map(|f| (f.lat, f.lon)),
+            Selection::City(id) => self.campaign.cities.iter().find(|c| c.id == *id).map(|c| (c.lat, c.lon)),
+            Selection::Port(id) => self.campaign.ports.iter().find(|p| p.id == *id).map(|p| (p.land_lat, p.land_lon)),
+            Selection::Scout(id) => self.campaign.scout(*id).map(|s| (s.lat, s.lon)),
+            Selection::Group(_) | Selection::Contact(_) | Selection::None => None,
         };
         let me = self.player();
         let seen = |owner: usize, la: f32, lo: f32| owner == me || self.campaign.is_visible_to_player(la, lo);
         let Some((lat, lon)) = origin else { return };
         let radius_km = 145.0;
-        let mut items: Vec<(Selection, String, [f32; 3])> = Vec::new();
+        let mut items: Vec<(Selection, String, [f32; 3], bool)> = Vec::new();
+        let mut own_armies_here: Vec<PursuitTarget> = Vec::new();
         for ci in &self.campaign.cities {
             if great_circle_km(lat, lon, ci.lat, ci.lon) <= radius_km {
                 let tag = if ci.is_capital { format!("★ {}", ci.name) } else { ci.name.clone() };
-                items.push((Selection::City(ci.id), tag, self.campaign.polities[ci.owner].color));
+                items.push((Selection::City(ci.id), tag, self.campaign.polities[ci.owner].color, false));
             }
         }
         for p in &self.campaign.ports {
             if great_circle_km(lat, lon, p.land_lat, p.land_lon) <= radius_km {
-                items.push((Selection::Port(p.id), format!("◆ {}", p.name), self.campaign.polities[p.owner].color));
+                items.push((Selection::Port(p.id), format!("◆ {}", p.name), self.campaign.polities[p.owner].color, false));
             }
         }
         for a in &self.campaign.armies {
             if great_circle_km(lat, lon, a.lat, a.lon) <= radius_km && seen(a.owner, a.lat, a.lon) {
+                if a.owner == me {
+                    own_armies_here.push(PursuitTarget::Army(a.id));
+                }
                 items.push((
                     Selection::Army(a.id),
                     format!("{} ({})", a.name, fmt_men(a.men_k)),
                     self.campaign.polities[a.owner].color,
+                    a.owner == me,
                 ));
             }
         }
@@ -2212,25 +2824,48 @@ impl App {
                     Selection::Fleet(f.id),
                     format!("{} ({:.0})", f.name, f.strength),
                     self.campaign.polities[f.owner].color,
+                    f.owner == me,
                 ));
             }
         }
         for sc in &self.campaign.scouts {
             if great_circle_km(lat, lon, sc.lat, sc.lon) <= radius_km && seen(sc.owner, sc.lat, sc.lon) {
-                items.push((Selection::Scout(sc.id), sc.name.clone(), self.campaign.polities[sc.owner].color));
+                items.push((
+                    Selection::Scout(sc.id),
+                    sc.name.clone(),
+                    self.campaign.polities[sc.owner].color,
+                    sc.owner == me,
+                ));
             }
         }
         if items.len() <= 1 {
             return;
         }
+        let shift = ui.input(|i| i.modifiers.shift);
         ui.add_space(4.0);
         ui.label(RichText::new("AT THIS SITE").small().strong().color(TEXT_DIM));
         ui.horizontal_wrapped(|ui| {
-            for (sel, label, col) in items {
-                let active = self.selection == sel;
+            if own_armies_here.len() >= 2
+                && ui
+                    .small_button(format!("Select all {} armies", own_armies_here.len()))
+                    .on_hover_text("Select all of your armies at this site together")
+                    .clicked()
+            {
+                self.selection = Selection::from_units(own_armies_here.clone());
+                self.ribbons_dirty = true;
+            }
+            for (sel, label, col, own_unit) in items {
+                let active = self.selection.contains_single(&sel);
                 let text = RichText::new(label).small().color(if active { Color32::WHITE } else { c32(lighten(col, 0.38), 1.0) });
                 if ui.selectable_label(active, text).clicked() {
-                    self.selection = sel;
+                    if shift && own_unit {
+                        if let Some(u) = sel.unit() {
+                            let c = &self.campaign;
+                            self.selection.toggle_player_unit(u, |x| c.target_info(x).is_some_and(|i| i.0 == me));
+                        }
+                    } else {
+                        self.selection = sel;
+                    }
                     self.ribbons_dirty = true;
                 }
             }
@@ -2344,10 +2979,33 @@ impl App {
             .frame(egui::Frame::none().fill(Color32::from_rgb(6, 9, 15)))
             .show(ctx, |ui| {
                 let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-                // egui only reports `clicked` when the pointer stayed within its
-                // small click-distance threshold, so an orbit drag never doubles
-                // as a click.
-                if response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle) {
+                let (modifiers, press_origin, latest_pos) = ui.input(|i| (i.modifiers, i.pointer.press_origin(), i.pointer.latest_pos()));
+                let pointer_pos = response.interact_pointer_pos().or(latest_pos);
+                // Shift (or Cmd/Ctrl) + Primary drag draws a marquee selection box instead of orbiting.
+                if response.drag_started_by(egui::PointerButton::Primary)
+                    && self.tool == Tool::Command
+                    && (modifiers.shift || modifiers.command || modifiers.ctrl)
+                {
+                    if let Some(p) = pointer_pos {
+                        let start = press_origin.unwrap_or(p);
+                        self.box_select = Some((start, p));
+                    }
+                }
+                if let Some((start, _)) = self.box_select {
+                    if response.dragged_by(egui::PointerButton::Primary) {
+                        if let Some(p) = pointer_pos {
+                            self.box_select = Some((start, p));
+                        }
+                    } else {
+                        let end = pointer_pos.unwrap_or(start);
+                        let box_rect = Rect::from_two_pos(start, end);
+                        self.box_select = None;
+                        if box_rect.width().max(box_rect.height()) >= 8.0 {
+                            let badges = self.layout_units(rect);
+                            self.finish_box_select(box_rect, &badges);
+                        }
+                    }
+                } else if response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle) {
                     let d = response.drag_delta();
                     self.camera.orbit_drag(d.x, d.y, rect.height());
                 }
@@ -2365,7 +3023,7 @@ impl App {
                 });
                 if response.clicked_by(egui::PointerButton::Primary) {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        self.primary_click(pos, rect);
+                        self.primary_click(pos, rect, modifiers.shift);
                     }
                 }
                 if response.clicked_by(egui::PointerButton::Secondary) {
@@ -2553,9 +3211,11 @@ impl App {
             }
         }
 
-        // Pass 2c: Terrain-clipped live sight contour of the selected unit (fog only).
+        // Pass 2c: Terrain-clipped live sight contour of the selected unit(s) (fog only).
         if fog {
-            if let Some(unit) = self.selection.unit() {
+            let sel_units = self.selection.units();
+            let alpha = if sel_units.len() > 1 { 0.34 } else { 0.55 };
+            for unit in sel_units.into_iter().take(4) {
                 if let Some((owner, lat, lon, _, embarked)) = c.target_info(unit).filter(|i| i.0 == me) {
                     let base_r = Campaign::sight_km(unit);
                     let hg = !embarked && !matches!(unit, PursuitTarget::Fleet(_));
@@ -2584,7 +3244,7 @@ impl App {
                             self.screen(la, lo, rect)
                         })
                         .collect();
-                    let col = c32(lighten(c.polities[owner].color, 0.6), 0.55);
+                    let col = c32(lighten(c.polities[owner].color, 0.6), alpha);
                     for k in (0..n).step_by(2) {
                         if let (Some(a), Some(b)) = (pts[k], pts[k + 1]) {
                             painter.line_segment([a, b], Stroke::new(1.2, col));
@@ -2607,10 +3267,12 @@ impl App {
             occupied.push(Rect::from_center_size(b.pos, egui::vec2(28.0, 22.0)));
         }
 
+        let box_rect = self.box_select.map(|(a, b)| Rect::from_two_pos(a, b));
         for selected_pass in [false, true] {
             for b in badges {
-                let is_sel = self.selection == b.selection;
-                if is_sel != selected_pass {
+                let is_sel = self.selection.is_unit_selected(b.unit);
+                let in_box = box_rect.is_some_and(|r| b.owner == me && (r.contains(b.pos) || r.contains(b.anchor)));
+                if (is_sel || in_box) != selected_pass {
                     continue;
                 }
                 let sp = b.pos;
@@ -2646,6 +3308,8 @@ impl App {
                     }
                     if is_sel {
                         painter.circle_stroke(sp, 16.0, Stroke::new(2.2, Color32::WHITE));
+                    } else if in_box {
+                        painter.circle_stroke(sp, 16.0, Stroke::new(1.8, Color32::from_rgb(130, 225, 255)));
                     }
                 } else if b.kind == UnitKind::Army {
                     let Some(a) = c.army(b.id) else { continue };
@@ -2695,6 +3359,8 @@ impl App {
                     }
                     if is_sel {
                         painter.circle_stroke(sp, 17.0, Stroke::new(2.2, Color32::WHITE));
+                    } else if in_box {
+                        painter.circle_stroke(sp, 17.0, Stroke::new(1.8, Color32::from_rgb(130, 225, 255)));
                     }
                 } else {
                     let Some(f) = c.fleet(b.id) else { continue };
@@ -2726,27 +3392,43 @@ impl App {
                     }
                     if is_sel {
                         painter.circle_stroke(sp, 18.0, Stroke::new(2.2, Color32::WHITE));
+                    } else if in_box {
+                        painter.circle_stroke(sp, 18.0, Stroke::new(1.8, Color32::from_rgb(130, 225, 255)));
                     }
                 }
             }
         }
 
-        // Pass 3b: Pursuit reticle around the selected unit's (visible) quarry.
-        if let Some(quarry) = self.selection.unit().and_then(|u| c.pursuit_of(u)) {
-            if c.target_visible(quarry) {
-                let sel = Selection::of_unit(quarry);
-                let at = badges.iter().find(|b| b.selection == sel).map(|b| b.pos).or_else(|| {
-                    c.target_info(quarry).and_then(|(_, la, lo, _, _)| self.screen(la, lo, rect))
-                });
-                if let Some(sp) = at {
-                    let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
-                    let r = 19.0 + 3.0 * pulse;
-                    let col = Color32::from_rgba_unmultiplied(255, 120, 70, (170.0 + 70.0 * pulse) as u8);
-                    painter.circle_stroke(sp, r, Stroke::new(1.8, col));
-                    for k in 0..4 {
-                        let a = k as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
-                        let d = egui::vec2(a.cos(), a.sin());
-                        painter.line_segment([sp + d * (r - 5.0), sp + d * (r + 5.0)], Stroke::new(2.0, col));
+        // Pass 3b: Pursuit reticles and rally-merge markers for selected unit(s).
+        let mut drawn_quarries: Vec<PursuitTarget> = Vec::new();
+        for unit in self.selection.units() {
+            if let Some(quarry) = c.pursuit_of(unit) {
+                if !drawn_quarries.contains(&quarry) && c.target_visible(quarry) {
+                    drawn_quarries.push(quarry);
+                    let at = badges.iter().find(|b| b.unit == quarry).map(|b| b.pos).or_else(|| {
+                        c.target_info(quarry).and_then(|(_, la, lo, _, _)| self.screen(la, lo, rect))
+                    });
+                    if let Some(sp) = at {
+                        let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
+                        let r = 19.0 + 3.0 * pulse;
+                        let col = Color32::from_rgba_unmultiplied(255, 120, 70, (170.0 + 70.0 * pulse) as u8);
+                        painter.circle_stroke(sp, r, Stroke::new(1.8, col));
+                        for k in 0..4 {
+                            let a = k as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
+                            let d = egui::vec2(a.cos(), a.sin());
+                            painter.line_segment([sp + d * (r - 5.0), sp + d * (r + 5.0)], Stroke::new(2.0, col));
+                        }
+                    }
+                }
+            }
+            if let PursuitTarget::Army(id) = unit {
+                if let Some(tid) = c.army(id).and_then(|a| a.merge_into) {
+                    let from = badges.iter().find(|b| b.unit == unit).map(|b| b.pos);
+                    let to = badges.iter().find(|b| b.unit == PursuitTarget::Army(tid)).map(|b| b.pos);
+                    if let (Some(a), Some(b)) = (from, to) {
+                        let col = Color32::from_rgba_unmultiplied(120, 230, 225, 175);
+                        painter.line_segment([a, b], Stroke::new(1.5, col));
+                        painter.circle_stroke(b, 20.0, Stroke::new(1.5, col));
                     }
                 }
             }
@@ -2921,6 +3603,12 @@ impl App {
     }
 
     fn paint_overlays(&self, painter: &egui::Painter, rect: Rect, hover_pos: Option<Pos2>, badges: &[UnitBadge]) {
+        // Active marquee selection box.
+        if let Some((a, b)) = self.box_select {
+            let r = Rect::from_two_pos(a, b);
+            painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(120, 210, 255, 36));
+            painter.rect_stroke(r, 2.0, Stroke::new(1.4, Color32::from_rgba_unmultiplied(150, 230, 255, 220)));
+        }
         // Toast.
         if let Some((msg, ok, t)) = &self.toast {
             if t.elapsed().as_secs_f32() < 4.0 {
@@ -2965,8 +3653,8 @@ impl App {
 
         // Show hovered entities (cities, ports, armies, fleets) right at the top of the tooltip!
         let hits = self.hits_at(pos, rect, badges);
-        for &(_, sel) in hits.iter().take(4) {
-            match sel {
+        for (_, sel) in hits.iter().take(4) {
+            match *sel {
                 Selection::City(id) => {
                     if let Some(ci) = c.cities.iter().find(|x| x.id == id) {
                         let cap = if ci.is_capital { "★ " } else { "" };
@@ -3129,7 +3817,7 @@ impl App {
                         lines.push((format!("  {} (last known position)", g.name), TEXT_DIM));
                     }
                 }
-                Selection::None => {}
+                Selection::None | Selection::Group(_) => {}
             }
         }
         if hits.len() > 1 {
@@ -3452,17 +4140,28 @@ impl eframe::App for App {
             self.gpu_frame(&gl, real_dt);
             self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
         }
-        // Keep the selection valid (units die, cities flip).
-        match self.selection {
-            Selection::Army(id) if self.campaign.army(id).is_none() => self.selection = Selection::None,
-            Selection::Fleet(id) if self.campaign.fleet(id).is_none() => self.selection = Selection::None,
-            Selection::Scout(id) if self.campaign.scout(id).is_none() => self.selection = Selection::None,
-            Selection::Contact(id) if !self.campaign.ghost_contacts().any(|g| g.entity_id == id) => self.selection = Selection::None,
+        // Keep the selection valid (units die, merge, cities flip).
+        let me = self.player();
+        match &self.selection {
+            Selection::Army(id) if self.campaign.army(*id).is_none() => self.selection = Selection::None,
+            Selection::Fleet(id) if self.campaign.fleet(*id).is_none() => self.selection = Selection::None,
+            Selection::Scout(id) if self.campaign.scout(*id).is_none() => self.selection = Selection::None,
+            Selection::Contact(id) if !self.campaign.ghost_contacts().any(|g| g.entity_id == *id) => self.selection = Selection::None,
+            Selection::Group(units) => {
+                let alive: Vec<PursuitTarget> = units
+                    .iter()
+                    .copied()
+                    .filter(|&u| self.campaign.target_info(u).is_some_and(|i| i.0 == me))
+                    .collect();
+                if alive.len() != units.len() {
+                    self.selection = Selection::from_units(alive);
+                    self.ribbons_dirty = true;
+                }
+            }
             _ => {}
         }
         // A selected rival unit that slips into the fog is lost from view.
         if let Some(unit) = self.selection.unit() {
-            let me = self.player();
             if self.campaign.target_info(unit).is_some_and(|i| i.0 != me) && !self.campaign.target_visible(unit) {
                 self.selection = Selection::None;
                 self.ribbons_dirty = true;
@@ -3510,6 +4209,42 @@ fn data_dir() -> PathBuf {
 }
 
 /// `--load <path>` (or `--load=<path>`), else `NF_LOAD=<path>`.
+fn unit_kind_of(u: PursuitTarget) -> UnitKind {
+    match u {
+        PursuitTarget::Army(_) => UnitKind::Army,
+        PursuitTarget::Fleet(_) => UnitKind::Fleet,
+        PursuitTarget::Scout(_) => UnitKind::Scout,
+    }
+}
+
+fn summarize_unit_counts(units: &[PursuitTarget]) -> String {
+    let mut armies = 0usize;
+    let mut fleets = 0usize;
+    let mut scouts = 0usize;
+    for &u in units {
+        match u {
+            PursuitTarget::Army(_) => armies += 1,
+            PursuitTarget::Fleet(_) => fleets += 1,
+            PursuitTarget::Scout(_) => scouts += 1,
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if armies > 0 {
+        parts.push(format!("{armies} {}", if armies == 1 { "Army" } else { "Armies" }));
+    }
+    if fleets > 0 {
+        parts.push(format!("{fleets} {}", if fleets == 1 { "Fleet" } else { "Fleets" }));
+    }
+    if scouts > 0 {
+        parts.push(format!("{scouts} {}", if scouts == 1 { "Scout" } else { "Scouts" }));
+    }
+    if parts.is_empty() {
+        "0 Units".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
 fn load_arg() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

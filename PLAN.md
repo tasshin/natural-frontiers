@@ -87,9 +87,15 @@ Implemented (`scripts/bake_continuum.py`, `src/continuum.rs`, `src/continuum_glo
 - Optional zoomed high-res regional theater grids (~5 km/px) for the simulation itself.
 - Zoom-aware place labels with collision culling, era-appropriate historic exonyms (Smyrna, Ragusa, Lemberg, Königsberg) chosen per era, and more curated places for the Pampas, the Llanos and Siberia.
 
-### Phase 6 — Proper Strategy Game UX/UI Refresh *(Next)*
-Move away from the debug/sandbox sidebar layout into a cohesive grand-strategy HUD & flow:
-- Dedicated top resource/clock bar, sleek floating bottom/corner inspector cards, clean build/action dock, war/alert banners, ledger/outliner drawer, and map-mode switcher without crowding the globe.
+### Phase 6 — Proper Strategy Game UX/UI Refresh *(Done)*
+Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian grand-strategy HUD (`src/main.rs`):
+- **Full-bleed 3D globe:** removed the permanent 300 px left sidebar so the 4K Earth globe spans 100% of the viewport beneath floating translucent obsidian/brass panels.
+- **Slim top bar:** realm crest, era badge, Treasury & Manpower pills (full budget/levy breakdowns on hover), Forces toggle, clickable Siege & Choked-Lane alert pills that smoothly pan the camera, clock/speed strip, **Ledger (`L`)**, and a clean **Menu** dropdown (Theater, Era, Restart, Save, Load, F12 Report, F9 Debug).
+- **Floating Outliner (`O`):** top-right collapsible panel listing Armies, Fleets, Scouts, and Cities/Ports with live status tags (`FIGHT`, `MARCH`, `MERGE`, `CHASE`, `SIEGE`); click selects & smoothly pans the camera, Shift-click toggles multi-select.
+- **Context-sensitive Inspector Card:** bottom-left heraldry-accented glass card that appears only when something is selected, keeping the globe uncluttered.
+- **Bottom-center Command & Build Dock:** 6 brass-accented tool buttons (`[1]–[6]`) with gold costs, active counts, and a 1-line placement hint pill when building.
+- **Bottom-right Map Layers & Event Ticker:** compact `Fog / Sea / Lanes / Names / Map / Log` pill bar plus collapsible 4-line recent chronicle feed.
+- **Imperial Ledger (`L`):** centered tabbed modal (`Great Powers`, `Trade & Lanes`, `Chronicle`) where clicking a polity pans to its capital.
 - Also completed right ahead of this phase: **Regional AI Overhaul** (`src/campaign.rs` — 2.5–4d multi-order theater turns up to 6 routes/turn, live tactical retreat & siege diversion, multi-corps defense & pursuit interception, wartime war-chest mobilization & 28-city/10-port expansion, frontier staging & remnant rally-merging, hegemon coalition targeting, and multi-fleet naval wolfpacks + convoy pursuit).
 
 ---

@@ -3903,9 +3903,6 @@ impl Campaign {
             let mine = me == Some(owner);
             let Some((la, lo, tname, emb)) = info else {
                 self.set_pursuit(unit, None);
-                if mine {
-                    self.push_log(Some(owner), format!("{name} lost track of its quarry; holding course to the last known position."));
-                }
                 continue;
             };
             let element_ok = match (unit, quarry) {
@@ -4680,7 +4677,7 @@ impl Campaign {
             if p.is_player || !p.alive || p.ai_cooldown > 0.0 {
                 continue;
             }
-            self.polities[pid].ai_cooldown = 4.0 + 2.0 * self.rand();
+            self.polities[pid].ai_cooldown = 2.5 + 1.5 * self.rand();
             self.ai_turn_rr = (pid + 1) % n;
             self.ai_act(world, snap, pid);
             self.ai_scouting(world, snap, pid);
@@ -4688,7 +4685,46 @@ impl Campaign {
         }
     }
 
+    /// Detect a runaway hegemon holding >= 30% of all living cities & ports and
+    /// leading the runner-up by >= 3 sites (after day 120). Surviving rivals
+    /// naturally pivot pressure toward the hegemon instead of bleeding each other.
+    fn ai_hegemon(&self) -> Option<usize> {
+        if self.sim_days < 120.0 {
+            return None;
+        }
+        let mut counts = vec![0usize; self.polities.len()];
+        let mut total = 0usize;
+        for c in &self.cities {
+            if self.polities.get(c.owner).is_some_and(|p| p.alive) {
+                counts[c.owner] += 1;
+                total += 1;
+            }
+        }
+        for p in &self.ports {
+            if self.polities.get(p.owner).is_some_and(|x| x.alive) {
+                counts[p.owner] += 1;
+                total += 1;
+            }
+        }
+        if total < 10 {
+            return None;
+        }
+        let mut ranked: Vec<(usize, usize)> = counts.into_iter().enumerate().filter(|&(_, c)| c > 0).collect();
+        if ranked.len() < 3 {
+            return None;
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        let (top_id, top_n) = ranked[0];
+        let second_n = ranked[1].1;
+        if top_n * 10 >= total * 3 && top_n >= second_n + 3 {
+            Some(top_id)
+        } else {
+            None
+        }
+    }
+
     fn ai_act(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
+        const AI_ROUTE_BUDGET: usize = 6;
         let my_cities: Vec<(u32, f32, f32)> =
             self.cities.iter().filter(|c| c.owner == pid).map(|c| (c.id, c.lat, c.lon)).collect();
         let my_ports_full: Vec<(u32, f32, f32, f32)> = self
@@ -4704,8 +4740,10 @@ impl Campaign {
         struct SiteThreat {
             lat: f32,
             lon: f32,
+            siege: f32,
             score: f32,
             enemy_men: f32,
+            enemy_id: Option<u32>,
             enemy_pos: Option<(f32, f32)>,
         }
         let mut threats: Vec<SiteThreat> = Vec::new();
@@ -4717,16 +4755,16 @@ impl Campaign {
             .chain(my_ports_full.iter().map(|&(_, la, lo, sg)| (la, lo, sg)))
             .collect();
         for &(sl, so, siege) in &all_my_sites {
-            let mut score = if siege > 0.0 { 2.5 } else { 0.0 };
+            let mut score = if siege > 0.0 { 3.0 + siege } else { 0.0 };
             let mut enemy_men = 0.0_f32;
-            let mut closest_enemy: Option<(f32, f32, f32)> = None;
+            let mut closest_enemy: Option<(u32, f32, f32, f32)> = None;
             for a in self.armies.iter().filter(|a| a.owner != pid && !a.embarked) {
                 let d = great_circle_km(sl, so, a.lat, a.lon);
                 if d < 500.0 {
                     score += (a.men_k / TARGET_ARMY_LEVY_K) * (1.0 - d / 500.0);
                     enemy_men += a.men_k;
-                    if closest_enemy.map_or(true, |c| d < c.2) {
-                        closest_enemy = Some((a.lat, a.lon, d));
+                    if closest_enemy.map_or(true, |c| d < c.3) {
+                        closest_enemy = Some((a.id, a.lat, a.lon, d));
                     }
                 }
             }
@@ -4734,49 +4772,69 @@ impl Campaign {
                 threats.push(SiteThreat {
                     lat: sl,
                     lon: so,
+                    siege,
                     score,
                     enemy_men,
-                    enemy_pos: closest_enemy.map(|c| (c.0, c.1)),
+                    enemy_id: closest_enemy.map(|c| c.0),
+                    enemy_pos: closest_enemy.map(|c| (c.1, c.2)),
                 });
             }
         }
         threats.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+        // ---- 0. Housekeeping: consolidate battered/undersized corps, shed units when broke ----
+        for _ in 0..2 {
+            if !self.ai_merge_remnants(pid) {
+                break;
+            }
+        }
         let my_armies = self.armies.iter().filter(|a| a.owner == pid).count();
+        let my_total_men: f32 = self.armies.iter().filter(|a| a.owner == pid).map(|a| a.men_k).sum();
         let my_fleets = self.fleets.iter().filter(|f| f.owner == pid).count();
         let my_ports: Vec<(f32, f32)> = my_ports_full.iter().map(|&(_, la, lo, _)| (la, lo)).collect();
         let treasury = self.polities[pid].treasury;
         let net = self.polities[pid].net_income;
         let reserve = if threats.is_empty() { 25.0 } else { 5.0 };
-
-        // ---- 0. Housekeeping: fold battered remnants, shed units when broke ----
-        if self.ai_merge_remnants(pid) {
-            return self.ai_fleet_order(world, pid);
-        }
-        // Broke and bleeding (or flat broke with any deficit): shed a unit.
-        // With only two armies left, keep both while any of our sites is
-        // actually under siege; squadrons can always be paid off.
         let under_siege = all_my_sites.iter().any(|s| s.2 > 0.0);
         let can_shed = my_armies > 2 || (my_armies == 2 && !under_siege) || my_fleets > 0;
         let bleeding = (treasury < 10.0 && net < -0.35) || (treasury <= 0.0 && net < 0.0);
-        if bleeding && can_shed && self.ai_disband_one(world, snap, pid, my_armies == 2 && under_siege) {
-            return self.ai_fleet_order(world, pid);
+        if bleeding && can_shed {
+            let _ = self.ai_disband_one(world, snap, pid, my_armies == 2 && under_siege);
         }
 
-        // ---- 1. Build ----
-        // No hard caps: a new army must pay its own upkeep out of the current
-        // surplus with margin to spare (unless the realm is defenceless and
-        // threatened); fleets likewise, or a cheaper bar to escort a lane.
+        // ---- 1. Mobilization & Economic Growth ----
+        // Measure active homeland invasion (enemy armies inside our territory or within 220 km of our sites).
+        let invader_men: f32 = self
+            .armies
+            .iter()
+            .filter(|a| {
+                if a.owner == pid || a.embarked {
+                    return false;
+                }
+                let near_site = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(sl, so, a.lat, a.lon) < 220.0);
+                let f = snap.sample_land(a.lat, a.lon);
+                let ours = f[pid.min(MAX_POLITIES - 1)];
+                let theirs = f[a.owner.min(MAX_POLITIES - 1)];
+                near_site || (ours >= SUPPLIED_LEVEL && ours > theirs)
+            })
+            .map(|a| a.men_k)
+            .sum();
+
         let roll = self.rand();
         let existential = !threats.is_empty() && my_armies == 0;
+        let war_emergency = under_siege
+            || (invader_men > my_total_men * 0.95 && invader_men >= 12.0 && treasury > ARMY_COST + 65.0 && net >= -0.45);
         let army_headroom = net >= AI_ARMY_MIN_NET;
-        let want_army = treasury > ARMY_COST + reserve && (army_headroom || existential) && (!threats.is_empty() || roll < 0.45);
+        let want_army = treasury > ARMY_COST + reserve
+            && (army_headroom || existential || war_emergency)
+            && (war_emergency || !threats.is_empty() || roll < 0.55);
         let lane_trouble = self.lanes.iter().any(|l| l.owner == pid && l.throughput < 0.75);
         let trade = self.polities[pid].trade_income;
-        let escort = (my_fleets == 0 && trade > 0.4) || (lane_trouble && my_fleets < my_ports.len());
+        let escort = (my_fleets == 0 && trade > 0.4) || (lane_trouble && my_fleets < my_ports.len().max(1));
         let fleet_funds = treasury > FLEET_COST + 0.4 * reserve;
-        let want_fleet = !my_ports.is_empty() && (net >= AI_FLEET_MIN_NET || (escort && net >= AI_ESCORT_MIN_NET)) && roll < 0.65;
+        let want_fleet = !my_ports.is_empty() && (net >= AI_FLEET_MIN_NET || (escort && net >= AI_ESCORT_MIN_NET)) && roll < 0.70;
         let mut built = false;
-        let fleet_first = escort && want_fleet && !existential && (my_armies > 0 || threats.is_empty());
+        let fleet_first = escort && want_fleet && !existential && !war_emergency && (my_armies > 0 || threats.is_empty());
         if fleet_first && fleet_funds {
             if let Some((la, lo)) = self.ai_launch_port(snap, pid) {
                 built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
@@ -4784,8 +4842,24 @@ impl Campaign {
         }
         let want_army = want_army && !(fleet_first && !built && self.ai_launch_port(snap, pid).is_some());
         if !built && want_army {
-            if let Some((la, lo)) = self.ai_muster_site(world, snap, pid, threats.first().map(|t| (t.lat, t.lon))) {
-                built = self.try_raise_army(world, snap, pid, la, lo).is_ok();
+            let max_raise = if (war_emergency || net >= 2.0 * AI_ARMY_MIN_NET) && treasury > 2.0 * ARMY_COST + 100.0 {
+                2
+            } else {
+                1
+            };
+            for _ in 0..max_raise {
+                if self.polities[pid].treasury <= ARMY_COST + reserve {
+                    break;
+                }
+                if let Some((la, lo)) = self.ai_muster_site(world, snap, pid, threats.first().map(|t| (t.lat, t.lon))) {
+                    if self.try_raise_army(world, snap, pid, la, lo).is_ok() {
+                        built = true;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
         }
         if !built && want_fleet && fleet_funds && !fleet_first {
@@ -4793,38 +4867,141 @@ impl Campaign {
                 built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
             }
         }
-        if built || (fleet_first && !fleet_funds) {
-            // Done for this turn (or saving up for an escort squadron).
-        } else if treasury > CITY_COST + reserve && my_cities.len() < 12 && roll < 0.85 {
-            if let Some((la, lo)) = self.ai_city_site(world, snap, pid, &my_cities) {
-                let _ = self.found_city(world, snap, pid, la, lo);
-            }
-        } else if treasury > PORT_COST + reserve && my_ports.len() < 4 {
-            if let Some((la, lo)) = self.ai_port_site(world, snap, pid, &my_cities) {
-                let _ = self.build_port(world, snap, pid, la, lo);
+        // Rich empires keep expanding cities & ports even on turns they also raised troops.
+        let t_now = self.polities[pid].treasury;
+        let can_expand = (!built && (!fleet_first || fleet_funds)) || t_now > CITY_COST + 110.0;
+        if can_expand {
+            if t_now > CITY_COST + reserve && my_cities.len() < 28 && roll < 0.85 {
+                if let Some((la, lo)) = self.ai_city_site(world, snap, pid, &my_cities) {
+                    let _ = self.found_city(world, snap, pid, la, lo);
+                }
+            } else if t_now > PORT_COST + reserve && my_ports.len() < 10 {
+                if let Some((la, lo)) = self.ai_port_site(world, snap, pid, &my_cities) {
+                    let _ = self.build_port(world, snap, pid, la, lo);
+                }
             }
         }
 
-        // ---- 2. Army orders: defend EVERY threatened site, intercept invaders, or push a frontier ----
-        let idle: Vec<(u32, f32, f32, f32)> = self
+        // ---- 2. Coordinated Theater Army Orders (multi-order per turn!) ----
+        let mut assigned: Vec<u32> = Vec::new();
+        let mut routes_used: usize = 0;
+
+        // 2a. Live tactical retreat & aborting doomed solo marches.
+        struct RetreatCand {
+            id: u32,
+            lat: f32,
+            lon: f32,
+            men: f32,
+            supply: SupplyStatus,
+            dest: Option<(f32, f32)>,
+        }
+        let retreat_checks: Vec<RetreatCand> = self
             .armies
             .iter()
-            .filter(|a| a.owner == pid && a.waypoints.is_empty() && !a.in_combat && a.landing_penalty_days <= 0.0)
-            .map(|a| (a.id, a.lat, a.lon, a.men_k))
+            .filter(|a| a.owner == pid && !a.embarked && !a.in_combat && a.landing_penalty_days <= 0.0)
+            .map(|a| RetreatCand {
+                id: a.id,
+                lat: a.lat,
+                lon: a.lon,
+                men: a.men_k,
+                supply: a.supply,
+                dest: a.waypoints.last().map(|w| (w.0, w.1)),
+            })
             .collect();
+        for RetreatCand {
+            id: aid,
+            lat: al,
+            lon: ao,
+            men,
+            supply,
+            dest,
+        } in retreat_checks
+        {
+            if routes_used >= AI_ROUTE_BUDGET {
+                break;
+            }
+            let near_enemy: f32 = self
+                .armies
+                .iter()
+                .filter(|e| e.owner != pid && !e.embarked && great_circle_km(al, ao, e.lat, e.lon) < 260.0)
+                .map(|e| e.men_k)
+                .sum();
+            let near_friend: f32 = self
+                .armies
+                .iter()
+                .filter(|f| f.owner == pid && !f.embarked && great_circle_km(al, ao, f.lat, f.lon) < 260.0)
+                .map(|f| f.men_k)
+                .sum();
+            let in_own_city = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(al, ao, sl, so) < 110.0);
+            let cut_off_weak = matches!(supply, SupplyStatus::CutOff) && men < 16.0 && !in_own_city;
+            let battered_outnumbered = men < 11.0 && !in_own_city && near_enemy > near_friend * 1.15;
+            let doomed_march = if let Some((dl, do_)) = dest {
+                let defending_own = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(dl, do_, sl, so) < 130.0);
+                if defending_own {
+                    false
+                } else {
+                    let enemy_at_dest: f32 = self
+                        .armies
+                        .iter()
+                        .filter(|e| e.owner != pid && !e.embarked && great_circle_km(dl, do_, e.lat, e.lon) < 210.0)
+                        .map(|e| e.men_k)
+                        .sum();
+                    let friend_at_dest: f32 = self
+                        .armies
+                        .iter()
+                        .filter(|f| {
+                            f.owner == pid
+                                && !f.embarked
+                                && (great_circle_km(dl, do_, f.lat, f.lon) < 240.0
+                                    || f.waypoints.last().is_some_and(|w| great_circle_km(dl, do_, w.0, w.1) < 210.0))
+                        })
+                        .map(|f| f.men_k)
+                        .sum();
+                    enemy_at_dest > 8.0 && enemy_at_dest * 1.25 > friend_at_dest && great_circle_km(al, ao, dl, do_) < 420.0
+                }
+            } else {
+                false
+            };
+            if !(cut_off_weak || battered_outnumbered || doomed_march) {
+                continue;
+            }
+            // Pull back to the safest reachable friendly city/port.
+            let safe_site = all_my_sites
+                .iter()
+                .filter(|&&(sl, so, _)| great_circle_km(al, ao, sl, so) > 90.0)
+                .map(|&(sl, so, sg)| {
+                    let e_there: f32 = self
+                        .armies
+                        .iter()
+                        .filter(|e| e.owner != pid && !e.embarked && great_circle_km(sl, so, e.lat, e.lon) < 220.0)
+                        .map(|e| e.men_k)
+                        .sum();
+                    let d = great_circle_km(al, ao, sl, so);
+                    (sl, so, d + e_there * 14.0 + sg * 120.0)
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((sl, so, _)) = safe_site {
+                if self.order_army(world, aid, sl, so).is_ok() {
+                    assigned.push(aid);
+                    routes_used += 1;
+                }
+            }
+        }
 
-        // 2a. Defend any threatened city/port that is under-garrisoned (check ALL threats, not just #1!).
+        // 2b. Coordinated multi-corps defense of EVERY under-covered threatened site.
         for t in &threats {
-            let (tl, to, enemy_men, enemy_pos) = (t.lat, t.lon, t.enemy_men, t.enemy_pos);
-            // Count friendly armies already near this site OR heading toward it.
-            let covered_men: f32 = self
+            if routes_used >= AI_ROUTE_BUDGET {
+                break;
+            }
+            let (tl, to, enemy_men, enemy_id, enemy_pos) = (t.lat, t.lon, t.enemy_men, t.enemy_id, t.enemy_pos);
+            let mut covered_men: f32 = self
                 .armies
                 .iter()
                 .filter(|a| {
                     if a.owner != pid {
                         return false;
                     }
-                    let near_now = great_circle_km(a.lat, a.lon, tl, to) < 130.0;
+                    let near_now = great_circle_km(a.lat, a.lon, tl, to) < 135.0;
                     let heading_here = a
                         .waypoints
                         .last()
@@ -4833,110 +5010,182 @@ impl Campaign {
                 })
                 .map(|a| a.men_k)
                 .sum();
-            let need_men = (enemy_men * 0.85).max(12.0);
-            if covered_men >= need_men {
-                continue;
-            }
-            // Pick the nearest idle army that isn't the sole defender of another threatened site.
-            let candidate = idle
-                .iter()
-                .filter(|&&(id, al, ao, _)| {
-                    if great_circle_km(al, ao, tl, to) < 130.0 {
-                        return false;
-                    }
-                    let pinned_elsewhere = threats.iter().any(|ot| {
-                        great_circle_km(ot.lat, ot.lon, tl, to) > 100.0
-                            && great_circle_km(al, ao, ot.lat, ot.lon) < 130.0
-                            && self
-                                .armies
-                                .iter()
-                                .filter(|x| x.owner == pid && x.id != id && great_circle_km(x.lat, x.lon, ot.lat, ot.lon) < 130.0)
-                                .map(|x| x.men_k)
-                                .sum::<f32>()
-                                < ot.enemy_men * 0.65
-                    });
-                    !pinned_elsewhere
-                })
-                .min_by(|a, b| great_circle_km(a.1, a.2, tl, to).total_cmp(&great_circle_km(b.1, b.2, tl, to)));
-            if let Some(&(id, _, _, cand_men)) = candidate {
-                // Hold the city walls unless we clearly outnumber the invader; otherwise sally out.
-                let (dest_lat, dest_lon) = match enemy_pos {
-                    Some((el, eo)) if great_circle_km(el, eo, tl, to) < 200.0 && cand_men > enemy_men * 1.15 => (el, eo),
-                    _ => (tl, to),
+            let need_men = (enemy_men * 1.05).max(16.0);
+            while covered_men < need_men && routes_used < AI_ROUTE_BUDGET {
+                // Prefer idle armies; when actively under siege, also divert armies marching on offensives.
+                let allow_divert = t.siege > 0.0;
+                let candidate = self
+                    .armies
+                    .iter()
+                    .filter(|a| {
+                        if a.owner != pid || a.embarked || a.in_combat || a.landing_penalty_days > 0.0 || assigned.contains(&a.id) {
+                            return false;
+                        }
+                        if great_circle_km(a.lat, a.lon, tl, to) < 135.0 {
+                            return false;
+                        }
+                        if !a.waypoints.is_empty() {
+                            if !allow_divert {
+                                return false;
+                            }
+                            let d_to_siege = great_circle_km(a.lat, a.lon, tl, to);
+                            if d_to_siege > 650.0 {
+                                return false;
+                            }
+                            // Never pull an army already defending another threatened friendly site.
+                            let defending_other = a.waypoints.last().is_some_and(|w| {
+                                threats.iter().any(|ot| great_circle_km(w.0, w.1, ot.lat, ot.lon) < 170.0)
+                            });
+                            if defending_other {
+                                return false;
+                            }
+                        }
+                        let pinned_elsewhere = threats.iter().any(|ot| {
+                            great_circle_km(ot.lat, ot.lon, tl, to) > 100.0
+                                && great_circle_km(a.lat, a.lon, ot.lat, ot.lon) < 135.0
+                                && self
+                                    .armies
+                                    .iter()
+                                    .filter(|x| x.owner == pid && x.id != a.id && great_circle_km(x.lat, x.lon, ot.lat, ot.lon) < 135.0)
+                                    .map(|x| x.men_k)
+                                    .sum::<f32>()
+                                    < ot.enemy_men * 0.75
+                        });
+                        !pinned_elsewhere
+                    })
+                    .map(|a| (a.id, a.men_k, great_circle_km(a.lat, a.lon, tl, to), !a.waypoints.is_empty()))
+                    .min_by(|a, b| a.3.cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)));
+                let Some((cid, cmen, _, _)) = candidate else { break };
+                // Hold the city walls unless we clearly outnumber the invader on open ground nearby.
+                let sally = enemy_id.filter(|_| {
+                    enemy_pos.is_some_and(|(el, eo)| great_circle_km(el, eo, tl, to) < 200.0)
+                        && covered_men + cmen > enemy_men * 1.25
+                });
+                let ok = if let Some(eid) = sally {
+                    self.order_army_pursue(world, cid, PursuitTarget::Army(eid)).is_ok()
+                } else {
+                    self.order_army(world, cid, tl, to).is_ok()
                 };
-                if self.order_army(world, id, dest_lat, dest_lon).is_ok() {
-                    return self.ai_fleet_order(world, pid);
+                if ok {
+                    covered_men += cmen;
+                    assigned.push(cid);
+                    routes_used += 1;
+                } else {
+                    assigned.push(cid);
                 }
             }
         }
 
-        // 2b. Intercept any enemy army deep inside our own land influence (never charging into their fortified city).
-        if let Some((el, eo, emen)) = self
+        // 2c. Coordinated interception of invaders deep inside our territory (using live pursuit).
+        if routes_used < AI_ROUTE_BUDGET {
+            if let Some((eid, el, eo, emen)) = self
+                .armies
+                .iter()
+                .filter(|a| {
+                    if a.owner == pid || a.embarked {
+                        return false;
+                    }
+                    let f = snap.sample_land(a.lat, a.lon);
+                    let ours = f[pid.min(MAX_POLITIES - 1)];
+                    let theirs = f[a.owner.min(MAX_POLITIES - 1)];
+                    let in_own_city = self
+                        .cities
+                        .iter()
+                        .any(|c| c.owner == a.owner && great_circle_km(a.lat, a.lon, c.lat, c.lon) < 115.0);
+                    ours >= SUPPLIED_LEVEL && ours > theirs && !in_own_city
+                })
+                .map(|a| (a.id, a.lat, a.lon, a.men_k))
+                .max_by(|a, b| a.3.total_cmp(&b.3))
+            {
+                let mut engaged_men: f32 = self
+                    .armies
+                    .iter()
+                    .filter(|a| {
+                        a.owner == pid
+                            && (a.pursue == Some(PursuitTarget::Army(eid))
+                                || great_circle_km(a.lat, a.lon, el, eo) < 140.0
+                                || a.waypoints.last().is_some_and(|w| great_circle_km(w.0, w.1, el, eo) < 160.0))
+                    })
+                    .map(|a| a.men_k)
+                    .sum();
+                if engaged_men < emen * 1.05 {
+                    let mut cands: Vec<(u32, f32, f32)> = self
+                        .armies
+                        .iter()
+                        .filter(|a| {
+                            a.owner == pid
+                                && a.waypoints.is_empty()
+                                && !a.embarked
+                                && !a.in_combat
+                                && a.landing_penalty_days <= 0.0
+                                && !assigned.contains(&a.id)
+                                && great_circle_km(a.lat, a.lon, el, eo) < 650.0
+                        })
+                        .map(|a| (a.id, a.men_k, great_circle_km(a.lat, a.lon, el, eo)))
+                        .collect();
+                    cands.sort_by(|a, b| a.2.total_cmp(&b.2));
+                    let avail_total: f32 = engaged_men + cands.iter().take(3).map(|c| c.1).sum::<f32>();
+                    if avail_total >= emen * 0.90 {
+                        for (cid, cmen, _) in cands.into_iter().take(3) {
+                            if routes_used >= AI_ROUTE_BUDGET || engaged_men >= emen * 1.25 {
+                                break;
+                            }
+                            if self.order_army_pursue(world, cid, PursuitTarget::Army(eid)).is_ok() {
+                                engaged_men += cmen;
+                                assigned.push(cid);
+                                routes_used += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2d. Hegemon coalition targeting, concentrated offensives, and frontier staging.
+        let hegemon = self.ai_hegemon().filter(|&h| h != pid);
+        let idle: Vec<(u32, f32, f32, f32)> = self
             .armies
             .iter()
             .filter(|a| {
-                if a.owner == pid || a.embarked {
-                    return false;
-                }
-                let f = snap.sample_land(a.lat, a.lon);
-                let ours = f[pid.min(MAX_POLITIES - 1)];
-                let theirs = f[a.owner.min(MAX_POLITIES - 1)];
-                let in_own_city = self
-                    .cities
-                    .iter()
-                    .any(|c| c.owner == a.owner && great_circle_km(a.lat, a.lon, c.lat, c.lon) < 115.0);
-                ours >= SUPPLIED_LEVEL && ours > theirs && !in_own_city
-            })
-            .map(|a| (a.lat, a.lon, a.men_k))
-            .max_by(|a, b| a.2.total_cmp(&b.2))
-        {
-            let already_engaged = self.armies.iter().any(|a| {
                 a.owner == pid
-                    && (great_circle_km(a.lat, a.lon, el, eo) < 140.0
-                        || a.waypoints.last().is_some_and(|w| great_circle_km(w.0, w.1, el, eo) < 160.0))
-            });
-            if !already_engaged {
-                if let Some(&(id, ..)) = idle
-                    .iter()
-                    .filter(|&&(_, al, ao, men)| men >= emen * 0.85 && great_circle_km(al, ao, el, eo) < 650.0)
-                    .min_by(|a, b| great_circle_km(a.1, a.2, el, eo).total_cmp(&great_circle_km(b.1, b.2, el, eo)))
-                {
-                    if self.order_army(world, id, el, eo).is_ok() {
-                        return self.ai_fleet_order(world, pid);
-                    }
-                }
-            }
-        }
+                    && a.waypoints.is_empty()
+                    && !a.embarked
+                    && !a.in_combat
+                    && a.landing_penalty_days <= 0.0
+                    && !assigned.contains(&a.id)
+            })
+            .map(|a| (a.id, a.lat, a.lon, a.men_k))
+            .collect();
 
-        // 2c. Offensive frontier push: don't deadlock on mature maps!
         if let Some(&(id, al, ao, st)) = idle.iter().max_by(|a, b| a.3.total_cmp(&b.3)) {
-            if st >= 0.6 * TARGET_ARMY_LEVY_K && self.sim_days >= AI_CALM_DAYS as f64 {
-                // Count total idle friendly mass near this army so stacked corps know they can push together.
+            if st >= 0.55 * TARGET_ARMY_LEVY_K && self.sim_days >= AI_CALM_DAYS as f64 && routes_used < AI_ROUTE_BUDGET {
+                // Count unassigned idle friendly mass near this army so stacked corps push together.
                 let local_friendly: f32 = idle
                     .iter()
-                    .filter(|&&(_, xl, xo, _)| great_circle_km(al, ao, xl, xo) < 280.0)
+                    .filter(|&&(_, xl, xo, _)| great_circle_km(al, ao, xl, xo) < 320.0)
                     .map(|x| x.3)
                     .sum();
                 let mut best: Option<(f32, f32, f32, f32)> = None; // (lat, lon, score, effective_guard_men)
+                let mut best_blocked: Option<(f32, f32, f32)> = None; // (lat, lon, dist) if too guarded for local mass
                 let sites = self
                     .cities
                     .iter()
                     .filter(|c| c.owner != pid)
-                    .map(|c| (c.lat, c.lon, c.owner, if c.is_capital { 0.55 } else { 0.0 }, 5.0 * c.size))
+                    .map(|c| (c.lat, c.lon, c.owner, if c.is_capital { 0.50 } else { 0.0 }, 5.0 * c.size))
                     .chain(self.ports.iter().filter(|p| p.owner != pid).map(|p| (p.land_lat, p.land_lon, p.owner, 0.0, 2.0)))
                     .collect::<Vec<_>>();
                 for (sl, so, owner, cap, militia_eq) in sites {
+                    let is_heg = hegemon == Some(owner);
+                    let max_d = if is_heg { 1400.0 } else { 950.0 };
                     let d = great_circle_km(al, ao, sl, so);
-                    if d > 950.0 {
+                    if d > max_d {
                         continue;
                     }
                     let field = snap.sample_land(sl, so);
                     let hold = field[owner.min(MAX_POLITIES - 1)];
                     let mine = field[pid.min(MAX_POLITIES - 1)];
-                    // Midpoint check: a mature enemy city can have hold > 1.0 at its dot while
-                    // still sitting right across an active frontier from our territory.
                     let mid = snap.sample_land(0.5 * (al + sl), 0.5 * (ao + so));
-                    let frontier_neighbor = mid[pid.min(MAX_POLITIES - 1)] >= 0.14 || d < 520.0;
+                    let frontier_neighbor = mid[pid.min(MAX_POLITIES - 1)] >= 0.14 || d < 540.0 || is_heg;
                     let marchland = mine > 0.05 && mine >= 0.35 * hold;
                     let weak = hold < 0.55;
                     if !(marchland || weak || frontier_neighbor) {
@@ -4948,71 +5197,158 @@ impl Campaign {
                         .filter(|a| a.owner == owner && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
                         .map(|a| a.men_k)
                         .sum();
-                    // Respect real city fortifications and home-ground defense: never throw a lone
-                    // equal-sized army into a fortified garrison!
                     let def_mult = self.defense_at(world, snap, owner, sl, so).clamp(1.0, 3.0);
                     let eff_guard = guard_men * def_mult + militia_eq;
-                    if guard_men > 1.0 && (local_friendly < guard_men * 1.55 || local_friendly < eff_guard * 0.85) {
-                        continue;
-                    }
-                    if local_friendly < militia_eq * 1.4 {
+                    if (guard_men > 1.0 && (local_friendly < guard_men * 1.45 || local_friendly < eff_guard * 0.85))
+                        || local_friendly < militia_eq * 1.35
+                    {
+                        let b_score = d - if is_heg { 300.0 } else { 0.0 };
+                        if best_blocked.map_or(true, |b| b_score < b.2) {
+                            best_blocked = Some((sl, so, b_score));
+                        }
                         continue;
                     }
                     let guard_pen = eff_guard / TARGET_ARMY_LEVY_K;
-                    let score = d / 650.0 + 1.35 * guard_pen + 0.7 * hold + cap - 0.45 * self.rand();
+                    let coalition_mod = match hegemon {
+                        Some(h) if h == owner => -0.85,
+                        Some(_) => 0.55,
+                        None => 0.0,
+                    };
+                    let score = d / 650.0 + 1.25 * guard_pen + 0.65 * hold + cap + coalition_mod - 0.35 * self.rand();
                     if best.map_or(true, |b| score < b.2) {
                         best = Some((sl, so, score, eff_guard));
                     }
                 }
                 if let Some((sl, so, score, eff_guard)) = best {
-                    if score < 3.1 && self.order_army(world, id, sl, so).is_ok() {
-                        // Commit additional stacked idle armies together when assaulting a guarded site.
+                    if score < 3.2 && self.order_army(world, id, sl, so).is_ok() {
+                        assigned.push(id);
+                        routes_used += 1;
+                        // Commit up to 3 additional nearby idle corps together as a synchronized strike force.
                         let mut committed = st;
-                        if eff_guard > committed * 0.75 {
+                        if eff_guard > committed * 0.65 {
                             let mut helpers: Vec<(u32, f32)> = idle
                                 .iter()
-                                .filter(|&&(oid, xl, xo, men)| oid != id && men >= 12.0 && great_circle_km(al, ao, xl, xo) < 280.0)
+                                .filter(|&&(oid, xl, xo, men)| {
+                                    oid != id
+                                        && !assigned.contains(&oid)
+                                        && men >= 10.0
+                                        && great_circle_km(al, ao, xl, xo) < 320.0
+                                })
                                 .map(|&(oid, _, _, men)| (oid, men))
                                 .collect();
                             helpers.sort_by(|a, b| b.1.total_cmp(&a.1));
-                            for (hid, hmen) in helpers.into_iter().take(2) {
+                            for (hid, hmen) in helpers.into_iter().take(3) {
+                                if routes_used >= AI_ROUTE_BUDGET || committed >= eff_guard * 1.20 {
+                                    break;
+                                }
                                 if self.order_army(world, hid, sl, so).is_ok() {
                                     committed += hmen;
-                                    if committed >= eff_guard * 1.15 {
-                                        break;
-                                    }
+                                    assigned.push(hid);
+                                    routes_used += 1;
                                 }
                             }
                         }
                     }
+                } else if let Some((bl, bo, _)) = best_blocked {
+                    // Frontier target is too well-guarded for scattered corps: stage idle armies at
+                    // the closest friendly frontier city so they mass into a combined strike force!
+                    if let Some((st_l, st_o)) = my_cities
+                        .iter()
+                        .map(|&(_, cl, co)| (cl, co, great_circle_km(cl, co, bl, bo)))
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(cl, co, _)| (cl, co))
+                    {
+                        let mut staging_cands: Vec<(u32, f32)> = idle
+                            .iter()
+                            .filter(|&&(oid, xl, xo, men)| {
+                                !assigned.contains(&oid) && men >= 10.0 && great_circle_km(xl, xo, st_l, st_o) > 180.0
+                                    && great_circle_km(xl, xo, st_l, st_o) < 1200.0
+                            })
+                            .map(|&(oid, xl, xo, _)| (oid, great_circle_km(xl, xo, st_l, st_o)))
+                            .collect();
+                        staging_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+                        for (sid, _) in staging_cands.into_iter().take(2) {
+                            if routes_used >= AI_ROUTE_BUDGET {
+                                break;
+                            }
+                            if self.order_army(world, sid, st_l, st_o).is_ok() {
+                                assigned.push(sid);
+                                routes_used += 1;
+                            }
+                        }
+                    }
+                } else if let Some((rl, ro)) = self
+                    .cities
+                    .iter()
+                    .filter(|c| c.owner != pid && hegemon.map_or(true, |h| c.owner == h))
+                    .map(|c| (c.lat, c.lon, great_circle_km(al, ao, c.lat, c.lon)))
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(la, lo, _)| (la, lo))
+                {
+                    // Rear-echelon idle army far from any active front: redeploy to the frontier city
+                    // closest to our primary rival so interior armies never rot idle!
+                    if let Some((fl, fo)) = my_cities
+                        .iter()
+                        .map(|&(_, cl, co)| (cl, co, great_circle_km(cl, co, rl, ro)))
+                        .min_by(|a, b| a.2.total_cmp(&b.2))
+                        .map(|(cl, co, _)| (cl, co))
+                    {
+                        if great_circle_km(al, ao, fl, fo) > 260.0 && self.order_army(world, id, fl, fo).is_ok() {
+                            routes_used += 1;
+                        }
+                    }
                 }
-            } else if let Some(cap) = self.cities.iter().find(|c| c.owner == pid && c.is_capital) {
-                if great_circle_km(al, ao, cap.lat, cap.lon) > 150.0 {
-                    let (cl, co) = (cap.lat, cap.lon);
-                    let _ = self.order_army(world, id, cl, co);
+            } else if st < 0.55 * TARGET_ARMY_LEVY_K && routes_used < AI_ROUTE_BUDGET {
+                // Weak remnant: rally-merge into a nearby larger friendly army or pull back to capital to refit.
+                let partner = self
+                    .armies
+                    .iter()
+                    .filter(|a| a.owner == pid && a.id != id && !a.embarked && a.men_k < MAX_CORPS_MEN_K - 6.0)
+                    .map(|a| (a.id, a.lat, a.lon, great_circle_km(al, ao, a.lat, a.lon)))
+                    .filter(|x| x.3 > MERGE_RADIUS_KM && x.3 < 650.0)
+                    .min_by(|a, b| a.3.total_cmp(&b.3));
+                if let Some((pid_army, pl, po, _)) = partner {
+                    if self.order_army(world, id, pl, po).is_ok() {
+                        if let Some(x) = self.armies.iter_mut().find(|x| x.id == id) {
+                            x.merge_into = Some(pid_army);
+                            x.merge_repath_cd = PURSUIT_REPATH_DAYS;
+                        }
+                        routes_used += 1;
+                    }
+                } else if let Some(cap) = self.cities.iter().find(|c| c.owner == pid && c.is_capital) {
+                    if great_circle_km(al, ao, cap.lat, cap.lon) > 150.0 {
+                        let (cl, co) = (cap.lat, cap.lon);
+                        if self.order_army(world, id, cl, co).is_ok() {
+                            routes_used += 1;
+                        }
+                    }
                 }
             }
         }
-        self.ai_fleet_order(world, pid);
+        let fleet_budget = AI_ROUTE_BUDGET.saturating_sub(routes_used).max(2);
+        self.ai_fleet_order(world, pid, hegemon, fleet_budget);
     }
 
-    /// Merge one battered (< 6k) remnant into a nearby friendly army.
+    /// Merge one battered (< 10k) remnant or pair of undersized (<= 18k) corps
+    /// into a nearby friendly army within [`MERGE_RADIUS_KM`].
     fn ai_merge_remnants(&mut self, pid: usize) -> bool {
-        let remnant = self
+        let pair = self
             .armies
             .iter()
-            .filter(|a| a.owner == pid && !a.embarked && !a.in_combat && a.men_k < 6.0)
-            .map(|a| a.id)
-            .find_map(|id| {
+            .filter(|a| a.owner == pid && !a.embarked && !a.in_combat && a.men_k < 18.0)
+            .map(|a| (a.id, a.men_k))
+            .find_map(|(id, men)| {
                 let partner = self
                     .merge_candidates(id)
                     .into_iter()
                     .filter_map(|o| self.army(o).map(|b| (o, b.men_k)))
-                    .filter(|&(_, m)| m < MAX_CORPS_MEN_K - 0.5)
+                    .filter(|&(_, m)| {
+                        m < MAX_CORPS_MEN_K - 0.5 && (men < 10.0 || (m <= 18.0 && men + m <= MAX_CORPS_MEN_K))
+                    })
                     .max_by(|a, b| a.1.total_cmp(&b.1))?;
                 Some((partner.0, id))
             });
-        match remnant {
+        match pair {
             Some((into, other)) => self.merge_army(into, other).is_ok(),
             None => false,
         }
@@ -5140,59 +5476,219 @@ impl Campaign {
         best.map(|b| b.1)
     }
 
-    fn ai_fleet_order(&mut self, world: &ContinuumWorld, pid: usize) {
-        let idle: Vec<(u32, f32, f32, f32)> = self
+    /// Multi-fleet naval brain: refits battered squadrons, pursues amphibious convoys,
+    /// teams up into 2-fleet wolfpacks against stronger enemy squadrons, escorts
+    /// threatened lanes, and blockades rival arteries (prioritizing any hegemon).
+    fn ai_fleet_order(&mut self, world: &ContinuumWorld, pid: usize, hegemon: Option<usize>, budget: usize) {
+        let mut used = 0usize;
+        let mut assigned: Vec<u32> = Vec::new();
+        let my_ports: Vec<(f32, f32)> = self
+            .ports
+            .iter()
+            .filter(|p| p.owner == pid)
+            .map(|p| (p.water_lat, p.water_lon))
+            .collect();
+
+        // 0. Pull damaged squadrons (< 48% strength) back to the nearest friendly port to refit.
+        if !my_ports.is_empty() {
+            let damaged: Vec<(u32, f32, f32)> = self
+                .fleets
+                .iter()
+                .filter(|f| f.owner == pid && !f.in_combat && f.strength < 48.0)
+                .map(|f| (f.id, f.lat, f.lon))
+                .collect();
+            for (fid, fl, fo) in damaged {
+                if used >= budget {
+                    break;
+                }
+                if let Some(&(pl, po)) = my_ports
+                    .iter()
+                    .min_by(|a, b| great_circle_km(fl, fo, a.0, a.1).total_cmp(&great_circle_km(fl, fo, b.0, b.1)))
+                {
+                    if great_circle_km(fl, fo, pl, po) > FLEET_REFIT_KM * 0.7 {
+                        if self.order_fleet(world, fid, pl, po).is_ok() {
+                            assigned.push(fid);
+                            used += 1;
+                        }
+                    } else {
+                        // Already inside refit radius: hold station until repaired.
+                        assigned.push(fid);
+                    }
+                }
+            }
+        }
+
+        // Gather healthy idle squadrons available for missions.
+        let mut idle: Vec<(u32, f32, f32, f32)> = self
             .fleets
             .iter()
-            .filter(|f| f.owner == pid && f.waypoints.is_empty() && !f.in_combat)
+            .filter(|f| f.owner == pid && f.waypoints.is_empty() && !f.in_combat && !assigned.contains(&f.id))
             .map(|f| (f.id, f.lat, f.lon, f.strength))
             .collect();
-        let Some(&(id, fl, fo, fs)) = idle.first() else { return };
-        // a) Protect our most threatened lane.
-        let own = self
+        if idle.is_empty() || used >= budget {
+            return;
+        }
+
+        // a) Intercept enemy amphibious convoys with live pursuit!
+        let convoys: Vec<(u32, f32, f32)> = self
+            .armies
+            .iter()
+            .filter(|a| a.owner != pid && a.embarked)
+            .map(|a| (a.id, a.lat, a.lon))
+            .collect();
+        for (cid, cl, co) in convoys {
+            if idle.is_empty() || used >= budget {
+                break;
+            }
+            let already = self
+                .fleets
+                .iter()
+                .any(|f| f.owner == pid && f.pursue == Some(PursuitTarget::Army(cid)));
+            if already {
+                continue;
+            }
+            if let Some(pos) = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, &(_, fl, fo, _))| great_circle_km(fl, fo, cl, co) < 1100.0)
+                .min_by(|(_, a), (_, b)| great_circle_km(a.1, a.2, cl, co).total_cmp(&great_circle_km(b.1, b.2, cl, co)))
+                .map(|(i, _)| i)
+            {
+                let (fid, ..) = idle[pos];
+                if self.order_fleet_pursue(world, fid, PursuitTarget::Army(cid)).is_ok() {
+                    idle.remove(pos);
+                    used += 1;
+                }
+            }
+        }
+
+        // b) Protect threatened shipping lanes (pursue the raider if present, else patrol the choke).
+        let weak_lanes: Vec<((f32, f32), f32)> = self
             .lanes
             .iter()
             .filter(|l| l.owner == pid && l.throughput < 0.75)
             .filter_map(|l| l.min_security_pos.map(|p| (p, l.throughput)))
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some(((la, lo), _)) = own {
-            if great_circle_km(fl, fo, la, lo) > 60.0 {
-                let _ = self.order_fleet(world, id, la, lo);
-                return;
+            .collect();
+        for ((la, lo), _) in weak_lanes {
+            if idle.is_empty() || used >= budget {
+                break;
             }
-        }
-        // b) Hunt a nearby enemy fleet or convoy.
-        let prey = self
-            .fleets
-            .iter()
-            // Only hunt squadrons we can plausibly beat.
-            .filter(|f| f.owner != pid && f.strength <= 1.2 * fs)
-            .map(|f| (f.lat, f.lon, great_circle_km(fl, fo, f.lat, f.lon)))
-            .chain(
-                self.armies
-                    .iter()
-                    .filter(|a| a.owner != pid && a.embarked)
-                    .map(|a| (a.lat, a.lon, 0.6 * great_circle_km(fl, fo, a.lat, a.lon))),
-            )
-            .filter(|p| p.2 < 900.0)
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-        if let Some((la, lo, _)) = prey {
-            let _ = self.order_fleet(world, id, la, lo);
-            return;
-        }
-        // c) Blockade the nearest rival lane at its point closest to us.
-        let mut best: Option<(f32, f32, f32)> = None;
-        for l in self.lanes.iter().filter(|l| l.owner != pid) {
-            for &(la, lo) in l.samples.iter().step_by(3) {
-                let d = great_circle_km(fl, fo, la, lo);
-                if d < 1600.0 && best.map_or(true, |b| d < b.2) {
-                    best = Some((la, lo, d));
+            let already = self.fleets.iter().any(|f| {
+                f.owner == pid
+                    && (great_circle_km(f.lat, f.lon, la, lo) < 220.0
+                        || f.waypoints.last().is_some_and(|&(wl, wo)| great_circle_km(wl, wo, la, lo) < 220.0))
+            });
+            if already {
+                continue;
+            }
+            // Check if a rival raider is sitting on the choke; commit a wolfpack if needed.
+            let raider = self
+                .fleets
+                .iter()
+                .filter(|f| f.owner != pid && great_circle_km(f.lat, f.lon, la, lo) < 320.0)
+                .map(|f| (f.id, f.strength))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((rid, rstr)) = raider {
+                let mut order: Vec<usize> = (0..idle.len()).collect();
+                order.sort_by(|&i, &j| {
+                    great_circle_km(idle[i].1, idle[i].2, la, lo).total_cmp(&great_circle_km(idle[j].1, idle[j].2, la, lo))
+                });
+                let pack_str: f32 = order.iter().take(2).map(|&i| idle[i].3).sum();
+                if pack_str >= rstr * 0.90 {
+                    let mut chosen: Vec<u32> = Vec::new();
+                    let mut acc = 0.0f32;
+                    for &i in order.iter().take(2) {
+                        if used >= budget || acc >= rstr * 1.15 {
+                            break;
+                        }
+                        let fid = idle[i].0;
+                        if self.order_fleet_pursue(world, fid, PursuitTarget::Fleet(rid)).is_ok() {
+                            chosen.push(fid);
+                            acc += idle[i].3;
+                            used += 1;
+                        }
+                    }
+                    idle.retain(|x| !chosen.contains(&x.0));
+                }
+            } else if let Some(pos) = idle
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| great_circle_km(a.1, a.2, la, lo).total_cmp(&great_circle_km(b.1, b.2, la, lo)))
+                .map(|(i, _)| i)
+            {
+                let (fid, fl, fo, _) = idle[pos];
+                if great_circle_km(fl, fo, la, lo) > 60.0 && self.order_fleet(world, fid, la, lo).is_ok() {
+                    idle.remove(pos);
+                    used += 1;
                 }
             }
         }
-        if let Some((la, lo, d)) = best {
-            if d > 80.0 {
-                let _ = self.order_fleet(world, id, la, lo);
+
+        // c) Wolfpack hunt of nearby enemy squadrons (team 1-2 fleets together via live pursuit).
+        if !idle.is_empty() && used < budget {
+            let enemies: Vec<(u32, f32, f32, f32)> = self
+                .fleets
+                .iter()
+                .filter(|f| f.owner != pid)
+                .map(|f| (f.id, f.lat, f.lon, f.strength))
+                .collect();
+            for (eid, el, eo, estr) in enemies {
+                if idle.is_empty() || used >= budget {
+                    break;
+                }
+                let mut near: Vec<(usize, f32)> = idle
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, great_circle_km(f.1, f.2, el, eo)))
+                    .filter(|&(_, d)| d < 950.0)
+                    .collect();
+                if near.is_empty() {
+                    continue;
+                }
+                near.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let pack_str: f32 = near.iter().take(2).map(|&(i, _)| idle[i].3).sum();
+                if pack_str >= estr * 1.10 {
+                    let mut chosen: Vec<u32> = Vec::new();
+                    let mut acc = 0.0f32;
+                    for &(i, _) in near.iter().take(2) {
+                        if used >= budget || acc >= estr * 1.15 {
+                            break;
+                        }
+                        let fid = idle[i].0;
+                        if self.order_fleet_pursue(world, fid, PursuitTarget::Fleet(eid)).is_ok() {
+                            chosen.push(fid);
+                            acc += idle[i].3;
+                            used += 1;
+                        }
+                    }
+                    idle.retain(|x| !chosen.contains(&x.0));
+                }
+            }
+        }
+
+        // d) Blockade rival shipping lanes (prioritizing any hegemon's richest arteries first).
+        for (fid, fl, fo, _) in idle {
+            if used >= budget {
+                break;
+            }
+            let mut best: Option<(f32, f32, f32)> = None;
+            for l in self.lanes.iter().filter(|l| l.owner != pid) {
+                let is_heg = hegemon == Some(l.owner);
+                let cargo_bonus = l.cargo_value.min(3.0) * 180.0 + if is_heg { 350.0 } else { 0.0 };
+                for &(la, lo) in l.samples.iter().step_by(3) {
+                    let d = great_circle_km(fl, fo, la, lo);
+                    if d < 1800.0 {
+                        let score = d - cargo_bonus;
+                        if best.map_or(true, |b| score < b.2) {
+                            best = Some((la, lo, score));
+                        }
+                    }
+                }
+            }
+            if let Some((la, lo, _)) = best {
+                if great_circle_km(fl, fo, la, lo) > 80.0 && self.order_fleet(world, fid, la, lo).is_ok() {
+                    used += 1;
+                }
             }
         }
     }
@@ -5998,7 +6494,11 @@ mod tests {
         c.ports.iter_mut().find(|p| p.id == m.id).unwrap().shipyard_cooldown = 0.0;
         let e = c.can_build_fleet(&snap, 0, m.land_lat, m.land_lon).unwrap_err();
         assert!(e.contains("blockaded"), "{e}");
-        // Decommissioning near the port sends 80% of the crew home.
+        // Decommissioning near the port sends 80% of the crew home (clear any rival raiders built during the 60d tick).
+        c.fleets.retain(|f| f.owner == 0);
+        if let Some(f) = c.fleets.iter_mut().find(|f| f.id == fid) {
+            f.in_combat = false;
+        }
         let (home_port, k) = c.disband_fleet_preview(fid).unwrap();
         assert_eq!(home_port.as_deref(), Some("Marseille"));
         assert!((k - 0.8 * c.fleet(fid).unwrap().crew_k()).abs() < 1e-3);
@@ -6838,5 +7338,88 @@ mod tests {
         }
         assert!(c.army(l_id).is_none(), "Lyon Corps should have auto-merged into Paris Corps upon arrival");
         assert!(c.army(p_id).unwrap().men_k >= 26.5, "Combined corps men: {:.1}k", c.army(p_id).unwrap().men_k);
+    }
+
+    #[test]
+    fn ai_commits_multiple_corps_in_one_turn_and_retreats_battered_army() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let vienna = city(&c, "Vienna");
+        let prague = city(&c, "Prague");
+        let budapest = city(&c, "Budapest");
+        let lemberg = city(&c, "Lemberg");
+
+        // 3 French corps (75k) threaten Vienna; Austria has 3 idle corps at Prague, Budapest, Lemberg.
+        c.armies.clear();
+        for k in 0..3 {
+            c.seed_army(w, 0, &format!("French {k}"), (vienna.lat + 0.01, vienna.lon - 0.03));
+        }
+        c.seed_army(w, aus, "Prague Corps", (prague.lat, prague.lon));
+        c.seed_army(w, aus, "Budapest Corps", (budapest.lat, budapest.lon));
+        c.seed_army(w, aus, "Lemberg Corps", (lemberg.lat, lemberg.lon));
+
+        // Also seed a battered cut-off Austrian detachment deep in enemy territory far from Vienna.
+        let paris = city(&c, "Paris");
+        c.seed_army(w, aus, "Battered Corps", (paris.lat, paris.lon));
+        let battered_id = c.armies.last().unwrap().id;
+        {
+            let b = c.armies.iter_mut().find(|a| a.id == battered_id).unwrap();
+            b.men_k = 8.0;
+            b.supply = SupplyStatus::CutOff;
+        }
+
+        let snap = fake_snapshot(&c);
+        c.ai_act(w, &snap, aus);
+
+        let defending_vienna = c
+            .armies
+            .iter()
+            .filter(|a| {
+                a.owner == aus
+                    && a.id != battered_id
+                    && a.waypoints.last().is_some_and(|wp| great_circle_km(wp.0, wp.1, vienna.lat, vienna.lon) < 160.0)
+            })
+            .count();
+        assert!(
+            defending_vienna >= 2,
+            "AI should dispatch multiple corps in a single turn against a 75k threat (sent {defending_vienna})"
+        );
+        let battered_retreating = !c.army(battered_id).unwrap().waypoints.is_empty();
+        assert!(battered_retreating, "Battered cut-off army should retreat toward friendly territory");
+    }
+
+    #[test]
+    fn ai_hegemon_detection_and_naval_wolfpack_pursuit() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.sim_days = 200.0;
+        // Hand half the map's cities to France (pid 0) -> France becomes hegemon.
+        let half = c.cities.len() / 2;
+        for ci in c.cities.iter_mut().take(half) {
+            ci.owner = 0;
+        }
+        assert_eq!(c.ai_hegemon(), Some(0));
+
+        // Naval wolfpack & convoy pursuit: two 60-strength British squadrons near a 95-strength French squadron
+        // should team up via live pursuit instead of both running away 1v1.
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        c.fleets.clear();
+        let (ch_lat, ch_lon) = deg(49.8, -2.5);
+        c.seed_fleet(w, 0, "French Main", (ch_lat, ch_lon));
+        let enemy_fid = c.fleets[0].id;
+        c.fleets[0].strength = 95.0;
+        c.seed_fleet(w, brit, "Home 1", (deg(50.2, -4.0).0, deg(50.2, -4.0).1));
+        c.seed_fleet(w, brit, "Home 2", (deg(50.3, -1.0).0, deg(50.3, -1.0).1));
+        for f in c.fleets.iter_mut().filter(|f| f.owner == brit) {
+            f.strength = 60.0;
+        }
+        c.ai_fleet_order(w, brit, Some(0), 4);
+        let pursuing = c
+            .fleets
+            .iter()
+            .filter(|f| f.owner == brit && f.pursue == Some(PursuitTarget::Fleet(enemy_fid)))
+            .count();
+        assert_eq!(pursuing, 2, "Two 60-str squadrons should form a wolfpack to pursue a 95-str rival squadron");
     }
 }

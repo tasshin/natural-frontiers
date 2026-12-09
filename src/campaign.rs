@@ -1062,6 +1062,9 @@ pub struct Campaign {
     /// Cooldown (sim-days) until the next AI diplomatic evaluation pass.
     #[serde(default)]
     ai_dip_cd: f32,
+    /// Per-polity fog-of-war intel memory for AI realms (derived, rebuilt on play).
+    #[serde(skip)]
+    ai_intel: Vec<Vec<IntelContact>>,
 }
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
@@ -1472,6 +1475,7 @@ impl Campaign {
             proposals: Vec::new(),
             war_targets: Vec::new(),
             ai_dip_cd: 25.0,
+            ai_intel: Vec::new(),
         }
     }
 
@@ -1783,6 +1787,7 @@ impl Campaign {
         // Vision is derived: sight discs now, the fluid base on the next snapshot.
         self.vision_base = vec![0.0; SNAP_CELLS];
         self.vision = vec![0.0; SNAP_CELLS];
+        self.ai_intel.clear();
         self.refresh_vision();
     }
 
@@ -2283,6 +2288,168 @@ impl Campaign {
     /// Live sight of the player at `(lat, lon)` (always true with fog off).
     pub fn is_visible_to_player(&self, lat: f32, lon: f32) -> bool {
         !self.fog_enabled || self.vision_at(lat, lon) >= VISIBLE_LEVEL
+    }
+
+    /// Exact symmetric fog-of-war sight check for ANY polity `pid` (including AI).
+    /// Applies the same fluid territory, allied shared vision, elevation-boosted
+    /// sight discs, and mountain-ridge LOS shadowing that govern the player.
+    pub fn polity_sees_point(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> bool {
+        if !self.fog_enabled {
+            return true;
+        }
+        if self.live_player() == Some(pid) {
+            return self.is_visible_to_player(lat, lon);
+        }
+        let n = self.polities.len().min(MAX_POLITIES);
+        let land = snap.sample_land(lat, lon);
+        let sea = snap.sample_sea(lat, lon);
+        for o in 0..n {
+            if self.is_friendly(pid, o) && (land[o] >= 0.10 || sea[o] >= 0.12) {
+                return true;
+            }
+        }
+        let check = |obs_la: f32, obs_lo: f32, base_r: f32, hg: bool| -> bool {
+            let r = if hg { self.effective_vision_km(obs_la, obs_lo, base_r) } else { base_r };
+            let d = great_circle_km(obs_la, obs_lo, lat, lon);
+            if d >= r {
+                return false;
+            }
+            let falloff = 1.0 - smoothstep(0.78 * r, r, d);
+            if falloff < VISIBLE_LEVEL {
+                return false;
+            }
+            falloff * self.los_transmittance(obs_la, obs_lo, lat, lon) >= VISIBLE_LEVEL
+        };
+        for c in &self.cities {
+            if self.is_friendly(pid, c.owner) && check(c.lat, c.lon, CITY_VISION_KM, true) {
+                return true;
+            }
+        }
+        for p in &self.ports {
+            if self.is_friendly(pid, p.owner) && check(p.land_lat, p.land_lon, PORT_VISION_KM, false) {
+                return true;
+            }
+        }
+        for a in &self.armies {
+            if self.is_friendly(pid, a.owner) && check(a.lat, a.lon, ARMY_VISION_KM, !a.embarked) {
+                return true;
+            }
+        }
+        for f in &self.fleets {
+            if self.is_friendly(pid, f.owner) && check(f.lat, f.lon, FLEET_VISION_KM, false) {
+                return true;
+            }
+        }
+        for s in &self.scouts {
+            if self.is_friendly(pid, s.owner) && check(s.lat, s.lon, SCOUT_VISION_KM, !s.embarked) {
+                return true;
+            }
+        }
+        for l in &self.lanes {
+            if l.throughput > LANE_VISION_MIN_THROUGHPUT
+                && (self.is_friendly(pid, l.owner) || l.partner_owner.is_some_and(|p| self.is_friendly(pid, p)))
+            {
+                for &(sla, slo) in l.samples.iter().step_by(2) {
+                    if check(sla, slo, LANE_VISION_KM, false) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Refresh AI polity `pid`'s intel contacts using its own live vision (no omniscience).
+    fn update_ai_intel(&mut self, snap: &FieldSnapshot, pid: usize) {
+        if self.ai_intel.len() < self.polities.len() {
+            self.ai_intel.resize_with(self.polities.len(), Vec::new);
+        }
+        let now = self.sim_days;
+        struct SeenUnit {
+            id: u32,
+            kind: ContactKind,
+            owner: usize,
+            name: String,
+            lat: f32,
+            lon: f32,
+            size: f32,
+            live: bool,
+        }
+        let mut seen: Vec<SeenUnit> = Vec::new();
+        for a in self.armies.iter().filter(|a| !self.is_friendly(pid, a.owner)) {
+            let live = self.polity_sees_point(snap, pid, a.lat, a.lon);
+            seen.push(SeenUnit {
+                id: a.id,
+                kind: ContactKind::Army,
+                owner: a.owner,
+                name: a.name.clone(),
+                lat: a.lat,
+                lon: a.lon,
+                size: a.men_k,
+                live,
+            });
+        }
+        for f in self.fleets.iter().filter(|f| !self.is_friendly(pid, f.owner)) {
+            let live = self.polity_sees_point(snap, pid, f.lat, f.lon);
+            seen.push(SeenUnit {
+                id: f.id,
+                kind: ContactKind::Fleet,
+                owner: f.owner,
+                name: f.name.clone(),
+                lat: f.lat,
+                lon: f.lon,
+                size: f.strength,
+                live,
+            });
+        }
+        let mut intel = std::mem::take(&mut self.ai_intel[pid]);
+        let alive_ids: Vec<u32> = seen.iter().map(|s| s.id).collect();
+        intel.retain(|c| alive_ids.contains(&c.entity_id));
+        for s in &seen {
+            match intel.iter_mut().find(|c| c.entity_id == s.id) {
+                Some(c) if s.live => {
+                    c.lat = s.lat;
+                    c.lon = s.lon;
+                    c.size_val = s.size;
+                    c.last_seen_day = now;
+                    c.live_visible = true;
+                }
+                Some(c) => c.live_visible = false,
+                None if s.live => intel.push(IntelContact {
+                    entity_id: s.id,
+                    kind: s.kind,
+                    owner: s.owner,
+                    name: s.name.clone(),
+                    lat: s.lat,
+                    lon: s.lon,
+                    size_val: s.size,
+                    last_seen_day: now,
+                    live_visible: true,
+                }),
+                None => {}
+            }
+        }
+        let mut kept = Vec::with_capacity(intel.len());
+        for c in intel {
+            if c.live_visible {
+                kept.push(c);
+                continue;
+            }
+            if now - c.last_seen_day > INTEL_FADE_DAYS || !self.polities.get(c.owner).is_some_and(|p| p.alive) {
+                continue;
+            }
+            if self.polity_sees_point(snap, pid, c.lat, c.lon) {
+                let near = seen
+                    .iter()
+                    .find(|s| s.id == c.entity_id)
+                    .is_some_and(|s| great_circle_km(s.lat, s.lon, c.lat, c.lon) <= INTEL_CLEAR_KM);
+                if !near {
+                    continue;
+                }
+            }
+            kept.push(c);
+        }
+        self.ai_intel[pid] = kept;
     }
 
     /// Sight radius (km) of one of the player's units on flat ground.
@@ -4572,9 +4739,10 @@ impl Campaign {
 
     /// Re-plot every pursuer toward its quarry (every [`PURSUIT_REPATH_DAYS`]
     /// once the quarry moved [`PURSUIT_REPATH_KM`] off the route's end); drop
-    /// the chase when the quarry is gone, changes element, or (for the player)
-    /// slips out of sight, heading on to its last known position.
-    fn update_pursuits(&mut self, world: &ContinuumWorld, dt: f32) {
+    /// the chase when the quarry is gone, changes element, or slips out of
+    /// live vision (symmetric for both player and AI!), heading on to its
+    /// last known position.
+    fn update_pursuits(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, dt: f32) {
         // (pursuer, owner, name, quarry, cooldown, route end, position)
         type Job = (PursuitTarget, usize, String, PursuitTarget, f32, Option<(f32, f32)>, (f32, f32));
         let mut jobs: Vec<Job> = Vec::new();
@@ -4637,6 +4805,11 @@ impl Campaign {
                 self.push_log(Some(owner), format!("{name} lost sight of {tname}; heading to last known position."));
                 continue;
             }
+            if !mine && !self.polity_sees_point(snap, owner, la, lo) {
+                // Symmetric fog: AI pursuers also lose lock when their quarry escapes into the mist.
+                self.set_pursuit(unit, None);
+                continue;
+            }
             if cd > 0.0 {
                 continue;
             }
@@ -4685,21 +4858,29 @@ impl Campaign {
             if !idle {
                 continue;
             }
+            // Prioritize scouting enemy cities we are at war with (and unscouted ones first!),
+            // falling back to high-friction neighbors when at peace.
             let mut cands: Vec<(f32, f32, f32)> = self
                 .cities
                 .iter()
-                .filter(|c| c.owner != pid)
-                .map(|c| (c.lat, c.lon, great_circle_km(sl, so, c.lat, c.lon)))
-                .filter(|c| (150.0..1600.0).contains(&c.2))
+                .filter(|c| !self.is_friendly(pid, c.owner))
+                .map(|c| {
+                    let d = great_circle_km(sl, so, c.lat, c.lon);
+                    let war_bonus = if self.are_at_war(pid, c.owner) { -450.0 } else { 0.0 };
+                    let fog_bonus = if !self.polity_sees_point(snap, pid, c.lat, c.lon) { -220.0 } else { 0.0 };
+                    let fr_bonus = -self.border_friction(pid, c.owner) * 4.0;
+                    (c.lat, c.lon, d + war_bonus + fog_bonus + fr_bonus)
+                })
+                .filter(|c| great_circle_km(sl, so, c.0, c.1) > 140.0 && great_circle_km(sl, so, c.0, c.1) < 1600.0)
                 .collect();
             if cands.is_empty() {
                 continue;
             }
             cands.sort_by(|a, b| a.2.total_cmp(&b.2));
-            let k = ((self.rand() * cands.len().min(4) as f32) as usize).min(cands.len() - 1);
+            let k = ((self.rand() * cands.len().min(3) as f32) as usize).min(cands.len() - 1);
             let (cl, co, _) = cands[k];
-            // Watch from a standoff short of the city (sight 620 km), clear of its garrison.
-            let (la, lo) = destination(cl, co, bearing(cl, co, sl, so), 220.0);
+            // Watch from a 195 km standoff (inside 320 km scout sight, clear of 95 km army catch radius).
+            let (la, lo) = destination(cl, co, bearing(cl, co, sl, so), 195.0);
             let (la, lo) = world.nearest_land_near(la, lo, self.era, 2).unwrap_or((la, lo));
             let _ = self.order_scout(world, id, la, lo);
         }
@@ -4739,7 +4920,7 @@ impl Campaign {
         self.pulses.retain(|p| p.age < PULSE_DAYS);
         self.refresh_vision();
         self.update_pending_merges(world, dt);
-        self.update_pursuits(world, dt);
+        self.update_pursuits(world, snapshot, dt);
         self.update_intel();
     }
 
@@ -5713,7 +5894,17 @@ impl Campaign {
         if my_cities.is_empty() && my_ports_full.is_empty() {
             return;
         }
-        // Threatened sites (both cities and ports): enemy armies within 500 km or actively besieging.
+        // Refresh this realm's own fog-of-war intel (no AI omniscience).
+        self.update_ai_intel(snap, pid);
+        // Hostile land armies currently inside this realm's (or its allies') live vision.
+        let visible_enemies: Vec<(u32, usize, f32, f32, f32)> = self
+            .armies
+            .iter()
+            .filter(|a| self.are_at_war(pid, a.owner) && !a.embarked && self.polity_sees_point(snap, pid, a.lat, a.lon))
+            .map(|a| (a.id, a.owner, a.lat, a.lon, a.men_k))
+            .collect();
+
+        // Threatened sites (both cities and ports): visible enemy armies within 500 km or actively besieging.
         struct SiteThreat {
             lat: f32,
             lon: f32,
@@ -5735,15 +5926,18 @@ impl Campaign {
             let mut score = if siege > 0.0 { 3.0 + siege } else { 0.0 };
             let mut enemy_men = 0.0_f32;
             let mut closest_enemy: Option<(u32, f32, f32, f32)> = None;
-            for a in self.armies.iter().filter(|a| self.are_at_war(pid, a.owner) && !a.embarked) {
-                let d = great_circle_km(sl, so, a.lat, a.lon);
+            for &(aid, _, al, ao, men) in &visible_enemies {
+                let d = great_circle_km(sl, so, al, ao);
                 if d < 500.0 {
-                    score += (a.men_k / TARGET_ARMY_LEVY_K) * (1.0 - d / 500.0);
-                    enemy_men += a.men_k;
+                    score += (men / TARGET_ARMY_LEVY_K) * (1.0 - d / 500.0);
+                    enemy_men += men;
                     if closest_enemy.map_or(true, |c| d < c.3) {
-                        closest_enemy = Some((a.id, a.lat, a.lon, d));
+                        closest_enemy = Some((aid, al, ao, d));
                     }
                 }
+            }
+            if siege > 0.0 && enemy_men < 1.0 {
+                enemy_men = 18.0;
             }
             if score > 0.05 {
                 threats.push(SiteThreat {
@@ -5763,23 +5957,21 @@ impl Campaign {
             if !near_us {
                 continue;
             }
-            let enemy_men: f32 = self
-                .armies
+            let enemy_men: f32 = visible_enemies
                 .iter()
-                .filter(|a| self.are_at_war(pid, a.owner) && !a.embarked && great_circle_km(ac.lat, ac.lon, a.lat, a.lon) < 220.0)
-                .map(|a| a.men_k)
-                .sum();
-            if enemy_men > 1.0 {
-                threats.push(SiteThreat {
-                    lat: ac.lat,
-                    lon: ac.lon,
-                    siege: ac.siege,
-                    score: 1.8 + 0.5 * ac.siege,
-                    enemy_men,
-                    enemy_id: None,
-                    enemy_pos: None,
-                });
-            }
+                .filter(|&&(_, _, al, ao, _)| great_circle_km(ac.lat, ac.lon, al, ao) < 220.0)
+                .map(|x| x.4)
+                .sum::<f32>()
+                .max(15.0);
+            threats.push(SiteThreat {
+                lat: ac.lat,
+                lon: ac.lon,
+                siege: ac.siege,
+                score: 1.8 + 0.5 * ac.siege,
+                enemy_men,
+                enemy_id: None,
+                enemy_pos: None,
+            });
         }
         threats.sort_by(|a, b| b.score.total_cmp(&a.score));
 
@@ -5804,21 +5996,17 @@ impl Campaign {
         }
 
         // ---- 1. Mobilization & Economic Growth ----
-        // Measure active homeland invasion (enemy armies inside our territory or within 220 km of our sites).
-        let invader_men: f32 = self
-            .armies
+        // Measure active homeland invasion (visible enemy armies inside our territory or within 220 km of our sites).
+        let invader_men: f32 = visible_enemies
             .iter()
-            .filter(|a| {
-                if !self.are_at_war(pid, a.owner) || a.embarked {
-                    return false;
-                }
-                let near_site = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(sl, so, a.lat, a.lon) < 220.0);
-                let f = snap.sample_land(a.lat, a.lon);
+            .filter(|&&(_, eowner, al, ao, _)| {
+                let near_site = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(sl, so, al, ao) < 220.0);
+                let f = snap.sample_land(al, ao);
                 let ours = f[pid.min(MAX_POLITIES - 1)];
-                let theirs = f[a.owner.min(MAX_POLITIES - 1)];
+                let theirs = f[eowner.min(MAX_POLITIES - 1)];
                 near_site || (ours >= SUPPLIED_LEVEL && ours > theirs)
             })
-            .map(|a| a.men_k)
+            .map(|x| x.4)
             .sum();
 
         let roll = self.rand();
@@ -5921,11 +6109,10 @@ impl Campaign {
             if routes_used >= AI_ROUTE_BUDGET {
                 break;
             }
-            let near_enemy: f32 = self
-                .armies
+            let near_enemy: f32 = visible_enemies
                 .iter()
-                .filter(|e| self.are_at_war(pid, e.owner) && !e.embarked && great_circle_km(al, ao, e.lat, e.lon) < 260.0)
-                .map(|e| e.men_k)
+                .filter(|&&(_, _, el, eo, _)| great_circle_km(al, ao, el, eo) < 260.0)
+                .map(|x| x.4)
                 .sum();
             let near_friend: f32 = self
                 .armies
@@ -5941,11 +6128,10 @@ impl Campaign {
                 if defending_own {
                     false
                 } else {
-                    let enemy_at_dest: f32 = self
-                        .armies
+                    let enemy_at_dest: f32 = visible_enemies
                         .iter()
-                        .filter(|e| self.are_at_war(pid, e.owner) && !e.embarked && great_circle_km(dl, do_, e.lat, e.lon) < 210.0)
-                        .map(|e| e.men_k)
+                        .filter(|&&(_, _, el, eo, _)| great_circle_km(dl, do_, el, eo) < 210.0)
+                        .map(|x| x.4)
                         .sum();
                     let friend_at_dest: f32 = self
                         .armies
@@ -6077,25 +6263,22 @@ impl Campaign {
             }
         }
 
-        // 2c. Coordinated interception of invaders deep inside our territory (using live pursuit).
+        // 2c. Coordinated interception of visible invaders deep inside our territory (using live pursuit).
         if routes_used < AI_ROUTE_BUDGET {
-            if let Some((eid, el, eo, emen)) = self
-                .armies
+            if let Some((eid, el, eo, emen)) = visible_enemies
                 .iter()
-                .filter(|a| {
-                    if !self.are_at_war(pid, a.owner) || a.embarked {
-                        return false;
-                    }
-                    let f = snap.sample_land(a.lat, a.lon);
+                .copied()
+                .filter(|&(_, eowner, al, ao, _)| {
+                    let f = snap.sample_land(al, ao);
                     let ours = f[pid.min(MAX_POLITIES - 1)];
-                    let theirs = f[a.owner.min(MAX_POLITIES - 1)];
+                    let theirs = f[eowner.min(MAX_POLITIES - 1)];
                     let in_own_city = self
                         .cities
                         .iter()
-                        .any(|c| c.owner == a.owner && great_circle_km(a.lat, a.lon, c.lat, c.lon) < 115.0);
+                        .any(|c| c.owner == eowner && great_circle_km(al, ao, c.lat, c.lon) < 115.0);
                     ours >= SUPPLIED_LEVEL && ours > theirs && !in_own_city
                 })
-                .map(|a| (a.id, a.lat, a.lon, a.men_k))
+                .map(|(id, _, al, ao, men)| (id, al, ao, men))
                 .max_by(|a, b| a.3.total_cmp(&b.3))
             {
                 let mut engaged_men: f32 = self
@@ -6205,12 +6388,43 @@ impl Campaign {
                     if !(marchland || weak || frontier_neighbor) {
                         continue;
                     }
-                    let guard_men: f32 = self
-                        .armies
-                        .iter()
-                        .filter(|a| self.is_friendly(owner, a.owner) && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
-                        .map(|a| a.men_k)
-                        .sum();
+                    // Fog-respecting garrison estimate: the AI only knows real garrison strength
+                    // if it has live sight or recent (< 20d) scout intel of the site! Unscouted
+                    // sites in the fog carry a cautious unknown-garrison assumption so AI never
+                    // telepathically snipes undefended rear cities or coastal ports.
+                    let site_seen = self.polity_sees_point(snap, pid, sl, so);
+                    let guard_men: f32 = if site_seen {
+                        self.armies
+                            .iter()
+                            .filter(|a| self.is_friendly(owner, a.owner) && !a.embarked && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
+                            .map(|a| a.men_k)
+                            .sum()
+                    } else {
+                        let recent_intel: f32 = self
+                            .ai_intel
+                            .get(pid)
+                            .map(|v| {
+                                v.iter()
+                                    .filter(|c| {
+                                        c.kind == ContactKind::Army
+                                            && self.is_friendly(owner, c.owner)
+                                            && self.sim_days - c.last_seen_day <= 20.0
+                                            && great_circle_km(c.lat, c.lon, sl, so) < 220.0
+                                    })
+                                    .map(|c| c.size_val)
+                                    .sum()
+                            })
+                            .unwrap_or(0.0);
+                        if recent_intel > 0.5 {
+                            recent_intel
+                        } else if cap > 0.1 {
+                            20.0
+                        } else if militia_eq >= 4.0 {
+                            14.0
+                        } else {
+                            10.0
+                        }
+                    };
                     let def_mult = self.defense_at(world, snap, owner, sl, so).clamp(1.0, 3.0);
                     let eff_guard = guard_men * def_mult + militia_eq;
                     if (guard_men > 1.0 && (local_friendly < guard_men * 1.45 || local_friendly < eff_guard * 0.85))
@@ -6344,7 +6558,7 @@ impl Campaign {
             }
         }
         let fleet_budget = AI_ROUTE_BUDGET.saturating_sub(routes_used).max(2);
-        self.ai_fleet_order(world, pid, hegemon, fleet_budget);
+        self.ai_fleet_order(world, snap, pid, hegemon, fleet_budget);
     }
 
     /// Merge one battered (< 10k) remnant or pair of undersized (<= 18k) corps
@@ -6470,7 +6684,11 @@ impl Campaign {
             let hostile: f32 = self
                 .fleets
                 .iter()
-                .filter(|f| self.are_at_war(pid, f.owner) && great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon) < 220.0)
+                .filter(|f| {
+                    self.are_at_war(pid, f.owner)
+                        && great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon) < 220.0
+                        && self.polity_sees_point(snap, pid, f.lat, f.lon)
+                })
                 .map(|f| f.strength)
                 .sum();
             if hostile > 1.2 * FLEET_LAUNCH_STRENGTH {
@@ -6494,10 +6712,10 @@ impl Campaign {
         best.map(|b| b.1)
     }
 
-    /// Multi-fleet naval brain: refits battered squadrons, pursues amphibious convoys,
-    /// teams up into 2-fleet wolfpacks against stronger enemy squadrons, escorts
+    /// Multi-fleet naval brain: refits battered squadrons, pursues VISIBLE amphibious convoys,
+    /// teams up into 2-fleet wolfpacks against VISIBLE enemy squadrons, escorts
     /// threatened lanes, and blockades rival arteries (prioritizing any hegemon).
-    fn ai_fleet_order(&mut self, world: &ContinuumWorld, pid: usize, hegemon: Option<usize>, budget: usize) {
+    fn ai_fleet_order(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, hegemon: Option<usize>, budget: usize) {
         let mut used = 0usize;
         let mut assigned: Vec<u32> = Vec::new();
         let my_ports: Vec<(f32, f32)> = self
@@ -6547,11 +6765,11 @@ impl Campaign {
             return;
         }
 
-        // a) Intercept enemy amphibious convoys with live pursuit!
+        // a) Intercept VISIBLE enemy amphibious convoys with live pursuit!
         let convoys: Vec<(u32, f32, f32)> = self
             .armies
             .iter()
-            .filter(|a| self.are_at_war(pid, a.owner) && a.embarked)
+            .filter(|a| self.are_at_war(pid, a.owner) && a.embarked && self.polity_sees_point(snap, pid, a.lat, a.lon))
             .map(|a| (a.id, a.lat, a.lon))
             .collect();
         for (cid, cl, co) in convoys {
@@ -6599,11 +6817,15 @@ impl Campaign {
             if already {
                 continue;
             }
-            // Check if a rival raider is sitting on the choke; commit a wolfpack if needed.
+            // Check if a VISIBLE rival raider is sitting on the choke; commit a wolfpack if needed.
             let raider = self
                 .fleets
                 .iter()
-                .filter(|f| self.are_at_war(pid, f.owner) && great_circle_km(f.lat, f.lon, la, lo) < 320.0)
+                .filter(|f| {
+                    self.are_at_war(pid, f.owner)
+                        && great_circle_km(f.lat, f.lon, la, lo) < 320.0
+                        && self.polity_sees_point(snap, pid, f.lat, f.lon)
+                })
                 .map(|f| (f.id, f.strength))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((rid, rstr)) = raider {
@@ -6642,12 +6864,12 @@ impl Campaign {
             }
         }
 
-        // c) Wolfpack hunt of nearby enemy squadrons (team 1-2 fleets together via live pursuit).
+        // c) Wolfpack hunt of VISIBLE nearby enemy squadrons (team 1-2 fleets together via live pursuit).
         if !idle.is_empty() && used < budget {
             let enemies: Vec<(u32, f32, f32, f32)> = self
                 .fleets
                 .iter()
-                .filter(|f| self.are_at_war(pid, f.owner))
+                .filter(|f| self.are_at_war(pid, f.owner) && self.polity_sees_point(snap, pid, f.lat, f.lon))
                 .map(|f| (f.id, f.lat, f.lon, f.strength))
                 .collect();
             for (eid, el, eo, estr) in enemies {
@@ -8445,7 +8667,7 @@ mod tests {
         for f in c.fleets.iter_mut().filter(|f| f.owner == brit) {
             f.strength = 60.0;
         }
-        c.ai_fleet_order(w, brit, Some(0), 4);
+        c.ai_fleet_order(w, &FieldSnapshot::new(), brit, Some(0), 4);
         let pursuing = c
             .fleets
             .iter()
@@ -8551,5 +8773,78 @@ mod tests {
         c.accept_proposal(prop.id).unwrap();
         assert!(c.are_allied(0, prop.from));
         assert!(c.are_at_war(0, rus));
+    }
+
+    #[test]
+    fn ai_respects_fog_for_convoys_unscouted_sites_and_pursuit() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        let snap = FieldSnapshot::new();
+
+        // 1. French convoy in open Atlantic fog (outside British 380 km fleet & 300 km port vision):
+        // British fleet at Portsmouth must NOT telepathically detect or pursue it!
+        c.armies.clear();
+        c.fleets.retain(|f| f.owner == brit);
+        let portsmouth = c.ports.iter().find(|p| p.name == "Portsmouth").unwrap().clone();
+        c.fleets.clear();
+        c.seed_fleet(w, brit, "Channel Fleet", (portsmouth.water_lat, portsmouth.water_lon));
+        let brit_fid = c.fleets[0].id;
+        let (fog_la, fog_lo) = deg(46.5, -10.5); // ~750 km SW of Portsmouth, open Bay of Biscay / Atlantic
+        let paris_seed = city(&c, "Paris");
+        c.seed_army(w, 0, "Stealth Convoy", (paris_seed.lat, paris_seed.lon));
+        let conv_id = c.armies[0].id;
+        c.armies[0].lat = fog_la;
+        c.armies[0].lon = fog_lo;
+        c.armies[0].embarked = true;
+        assert!(!c.polity_sees_point(&snap, brit, fog_la, fog_lo), "Convoy should be hidden in Atlantic fog");
+        c.ai_fleet_order(w, &snap, brit, None, 4);
+        assert!(
+            c.fleet(brit_fid).unwrap().pursue.is_none(),
+            "British fleet must not lock onto a convoy hidden in fog"
+        );
+
+        // Once a British picket scout sails near the convoy, Britain sees it and pursues!
+        let picket_id = test_scout(&mut c, brit, deg(47.2, -9.5));
+        c.scouts.iter_mut().find(|s| s.id == picket_id).unwrap().embarked = true;
+        assert!(c.polity_sees_point(&snap, brit, fog_la, fog_lo), "British picket should spot convoy");
+        c.ai_fleet_order(w, &snap, brit, None, 4);
+        assert_eq!(
+            c.fleet(brit_fid).unwrap().pursue,
+            Some(PursuitTarget::Army(conv_id)),
+            "Once spotted by a scout, British fleet pursues the convoy"
+        );
+
+        // If the picket leaves and the convoy slips back into fog, AI pursuit drops symmetrically!
+        c.scouts.clear();
+        c.update_pursuits(w, &snap, 1.0);
+        assert!(
+            c.fleet(brit_fid).unwrap().pursue.is_none(),
+            "AI pursuer must lose lock when quarry escapes into fog"
+        );
+
+        // 2. Unscouted undefended city in fog: AI does not know it is empty until scouted.
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let paris = city(&c, "Paris");
+        c.cities.retain(|ci| ci.owner == aus || ci.id == paris.id);
+        c.ports.retain(|p| p.owner == aus);
+        c.armies.clear();
+        c.sim_days = 60.0;
+        // 16k Austrian detachment ~420 km east of Paris (outside 240 km army sight):
+        // Paris is unscouted (assumes 20k capital garrison), so Austria does NOT recklessly snipe it.
+        let (st_la, st_lo) = deg(48.6, 8.2);
+        c.seed_army(w, aus, "Raider", (st_la, st_lo));
+        c.armies[0].men_k = 16.0;
+        let raider_id = c.armies[0].id;
+        assert!(!c.polity_sees_point(&snap, aus, paris.lat, paris.lon));
+        c.ai_act(w, &snap, aus);
+        let charging_blind = c
+            .army(raider_id)
+            .unwrap()
+            .waypoints
+            .last()
+            .is_some_and(|wp| great_circle_km(wp.0, wp.1, paris.lat, paris.lon) < 120.0);
+        assert!(!charging_blind, "AI should not know an unscouted fogged capital is empty");
     }
 }

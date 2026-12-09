@@ -100,7 +100,12 @@ pub fn find_army_route(
     let army_speed = p.army_speed_km_per_day.max(1.0);
     let convoy_speed = (p.fleet_speed_km_per_day * CONVOY_SPEED_FACTOR).max(1.0);
 
-    let goal_land = world.nearest_land_near(goal.0, goal.1, era, 3)?;
+    let (raw_gx, raw_gy) = world.latlon_to_px(goal.0, goal.1);
+    let goal_land = if world.is_land_px(raw_gx, raw_gy, era) {
+        goal
+    } else {
+        world.nearest_land_near(goal.0, goal.1, era, 3)?
+    };
     let (gx, gy) = world.latlon_to_px(goal_land.0, goal_land.1);
     let goal_comp = world.land_component(gx, gy, era);
 

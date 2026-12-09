@@ -37,7 +37,15 @@ const SOURCE_PERIOD: f32 = 0.1;
 /// Warmup sweeps per frame while the map unfurls after a (re)start.
 const BLOOM_SUBSTEPS_PER_FRAME: u32 = 10;
 /// Screen-space pick radius for markers (px).
+struct OrderSite {
+    name: String,
+    screen: Pos2,
+    land: (f32, f32),
+    water: Option<(f32, f32)>,
+}
+
 const PICK_PX: f32 = 18.0;
+const SITE_SNAP_PX: f32 = 24.0;
 /// Write `runs/<session>/state.json` at least this often (simulated days).
 const LIVE_STATE_PERIOD_DAYS: f64 = 5.0;
 /// Settle sweeps after restoring the fluid from a saved `.field` sidecar.
@@ -1541,6 +1549,43 @@ impl App {
         badges
     }
 
+    fn snap_order_site(&self, pos: Pos2, rect: Rect) -> Option<OrderSite> {
+        let mut best: Option<(f32, OrderSite)> = None;
+        for ci in &self.campaign.cities {
+            if let Some(sp) = self.screen(ci.lat, ci.lon, rect) {
+                let d = sp.distance(pos);
+                if d <= SITE_SNAP_PX && best.as_ref().map_or(true, |b| d < b.0) {
+                    best = Some((
+                        d,
+                        OrderSite {
+                            name: ci.name.clone(),
+                            screen: sp,
+                            land: (ci.lat, ci.lon),
+                            water: None,
+                        },
+                    ));
+                }
+            }
+        }
+        for p in &self.campaign.ports {
+            if let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) {
+                let d = sp.distance(pos);
+                if d <= SITE_SNAP_PX && best.as_ref().map_or(true, |b| d < b.0) {
+                    best = Some((
+                        d,
+                        OrderSite {
+                            name: p.name.clone(),
+                            screen: sp,
+                            land: (p.land_lat, p.land_lon),
+                            water: Some((p.water_lat, p.water_lon)),
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
     fn hits_at(&self, pos: Pos2, rect: Rect, badges: &[UnitBadge]) -> Vec<(f32, Selection)> {
         let mut hits: Vec<(f32, Selection)> = Vec::new();
         for b in badges {
@@ -1819,39 +1864,59 @@ impl App {
                 return;
             }
         }
+        // Right-clicking on or near a City or Port snaps movement orders straight into its center.
+        let snapped_site = click_pos.and_then(|pos| self.snap_order_site(pos, rect));
+        let land_goal = snapped_site.as_ref().map_or((lat, lon), |s| s.land);
+        let sea_goal = snapped_site.as_ref().and_then(|s| s.water).unwrap_or((lat, lon));
+        let site_label = snapped_site.as_ref().map(|s| s.name.as_str());
+
         // Single-unit move keeps the exact classic message; group move issues orders to every selected unit.
         if own_units.len() == 1 {
             let unit = own_units[0];
-            let r = match unit {
+            let (log_ll, r) = match unit {
                 PursuitTarget::Army(id) => {
                     let t = Instant::now();
-                    self.campaign.order_army(&self.world, id, lat, lon).map(|_| {
+                    let res = self.campaign.order_army(&self.world, id, land_goal.0, land_goal.1).map(|_| {
                         let a = self.campaign.army(id).unwrap();
                         let sea = a.waypoints.iter().any(|w| w.2);
+                        let dest = site_label.map_or_else(String::new, |s| format!(" to {s}"));
                         format!(
-                            "{} {} (route {:.0} ms)",
+                            "{} {}{} (route {:.0} ms)",
                             a.name,
                             if sea { "embarks for an amphibious landing" } else { "marches" },
+                            dest,
                             t.elapsed().as_secs_f32() * 1000.0
                         )
-                    })
+                    });
+                    (land_goal, res)
                 }
-                PursuitTarget::Fleet(id) => self
-                    .campaign
-                    .order_fleet(&self.world, id, lat, lon)
-                    .map(|_| format!("{} sets sail", self.campaign.fleet(id).unwrap().name)),
-                PursuitTarget::Scout(id) => self.campaign.order_scout(&self.world, id, lat, lon).map(|_| {
-                    let s = self.campaign.scout(id).unwrap();
-                    let sea = s.waypoints.iter().any(|w| w.2);
-                    format!("{} {}", s.name, if sea { "take to the boats" } else { "ride out" })
-                }),
+                PursuitTarget::Fleet(id) => {
+                    let res = self.campaign.order_fleet(&self.world, id, sea_goal.0, sea_goal.1).map(|_| {
+                        let f = self.campaign.fleet(id).unwrap();
+                        if let Some(site) = snapped_site.as_ref().filter(|s| s.water.is_some()) {
+                            format!("{} sails to {}", f.name, site.name)
+                        } else {
+                            format!("{} sets sail", f.name)
+                        }
+                    });
+                    (sea_goal, res)
+                }
+                PursuitTarget::Scout(id) => {
+                    let res = self.campaign.order_scout(&self.world, id, land_goal.0, land_goal.1).map(|_| {
+                        let s = self.campaign.scout(id).unwrap();
+                        let sea = s.waypoints.iter().any(|w| w.2);
+                        let dest = site_label.map_or_else(String::new, |n| format!(" to {n}"));
+                        format!("{} {}{}", s.name, if sea { "take to the boats" } else { "ride out" }, dest)
+                    });
+                    (land_goal, res)
+                }
             };
             let action = match unit {
                 PursuitTarget::Army(_) => "order_army",
                 PursuitTarget::Fleet(_) => "order_fleet",
                 PursuitTarget::Scout(_) => "order_scout",
             };
-            self.log_action(action, Some((lat, lon)), &r);
+            self.log_action(action, Some(log_ll), &r);
             match r {
                 Ok(m) => {
                     self.ribbons_dirty = true;
@@ -1868,9 +1933,9 @@ impl App {
         let mut first_err: Option<String> = None;
         for &unit in &own_units {
             let res = match unit {
-                PursuitTarget::Army(id) => self.campaign.order_army(&self.world, id, lat, lon),
-                PursuitTarget::Fleet(id) => self.campaign.order_fleet(&self.world, id, lat, lon),
-                PursuitTarget::Scout(id) => self.campaign.order_scout(&self.world, id, lat, lon),
+                PursuitTarget::Army(id) => self.campaign.order_army(&self.world, id, land_goal.0, land_goal.1),
+                PursuitTarget::Fleet(id) => self.campaign.order_fleet(&self.world, id, sea_goal.0, sea_goal.1),
+                PursuitTarget::Scout(id) => self.campaign.order_scout(&self.world, id, land_goal.0, land_goal.1),
             };
             match res {
                 Ok(()) => moved.push(unit),
@@ -1883,7 +1948,8 @@ impl App {
             }
         }
         let r = if !moved.is_empty() {
-            let mut msg = format!("{} ordered", summarize_unit_counts(&moved));
+            let dest = site_label.map_or_else(String::new, |s| format!(" to {s}"));
+            let mut msg = format!("{} ordered{}", summarize_unit_counts(&moved), dest);
             if failed > 0 {
                 msg.push_str(&format!(" ({failed} could not reach)"));
             }
@@ -1891,7 +1957,7 @@ impl App {
         } else {
             Err(first_err.unwrap_or_else(|| "No route for selected units".to_string()))
         };
-        self.log_action("order_group", Some((lat, lon)), &r);
+        self.log_action("order_group", Some(land_goal), &r);
         match r {
             Ok(m) => {
                 self.ribbons_dirty = true;
@@ -4889,6 +4955,27 @@ impl App {
 
         // Show hovered entities (cities, ports, armies, fleets) right at the top of the tooltip!
         let hits = self.hits_at(pos, rect, badges);
+        // When commanding own units, show a brass snap ring on a hovered City/Port target.
+        if self.tool == Tool::Command {
+            let own_sel: Vec<PursuitTarget> = self
+                .selection
+                .units()
+                .into_iter()
+                .filter(|&u| c.target_info(u).is_some_and(|i| i.0 == me))
+                .collect();
+            let hovering_quarry = hits
+                .iter()
+                .filter_map(|(_, sel)| sel.unit())
+                .any(|t| c.target_info(t).is_some_and(|i| i.0 != me));
+            if !own_sel.is_empty() && !hovering_quarry {
+                if let Some(site) = self.snap_order_site(pos, rect) {
+                    let has_land = own_sel.iter().any(|u| matches!(u, PursuitTarget::Army(_) | PursuitTarget::Scout(_)));
+                    if has_land || site.water.is_some() {
+                        painter.circle_stroke(site.screen, 13.5, Stroke::new(1.8, BRASS));
+                    }
+                }
+            }
+        }
         for (_, sel) in hits.iter().take(4) {
             match *sel {
                 Selection::City(id) => {

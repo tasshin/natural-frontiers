@@ -4362,16 +4362,32 @@ impl Campaign {
     /// March (or ship) an army to `(lat, lon)` by the fastest land or amphibious route.
     pub fn order_army(&mut self, world: &ContinuumWorld, army_id: u32, target_lat: f32, target_lon: f32) -> Result<(), String> {
         let a = self.army(army_id).ok_or("No such army")?;
-        // Clicking near any Port (including tiny 1-pixel islands like Malta) snaps
-        // cleanly onto that port's landing pixel so coastal assaults never miss.
-        let (t_lat, t_lon) = self
+        // Clicking near any City (<= 45 km) or Port (<= 55 km, including 1-pixel islands
+        // like Malta) snaps cleanly onto that site's exact center so marches/assaults never miss.
+        let best_city = self
+            .cities
+            .iter()
+            .map(|c| ((c.lat, c.lon), great_circle_km(target_lat, target_lon, c.lat, c.lon)))
+            .filter(|&(_, d)| d <= 45.0)
+            .min_by(|x, y| x.1.total_cmp(&y.1));
+        let best_port = self
             .ports
             .iter()
-            .map(|p| (p, great_circle_km(target_lat, target_lon, p.land_lat, p.land_lon)))
+            .map(|p| ((p.land_lat, p.land_lon), great_circle_km(target_lat, target_lon, p.land_lat, p.land_lon)))
             .filter(|&(_, d)| d <= 55.0)
-            .min_by(|x, y| x.1.total_cmp(&y.1))
-            .map(|(p, _)| (p.land_lat, p.land_lon))
-            .unwrap_or((target_lat, target_lon));
+            .min_by(|x, y| x.1.total_cmp(&y.1));
+        let (t_lat, t_lon) = match (best_city, best_port) {
+            (Some((cp, cd)), Some((pp, pd))) => {
+                if cd <= pd {
+                    cp
+                } else {
+                    pp
+                }
+            }
+            (Some((cp, _)), None) => cp,
+            (None, Some((pp, _))) => pp,
+            (None, None) => (target_lat, target_lon),
+        };
         let ports = self.friendly_ports(a.owner);
         let route = find_army_route(world, self.era, (a.lat, a.lon), (t_lat, t_lon), &ports)
             .ok_or("No route: unreachable overland and no friendly port to embark")?;
@@ -8846,5 +8862,46 @@ mod tests {
             .last()
             .is_some_and(|wp| great_circle_km(wp.0, wp.1, paris.lat, paris.lon) < 120.0);
         assert!(!charging_blind, "AI should not know an unscouted fogged capital is empty");
+    }
+
+    #[test]
+    fn order_army_snaps_into_exact_city_center() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let paris = city(&c, "Paris");
+        let aid = c.armies.iter().find(|a| a.owner == 0).unwrap().id;
+        // Start an army ~150 km away, and click ~25 km off-center from Paris.
+        let (start_la, start_lo) = deg(47.8, 1.9);
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.lat = start_la;
+            a.lon = start_lo;
+            a.waypoints.clear();
+        }
+        let off_lat = paris.lat + 0.18_f32.to_radians();
+        let off_lon = paris.lon - 0.14_f32.to_radians();
+        assert!(great_circle_km(off_lat, off_lon, paris.lat, paris.lon) < 35.0);
+        c.order_army(w, aid, off_lat, off_lon).unwrap();
+        let end = *c.army(aid).unwrap().waypoints.last().expect("route has waypoints");
+        let err_km = great_circle_km(end.0, end.1, paris.lat, paris.lon);
+        assert!(
+            err_km < 0.2,
+            "Army order near Paris should end at exact city center, not 0.25-deg pixel center (err {err_km:.2} km)"
+        );
+
+        // Even when the army already stands in the same 0.25-deg cell ~14 km from the city,
+        // clicking the city marches it straight onto the exact city center.
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.lat = paris.lat - 0.10_f32.to_radians();
+            a.lon = paris.lon + 0.08_f32.to_radians();
+            a.waypoints.clear();
+        }
+        c.order_army(w, aid, paris.lat, paris.lon).unwrap();
+        let end2 = *c.army(aid).unwrap().waypoints.last().expect("short march has waypoint");
+        assert!(
+            great_circle_km(end2.0, end2.1, paris.lat, paris.lon) < 0.2,
+            "Short march inside same cell should still land on exact city center"
+        );
     }
 }

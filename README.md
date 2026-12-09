@@ -9,7 +9,7 @@ Rust + `eframe`/`egui` + OpenGL 3.3 core (runs on macOS' GL 4.1 profile; no comp
 ```bash
 # 1. Download & bake real Earth data (NOAA ETOPO 2022 + Natural Earth).
 uv run scripts/bake_world.py        # raw datasets in data/raw/ + data/overlays.bin
-uv run scripts/bake_continuum.py    # data/continuum.bin (1440x720 terrain, rivers, sea classes)
+uv run scripts/bake_continuum.py    # data/continuum.bin (1440x720 sim), data/visual_4k.bin (4K relief), data/places.bin (1,402 places)
 
 # 2. Play.
 cargo run --release
@@ -25,13 +25,15 @@ The prototype that used an H3 hex grid is preserved at the git tag `hex-v1`.
 | `1x 2x 4x 8x` | Simulation speed (1x = 1.5 simulated days per second) |
 | **Left-drag** | Orbit the globe (a short click never orbits) |
 | **Scroll** | Zoom |
-| **Left-click** | Select a unit / city / port, or use the active tool |
-| **Right-click** | March the selected Army or sail the selected Fleet there |
-| **1 – 5** | Tools: Command, Found City (55), Build Port (60), Raise Army (50), Build Fleet (75) |
-| **X** | Disband the selected Army / decommission the selected Fleet |
-| **Esc** | Back to Command, clear the selection |
+| **Left-click** | Select a unit / city / port (Shift-click, Shift/Cmd-drag box, or double-click to multi-select), or use the active build tool |
+| **Right-click** | March / sail selected unit(s) (snaps cleanly into hovered City or Port centers), or right-click a visible enemy unit to **Pursue** |
+| **1 – 6** | Command Dock: Command, Found City (55), Build Port (60), Raise Army (50), Build Fleet (75), Raise Scout (20) |
+| **S / M / H / X** | Split army (`S`), Combine / rally-merge selected armies (`M`), Hold (`H`), Disband / decommission (`X`) |
+| **D / L / O** | Diplomacy tab (`D`), Imperial Ledger (`L`), collapsible Outliner (`O`) |
+| **F12 / F9** | Save bug-report bundle to `runs/latest/reports/` (`F12`), live GPU pixel debug inspector (`F9`) |
+| **Esc** | Back to Command, close modals, or clear selection |
 
-The top bar has the Era selector (Ancient, Napoleonic, Rail, Modern), the Theater selector (Europe & Med, Eurasia, Americas, Custom Start) and overlay toggles (Sea Control, Shipping Lanes, Rivers, Coastlines, Ref Borders, Ref Cities). In **Custom Start**, click any land on Earth to found your capital; regional AI rivals rise around it.
+The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with budget/levy breakdowns on hover), clickable Siege/Choke/Dispatch alerts, clock controls, Ledger (`L`), and the Menu dropdown (Theater, Era, Restart, Save/Load, F12 Report, F9 Debug). The bottom-right strip toggles Fog, Sea Control, Shipping Lanes, Place Names, Map lines, and the Chronicle ticker. In **Custom Start**, click any land on Earth to found your capital; regional AI rivals rise around it.
 
 ## How it plays
 
@@ -44,7 +46,9 @@ The top bar has the Era selector (Ancient, Napoleonic, Rail, Modern), the Theate
 - **Combat** is continuous attrition between rival armies within ~130 km and fleets within ~175 km, weighted by men (or hull strength), supply, terrain and nearby cities. Casualties are tallied as war dead.
 - **Capture**: an enemy army that overwhelms local influence, or holds an undefended City or Port for ~4 days, takes it. If a capital falls, the capital moves.
 - **Economy**: harvest is the arable land under your fluid, integrated from the GPU field; add maritime trade, subtract upkeep.
-- **Regional AI** founds frontier cities, builds ports and fleets, defends threatened cities, pushes contested marchlands, raids weakly held sites (including amphibious raids), and patrols or blockades shipping lanes.
+- **Military Fog of War & Scouts**: relief and coastlines stay legible like an atlas, while enemy armies, fleets, scouts, sieges, and blockades hide outside live vision until spotted (leaving fading 45-day last-seen intel ghosts). Sight scales with elevation (+35% horizon at 2,000 m) and shadows behind mountain ridges. AI realms obey the exact same per-polity LOS fog and intel memory. Fast Scouts (`[6]`) ride overland or launch dispatch boats from any coast.
+- **Diplomacy & Alliances (`D`)**: campaigns open at Peace (`Peace`, `War`, `Alliance`), with border friction, opinion, defensive/coalition calls to arms, shared allied vision/supply/trade lanes, and Allied War Target beacons.
+- **Regional AI**: multi-order theater turns (up to 6 routes/turn) with tactical retreats, siege defense, frontier staging, rally-merging, wartime mobilization, naval wolfpacks, convoy hunting, and symmetric fog-of-war scouting.
 
 ## Code map
 
@@ -54,16 +58,18 @@ The top bar has the Era selector (Ancient, Napoleonic, Rail, Modern), the Theate
 | `src/gpu_sim.rs` | Influence PDE as a 4-attachment MRT fragment-shader ping-pong (fp32 fields), source splatting, 240x120 readback |
 | `src/continuum_globe.rs` | Displaced-relief globe, live influence wash, sea-control sheen, coast / river / border lines, lane and route ribbons |
 | `src/pathfind.rs` | 8-connected A* on the raster (antimeridian wrap, great-circle heuristic), string pulling + Chaikin smoothing, amphibious army routes |
-| `src/campaign.rs` | Entities, GPU source construction, lanes, movement, supply, combat, capture, economy, AI, theater presets |
-| `src/main.rs` | The `egui` application: real-time loop, HUD, markers, input |
+| `src/campaign.rs` | Entities, GPU source construction, sea lanes & trade trunks, movement, supply, combat, fog/LOS & scouts, diplomacy, economy, AI, theater presets |
+| `src/telemetry.rs` | Session event log (`runs/latest/events.jsonl`), periodic snapshots, save/load with `.field` sidecars, F12 bug-report bundles |
+| `src/main.rs` | The `egui` application: real-time loop, full-bleed grand-strategy HUD, markers, outliner, ledger, input |
 
 ## Development
 
 ```bash
-cargo test                                          # continuum, pathfind, campaign, gpu_sim, globe
-cargo run --release --example continuum_smoke      # real-GPU PDE calibration + geography checks + screenshot
+cargo test --release                                # 81 unit & integration tests
+cargo run --release --example soak_sim -- --days 500 # headless multi-power balance soak (~125 days/s)
+cargo run --release --example continuum_smoke       # real-GPU PDE calibration + geography checks + screenshot
 ```
 
 `continuum_smoke` measures how far influence blooms on open plains in every era, down the Nile, Danube and Mississippi, and against the Alps, Himalaya and Sahara. It then runs the Europe & Med preset for 200 days, checks who holds which capital and sea, and writes `continuum_smoke.ppm`.
 
-To capture the running app headlessly, set `NF_SCREENSHOT=out.ppm`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_ERA=rail` and `NF_SELECT_ARMY=1`.
+To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, and `NF_DEMO_SCOUT=lat,lon`. See `PLAN.md` for the full living roadmap and phase notes.

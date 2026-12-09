@@ -1,6 +1,6 @@
 # Natural Frontiers — Living Design & Engineering Plan
 
-> Last updated: 2026-12-09 (Phase 0–6 & symmetric AI fog on `main`, original hex prototype tagged `hex-v1` @ `5e3e70d`).
+> Last updated: 2026-12-10 (`main` @ `b99a9eb`, 81 passing tests; original hex prototype tagged `hex-v1` @ `5e3e70d`).
 
 ## Core Thesis
 Real Earth geography drives power projection, logistics, and conflict on a smooth continuous globe — no hexes, no scripted historical railroads. Cities radiate authority like a terrain-guided fluid (pouring down fertile valleys and rivers, pooling in basins, stalling at mountains and deserts), armies project mobile pressure wakes, ports open shipping-lane pipes across oceans, and fleets project naval sea control that protects or chokes strategic straits.
@@ -75,8 +75,13 @@ Implemented (`src/campaign.rs`, `src/main.rs`):
 - **Allied War Target coordination:** Players with allies can mark any hostile City or Port (`Mark Allied Target`) to place a pulsing beacon on the globe that allied AI armies strongly prioritize (1,800 km reach).
 - **Organic AI diplomacy & Coalitions (`ai_diplomacy`):** After calm days, AI realms organically ignite border-friction wars, sign war-exhaustion peace treaties, forge bilateral alliances, and send interactive **Diplomatic Dispatches** (Alliance, Peace, and Grand Coalition invites against a runaway hegemon) surfaced in the top bar and the `Diplomacy [D]` tab.
 
-### Phase 4b — Optional Formal Peace Borders *(Deferred)*
-- Treaties and peace settlements could optionally crystallize formal borders (snapping to rivers, ridges, or equilibrium contours) with claims when fluid influence drifts across them.
+### Phase 4b — Alliance Strain, Concessions & Endgame Betrayal *(Next Up)*
+Playtesting (Day 1261 Europe campaign) showed that a permanent AI ally feels overly powerful because `ai_diplomacy()` never calls `break_alliance()` — Britain stayed allied at `-53.7` opinion and `54.6` border friction against a 39-city French hegemon.
+- **Graduated subsidy / concession demands:** When an ally's opinion drops below ~`-15` (hegemon fear, border friction, or strapped treasury beside a wealthy partner), send a Diplomatic Dispatch demanding gold subsidies scaled to the partner's economy. Paying grants an opinion boost + loyalty cooldown; refusing or letting it expire breaks the pact.
+- **Endgame balance-of-power break:** Once a realm grows past hegemon size (~45%+ of cities) or few other powers survive, an ally's fear outgrows bribery and they dissolve the alliance (the 45-day break truce gives fair warning to redeploy fleets and fortify coasts before a final coalition war).
+- **Proactive subsidies in `Diplomacy [D]`:** Let the player send gold to prop up a struggling ally or court a neutral power.
+- **Inspector polish:** Surface a disabled `Mark Allied Target` hint (or quick `Declare War`) on peaceful foreign cities so it is obvious why targeting requires War.
+- *Optional deferred follow-up:* Formal peace borders snapping to rivers/ridges/equilibrium contours with claims on drift.
 
 ### Phase 5a — 4K Visual Relief, Coast-Masked Fluids & Real Place Names *(Done)*
 Implemented (`scripts/bake_continuum.py`, `src/continuum.rs`, `src/continuum_globe.rs`, `src/campaign.rs`, `src/main.rs`, `examples/continuum_smoke.rs`):
@@ -103,7 +108,9 @@ Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian g
 - **Bottom-center Command & Build Dock:** 6 brass-accented tool buttons (`[1]–[6]`) with gold costs, active counts, and a 1-line placement hint pill when building.
 - **Bottom-right Map Layers & Event Ticker:** compact `Fog / Sea / Lanes / Names / Map / Log` pill bar plus collapsible 4-line recent chronicle feed.
 - **Imperial Ledger (`L`):** centered tabbed modal (`Great Powers`, `Trade & Lanes`, `Chronicle`) where clicking a polity pans to its capital.
-- Also completed right ahead of this phase: **Regional AI Overhaul** (`src/campaign.rs` — 2.5–4d multi-order theater turns up to 6 routes/turn, live tactical retreat & siege diversion, multi-corps defense & pursuit interception, wartime war-chest mobilization & 28-city/10-port expansion, frontier staging & remnant rally-merging, hegemon coalition targeting, and multi-fleet naval wolfpacks + convoy pursuit).
+- Also completed right ahead of / right after this phase:
+  - **Regional AI Overhaul (`96ca48e`):** 2.5–4d multi-order theater turns up to 6 routes/turn, live tactical retreat & siege diversion, multi-corps defense & pursuit interception, wartime war-chest mobilization & 28-city/10-port expansion, frontier staging & remnant rally-merging, hegemon coalition targeting, and multi-fleet naval wolfpacks + convoy pursuit.
+  - **Exact City/Port order snapping (`b99a9eb`):** `find_army_route` preserves exact `(lat, lon)` on passable land instead of quantizing to 0.25° pixel centers; right-clicking within `24 px` on screen (or `45 km` City / `55 km` Port in `order_army`) snaps armies/scouts dead-center onto the site and fleets onto port harbour water, with a brass hover snap ring and destination toast.
 
 ---
 
@@ -112,6 +119,7 @@ Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian g
 - AI early amphibious raids hit undefended coastal ports aggressively (less churn after Phase 1, but still worth watching).
 - Americas soak still stalls (no captures in the second half), and Peru runs a deficit on thin Andean harvest. Both predate Phase 1.
 - Soak scores use the CPU field approximation, where harvest runs lower than on the GPU field (France: ~1.2–2 vs ~4 gold/day). Export wealth and trade also come out ~2× lower there (Brest W 0.41 CPU vs ~1.0 GPU).
-- Russia (Kronstadt ↔ Sevastopol) and Egypt's Red Sea port (Suez) have no intra-realm trunk before the Railway Age: the leg exceeds 3,200 km or the canal is closed. Foreign-port trade waits for the Phase 4 diplomacy hook.
+- Russia (Kronstadt ↔ Sevastopol) and Egypt's Red Sea port (Suez) have no intra-realm trunk before the Railway Age: the leg exceeds 3,200 km or the canal is closed (allied international trunks now connect maritime allies).
 - Peru's CPU-field harvest (~0.09) still leaves it broke in the Americas soak. It now pays off its squadron, so the deficit is far shallower (min −152 vs −339 at `b0b6d94`).
+- AI realms currently never call `break_alliance()` once allied — queued first in Phase 4b.
 - Keep `runs/` and `saves/` gitignored so local telemetry and saves never pollute commits.

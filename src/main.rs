@@ -8,10 +8,10 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    destination, fmt_men, warmup_substeps, Campaign, ContactKind, IntelContact, PursuitTarget, SupplyStatus, TradeTrunk,
-    ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K,
-    MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K,
-    THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    destination, fmt_men, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, ProposalKind, PursuitTarget, SupplyStatus,
+    TradeTrunk, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM,
+    MAX_CORPS_MEN_K, MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM,
+    TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -270,6 +270,7 @@ struct Overlays {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LedgerTab {
+    Diplomacy,
     Powers,
     Trade,
     Chronicle,
@@ -599,6 +600,10 @@ impl App {
             }
             if std::env::var("NF_LEDGER").is_ok() {
                 app.hud.ledger_open = true;
+            }
+            if std::env::var("NF_DIPLOMACY").is_ok() {
+                app.hud.ledger_open = true;
+                app.hud.ledger_tab = LedgerTab::Diplomacy;
             }
             if let Some((la, lo)) = std::env::var("NF_DEMO_SCOUT").ok().and_then(|v| {
                 let (a, b) = v.split_once(',')?;
@@ -1110,12 +1115,18 @@ impl App {
         for l in &c.lanes {
             // Idle feeders draw thin and subtle; trunk arteries bold and bright.
             let vol = lane_volume(l.cargo_value);
-            let col = lighten(c.polities[l.owner].color, 0.25 + 0.25 * vol);
+            let is_allied_lane = l.partner_owner.is_some();
+            let col = if is_allied_lane {
+                [0.92, 0.80, 0.42]
+            } else {
+                lighten(c.polities[l.owner].color, 0.25 + 0.25 * vol)
+            };
             let ribbon = |pts: Vec<Vec3>| RibbonPath {
                 width_scale: 0.55 + 1.30 * vol,
                 ..RibbonPath::new(pts, [col[0], col[1], col[2], 0.55 + 0.42 * vol], l.throughput, true)
             };
-            if !fog || l.owner == me {
+            let ours = l.owner == me || l.partner_owner == Some(me) || c.are_allied(me, l.owner);
+            if !fog || ours {
                 out.push(ribbon(l.waypoints.iter().map(|&(a, b)| latlon_to_unit(a, b)).collect()));
                 continue;
             }
@@ -1214,6 +1225,14 @@ impl App {
             }
             if i.key_pressed(egui::Key::L) {
                 self.hud.ledger_open = !self.hud.ledger_open;
+            }
+            if i.key_pressed(egui::Key::D) {
+                if self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Diplomacy {
+                    self.hud.ledger_open = false;
+                } else {
+                    self.hud.ledger_open = true;
+                    self.hud.ledger_tab = LedgerTab::Diplomacy;
+                }
             }
             if i.key_pressed(egui::Key::O) {
                 self.hud.outliner_open = !self.hud.outliner_open;
@@ -1330,14 +1349,14 @@ impl App {
             .campaign
             .armies
             .iter()
-            .filter(|a| !a.embarked && a.owner != owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .filter(|a| !a.embarked && self.campaign.are_at_war(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
             .map(|a| (a.owner, a.men_k))
             .collect();
         let defenders = self
             .campaign
             .armies
             .iter()
-            .filter(|a| !a.embarked && a.owner == owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .filter(|a| !a.embarked && self.campaign.is_friendly(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
             .count();
 
         if !attackers.is_empty() && defenders > 0 {
@@ -2085,11 +2104,18 @@ impl App {
                 sieges.push((p.land_lat, p.land_lon, Selection::Port(p.id), p.name.clone()));
             }
         }
+        let pending_props: Vec<(String, ProposalKind)> = self
+            .campaign
+            .proposals
+            .iter()
+            .filter(|p| p.to == me)
+            .map(|p| (self.campaign.polity_name(p.from).to_string(), p.kind))
+            .collect();
         let choked_lanes: Vec<(f32, f32, f32)> = self
             .campaign
             .lanes
             .iter()
-            .filter(|l| l.owner == me && l.throughput < 0.60)
+            .filter(|l| (l.owner == me || l.partner_owner == Some(me)) && l.throughput < 0.60)
             .filter_map(|l| l.min_security_pos.map(|(la, lo)| (la, lo, l.throughput)))
             .collect();
         let armies_n = self.campaign.armies.iter().filter(|a| a.owner == me).count();
@@ -2244,6 +2270,32 @@ impl App {
                             focus_site = Some((s.0, s.1, Some(s.2.clone())));
                         }
                     }
+                    if !pending_props.is_empty() {
+                        let label = if pending_props.len() == 1 {
+                            let (ref from, kind) = pending_props[0];
+                            match kind {
+                                ProposalKind::Alliance => format!("Dispatch: {from} offers Alliance"),
+                                ProposalKind::Peace => format!("Dispatch: {from} offers Peace"),
+                                ProposalKind::Coalition(h) => {
+                                    format!("Dispatch: {from} Coalition vs {}", self.campaign.polity_name(h))
+                                }
+                            }
+                        } else {
+                            format!("{} Diplomatic Dispatches", pending_props.len())
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(label).small().strong().color(TEXT_HEAD))
+                                    .fill(Color32::from_rgba_unmultiplied(54, 96, 72, 225))
+                                    .stroke(Stroke::new(1.0, GOOD)),
+                            )
+                            .on_hover_text("Open Diplomacy [D] to respond")
+                            .clicked()
+                        {
+                            self.hud.ledger_open = true;
+                            self.hud.ledger_tab = LedgerTab::Diplomacy;
+                        }
+                    }
                     if !choked_lanes.is_empty() {
                         let label = format!("! {} Lane{} Choked", choked_lanes.len(), if choked_lanes.len() == 1 { "" } else { "s" });
                         if ui
@@ -2315,21 +2367,70 @@ impl App {
                             }
                         });
 
-                        // Imperial Ledger toggle.
+                        // Imperial Ledger & Diplomacy toggles.
+                        let ledger_active = self.hud.ledger_open && self.hud.ledger_tab != LedgerTab::Diplomacy;
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Ledger").color(if self.hud.ledger_open { TEXT_HEAD } else { TEXT_BODY }))
-                                    .fill(if self.hud.ledger_open {
+                                egui::Button::new(RichText::new("Ledger").color(if ledger_active { TEXT_HEAD } else { TEXT_BODY }))
+                                    .fill(if ledger_active {
                                         Color32::from_rgba_unmultiplied(150, 122, 62, 120)
                                     } else {
                                         PILL_BG
                                     })
-                                    .stroke(Stroke::new(1.0, if self.hud.ledger_open { BRASS } else { EDGE_DIM })),
+                                    .stroke(Stroke::new(1.0, if ledger_active { BRASS } else { EDGE_DIM })),
                             )
-                            .on_hover_text("Powers, Trade Trunks & Chronicle (L)")
+                            .on_hover_text("Great Powers, Trade Trunks & Chronicle (L)")
                             .clicked()
                         {
-                            self.hud.ledger_open = !self.hud.ledger_open;
+                            if ledger_active {
+                                self.hud.ledger_open = false;
+                            } else {
+                                self.hud.ledger_open = true;
+                                if self.hud.ledger_tab == LedgerTab::Diplomacy {
+                                    self.hud.ledger_tab = LedgerTab::Powers;
+                                }
+                            }
+                        }
+                        let dip_active = self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Diplomacy;
+                        let dip_lbl = if pending_props.is_empty() {
+                            "Diplomacy".to_string()
+                        } else {
+                            format!("Diplomacy ({})", pending_props.len())
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(dip_lbl).color(if dip_active || !pending_props.is_empty() {
+                                    TEXT_HEAD
+                                } else {
+                                    TEXT_BODY
+                                }))
+                                .fill(if dip_active {
+                                    Color32::from_rgba_unmultiplied(150, 122, 62, 120)
+                                } else if !pending_props.is_empty() {
+                                    Color32::from_rgba_unmultiplied(54, 96, 72, 210)
+                                } else {
+                                    PILL_BG
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if dip_active {
+                                        BRASS
+                                    } else if !pending_props.is_empty() {
+                                        GOOD
+                                    } else {
+                                        EDGE_DIM
+                                    },
+                                )),
+                            )
+                            .on_hover_text("War, Peace, Alliances & Coalitions (D)")
+                            .clicked()
+                        {
+                            if dip_active {
+                                self.hud.ledger_open = false;
+                            } else {
+                                self.hud.ledger_open = true;
+                                self.hud.ledger_tab = LedgerTab::Diplomacy;
+                            }
                         }
 
                         ui.separator();
@@ -2972,16 +3073,28 @@ impl App {
         }
         let mut open = self.hud.ledger_open;
         let mut focus_capital: Option<(f32, f32)> = None;
-        egui::Window::new(RichText::new("IMPERIAL LEDGER").strong().color(TEXT_HEAD))
+        enum DipCmd {
+            DeclareWar(usize),
+            ProposeAlliance(usize),
+            OfferPeace(usize),
+            BreakAlliance(usize),
+            AcceptProp(u32),
+            DeclineProp(u32),
+            ClearTarget,
+        }
+        let mut dip_cmd: Option<DipCmd> = None;
+        let me = self.player();
+        egui::Window::new(RichText::new("IMPERIAL LEDGER & DIPLOMACY").strong().color(TEXT_HEAD))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([540.0, 320.0])
+            .default_size([620.0, 380.0])
             .anchor(Align2::CENTER_CENTER, [0.0, -10.0])
             .frame(card_frame(CARD_BG, BRASS, egui::Margin::same(14.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (tab, lbl) in [
+                        (LedgerTab::Diplomacy, "Diplomacy"),
                         (LedgerTab::Powers, "Great Powers"),
                         (LedgerTab::Trade, "Trade & Lanes"),
                         (LedgerTab::Chronicle, "Chronicle"),
@@ -3006,6 +3119,217 @@ impl App {
                 ui.separator();
                 egui::ScrollArea::vertical().id_source("ledger_body").auto_shrink([false, false]).show(ui, |ui| {
                     match self.hud.ledger_tab {
+                        LedgerTab::Diplomacy => {
+                            let c = &self.campaign;
+                            // Incoming diplomatic dispatches addressed to the player.
+                            let incoming: Vec<_> = c.proposals.iter().filter(|p| p.to == me).cloned().collect();
+                            if !incoming.is_empty() {
+                                ui.label(RichText::new("INCOMING DISPATCHES").small().strong().color(GOOD));
+                                for prop in incoming {
+                                    let from_name = c.polity_name(prop.from);
+                                    let title = match prop.kind {
+                                        ProposalKind::Alliance => format!("{from_name} proposes an Alliance"),
+                                        ProposalKind::Peace => format!("{from_name} offers a Peace Treaty"),
+                                        ProposalKind::Coalition(h) => {
+                                            format!("{from_name} invites you to a Grand Coalition against {}", c.polity_name(h))
+                                        }
+                                    };
+                                    card_frame(PILL_BG, GOOD, egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(RichText::new(title).strong().color(TEXT_HEAD));
+                                                let left = (prop.expires_day - c.sim_days).max(0.0);
+                                                ui.label(
+                                                    RichText::new(format!("{}  •  {left:.0}d left", prop.reason))
+                                                        .small()
+                                                        .color(TEXT_DIM),
+                                                );
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.button(RichText::new("Decline").small().color(TEXT_DIM)).clicked() {
+                                                    dip_cmd = Some(DipCmd::DeclineProp(prop.id));
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new("Accept").small().strong().color(Color32::WHITE))
+                                                            .fill(Color32::from_rgba_unmultiplied(44, 118, 72, 230))
+                                                            .stroke(Stroke::new(1.0, GOOD)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    dip_cmd = Some(DipCmd::AcceptProp(prop.id));
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                                ui.add_space(6.0);
+                            }
+
+                            // Foreign realms relations table.
+                            egui::Grid::new("dip_relations")
+                                .num_columns(5)
+                                .spacing([12.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for h in ["Realm", "Status", "Opinion", "Friction", "Actions"] {
+                                        ui.label(RichText::new(h).small().strong().color(BRASS));
+                                    }
+                                    ui.end_row();
+                                    for i in 0..c.polities.len() {
+                                        if i == me || !c.polities[i].alive {
+                                            continue;
+                                        }
+                                        let p = &c.polities[i];
+                                        let col = c32(lighten(p.color, 0.25), 1.0);
+                                        if ui
+                                            .selectable_label(false, RichText::new(&p.name).strong().color(col))
+                                            .on_hover_text("Click to pan to capital")
+                                            .clicked()
+                                        {
+                                            if let Some(cap) = c.cities.iter().find(|ci| ci.owner == i && ci.is_capital) {
+                                                focus_capital = Some((cap.lat, cap.lon));
+                                            }
+                                        }
+                                        let st = c.dip_state(me, i);
+                                        let truce = c.truce_remaining(me, i);
+                                        let (st_txt, st_col) = match st {
+                                            DipState::War => ("AT WAR".to_string(), BAD),
+                                            DipState::Alliance => ("ALLIED".to_string(), GOOD),
+                                            DipState::Peace if truce > 0.5 => (format!("TRUCE {:.0}d", truce.ceil()), WARN),
+                                            DipState::Peace => ("PEACE".to_string(), TEXT_DIM),
+                                        };
+                                        ui.label(RichText::new(st_txt).small().strong().color(st_col));
+
+                                        let bd = c.opinion_breakdown(me, i);
+                                        let op_col = if bd.total >= 15.0 {
+                                            GOOD
+                                        } else if bd.total <= -15.0 {
+                                            BAD
+                                        } else {
+                                            TEXT_BODY
+                                        };
+                                        ui.label(RichText::new(format!("{:+.0}", bd.total)).monospace().color(op_col))
+                                            .on_hover_ui(|ui| {
+                                                ui.label(RichText::new("OPINION DRIVERS").small().strong().color(BRASS));
+                                                ui.label(RichText::new(format!("Base:             {:+.0}", bd.base)).small().monospace());
+                                                ui.label(
+                                                    RichText::new(format!("Border friction:  {:+.0}", bd.friction_pen))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(if bd.friction_pen < -10.0 { WARN } else { TEXT_BODY }),
+                                                );
+                                                if bd.shared_enemies > 0.0 {
+                                                    ui.label(
+                                                        RichText::new(format!("Shared enemies:   {:+.0}", bd.shared_enemies))
+                                                            .small()
+                                                            .monospace()
+                                                            .color(GOOD),
+                                                    );
+                                                }
+                                                if bd.hegemon_mod.abs() > 0.5 {
+                                                    let lbl = if bd.hegemon_mod > 0.0 { "Hegemon solidarity" } else { "Hegemon threat" };
+                                                    ui.label(
+                                                        RichText::new(format!("{lbl}: {:+.0}", bd.hegemon_mod))
+                                                            .small()
+                                                            .monospace()
+                                                            .color(if bd.hegemon_mod > 0.0 { GOOD } else { BAD }),
+                                                    );
+                                                }
+                                                if bd.state_mod.abs() > 0.5 {
+                                                    ui.label(RichText::new(format!("Current state:    {:+.0}", bd.state_mod)).small().monospace());
+                                                }
+                                            });
+
+                                        let fr = c.border_friction(me, i);
+                                        let fr_col = if fr > 30.0 {
+                                            BAD
+                                        } else if fr > 12.0 {
+                                            WARN
+                                        } else {
+                                            TEXT_DIM
+                                        };
+                                        ui.label(RichText::new(format!("{fr:.0}")).small().monospace().color(fr_col))
+                                            .on_hover_text("Geographic border friction from overlapping land & sea fluid influence");
+
+                                        ui.horizontal(|ui| {
+                                            match st {
+                                                DipState::Peace => {
+                                                    let (will_ally, ally_why) = c.will_accept_alliance(me, i);
+                                                    let ally_btn = ui.add_enabled(
+                                                        will_ally,
+                                                        egui::Button::new(RichText::new("Alliance").small().color(if will_ally { GOOD } else { TEXT_DIM })),
+                                                    );
+                                                    if ally_btn.clicked() {
+                                                        dip_cmd = Some(DipCmd::ProposeAlliance(i));
+                                                    }
+                                                    ally_btn.on_hover_text(&ally_why).on_disabled_hover_text(&ally_why);
+
+                                                    let war_ok = c.can_declare_war(me, i);
+                                                    let war_btn = ui.add_enabled(
+                                                        war_ok.is_ok(),
+                                                        egui::Button::new(RichText::new("Declare War").small().color(if war_ok.is_ok() { BAD } else { TEXT_DIM })),
+                                                    );
+                                                    if war_btn.clicked() {
+                                                        dip_cmd = Some(DipCmd::DeclareWar(i));
+                                                    }
+                                                    if let Err(why) = war_ok {
+                                                        war_btn.on_disabled_hover_text(why);
+                                                    } else {
+                                                        war_btn.on_hover_text("Open hostilities (triggers allies' calls to arms)");
+                                                    }
+                                                }
+                                                DipState::War => {
+                                                    let (will_peace, peace_why) = c.will_accept_peace(me, i);
+                                                    let pbtn = ui.add_enabled(
+                                                        will_peace,
+                                                        egui::Button::new(RichText::new("Offer Peace").small().color(if will_peace { TEXT_HEAD } else { TEXT_DIM })),
+                                                    );
+                                                    if pbtn.clicked() {
+                                                        dip_cmd = Some(DipCmd::OfferPeace(i));
+                                                    }
+                                                    pbtn.on_hover_text(&peace_why).on_disabled_hover_text(&peace_why);
+                                                }
+                                                DipState::Alliance => {
+                                                    if ui
+                                                        .button(RichText::new("Break Alliance").small().color(WARN))
+                                                        .on_hover_text("Dissolve alliance (45d truce before war)")
+                                                        .clicked()
+                                                    {
+                                                        dip_cmd = Some(DipCmd::BreakAlliance(i));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+
+                            // Allied War Target coordination status.
+                            let allies = c.allies_of(me);
+                            if !allies.is_empty() {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("ALLIED WAR TARGET:").small().strong().color(BRASS));
+                                    if let Some(wt) = c.war_target_of(me) {
+                                        ui.label(RichText::new(&wt.label).small().strong().color(TEXT_HEAD));
+                                        if ui.small_button("Pan").clicked() {
+                                            focus_capital = Some((wt.lat, wt.lon));
+                                        }
+                                        if ui.small_button("Clear").clicked() {
+                                            dip_cmd = Some(DipCmd::ClearTarget);
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("None — select a hostile City or Port and click 'Mark Allied Target'")
+                                                .small()
+                                                .color(TEXT_DIM),
+                                        );
+                                    }
+                                });
+                            }
+                        }
                         LedgerTab::Powers => {
                             let c = &self.campaign;
                             let mut order: Vec<usize> = (0..c.polities.len()).collect();
@@ -3072,6 +3396,28 @@ impl App {
         if let Some((la, lo)) = focus_capital {
             self.focus_on(la, lo);
         }
+        if let Some(cmd) = dip_cmd {
+            let r = match cmd {
+                DipCmd::DeclareWar(t) => self.campaign.declare_war(me, t),
+                DipCmd::ProposeAlliance(t) => self.campaign.propose_alliance(me, t),
+                DipCmd::OfferPeace(t) => self.campaign.offer_peace(me, t),
+                DipCmd::BreakAlliance(t) => self.campaign.break_alliance(me, t),
+                DipCmd::AcceptProp(id) => self.campaign.accept_proposal(id),
+                DipCmd::DeclineProp(id) => self.campaign.decline_proposal(id),
+                DipCmd::ClearTarget => {
+                    self.campaign.clear_war_target(me);
+                    Ok("Allied War Target cleared".to_string())
+                }
+            };
+            self.log_action("diplomacy", None, &r);
+            match r {
+                Ok(m) => {
+                    self.ribbons_dirty = true;
+                    self.set_toast(m, true);
+                }
+                Err(e) => self.set_toast(e, false),
+            }
+        }
     }
 
     /// Top-center styled banner for Custom Start or Victory/Defeat (with Restart action).
@@ -3124,6 +3470,9 @@ impl App {
         let mut action: Option<UnitAction> = None;
         let mut next_selection: Option<Selection> = None;
         let mut remove_from_group: Option<PursuitTarget> = None;
+        let mut mark_target: Option<(f32, f32, String)> = None;
+        let mut clear_target = false;
+        let mut open_diplomacy = false;
         let tint = |owner: usize| c32(lighten(c.polities[owner].color, 0.3), 1.0);
         match self.selection.clone() {
             Selection::Army(id) => {
@@ -3380,6 +3729,35 @@ impl App {
                 } else {
                     ui.label(RichText::new("Beyond your sight: garrison and sieges unknown.").small().color(TEXT_DIM));
                 }
+                if ci.owner != me {
+                    let st = c.dip_state(me, ci.owner);
+                    let (lbl, col) = match st {
+                        DipState::War => ("AT WAR", BAD),
+                        DipState::Alliance => ("ALLIED (shared vision & supply)", GOOD),
+                        DipState::Peace => ("AT PEACE", TEXT_DIM),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(lbl).small().strong().color(col));
+                        if st == DipState::War && !c.allies_of(me).is_empty() {
+                            let is_cur = c
+                                .war_target_of(me)
+                                .is_some_and(|wt| great_circle_km(wt.lat, wt.lon, ci.lat, ci.lon) < 50.0);
+                            if is_cur {
+                                if ui.small_button("Clear Allied Target").clicked() {
+                                    clear_target = true;
+                                }
+                            } else if ui
+                                .small_button("Mark Allied Target")
+                                .on_hover_text("Direct allied armies to converge on this city")
+                                .clicked()
+                            {
+                                mark_target = Some((ci.lat, ci.lon, ci.name.clone()));
+                            }
+                        } else if st == DipState::Peace && ui.small_button("Diplomacy [D]").clicked() {
+                            open_diplomacy = true;
+                        }
+                    });
+                }
             }
             Selection::Port(id) => {
                 let Some(p) = c.ports.iter().find(|x| x.id == id) else { return };
@@ -3423,6 +3801,35 @@ impl App {
                     render_site_attack_panel(ui, c, atk);
                 } else {
                     ui.label(RichText::new("Beyond your sight: garrison and sieges unknown.").small().color(TEXT_DIM));
+                }
+                if p.owner != me {
+                    let st = c.dip_state(me, p.owner);
+                    let (lbl, col) = match st {
+                        DipState::War => ("AT WAR", BAD),
+                        DipState::Alliance => ("ALLIED (shared port & trade)", GOOD),
+                        DipState::Peace => ("AT PEACE", TEXT_DIM),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(lbl).small().strong().color(col));
+                        if st == DipState::War && !c.allies_of(me).is_empty() {
+                            let is_cur = c
+                                .war_target_of(me)
+                                .is_some_and(|wt| great_circle_km(wt.lat, wt.lon, p.land_lat, p.land_lon) < 50.0);
+                            if is_cur {
+                                if ui.small_button("Clear Allied Target").clicked() {
+                                    clear_target = true;
+                                }
+                            } else if ui
+                                .small_button("Mark Allied Target")
+                                .on_hover_text("Direct allied armies to converge on this port")
+                                .clicked()
+                            {
+                                mark_target = Some((p.land_lat, p.land_lon, p.name.clone()));
+                            }
+                        } else if st == DipState::Peace && ui.small_button("Diplomacy [D]").clicked() {
+                            open_diplomacy = true;
+                        }
+                    });
                 }
             }
             Selection::Group(units) => {
@@ -3624,6 +4031,18 @@ impl App {
             self.selection.remove_unit(u);
             self.ribbons_dirty = true;
         }
+        if let Some((la, lo, lbl)) = mark_target {
+            self.campaign.set_war_target(me, la, lo, lbl.clone());
+            self.set_toast(format!("Allied War Target set: {lbl}"), true);
+        }
+        if clear_target {
+            self.campaign.clear_war_target(me);
+            self.set_toast("Allied War Target cleared", true);
+        }
+        if open_diplomacy {
+            self.hud.ledger_open = true;
+            self.hud.ledger_tab = LedgerTab::Diplomacy;
+        }
         if let Some(act) = action {
             self.apply_unit_action(act);
         }
@@ -3726,7 +4145,7 @@ impl App {
     fn lanes_section(&mut self, ui: &mut egui::Ui) {
         let me = self.player();
         let c = &self.campaign;
-        let mut mine: Vec<_> = c.lanes.iter().filter(|l| l.owner == me).collect();
+        let mut mine: Vec<_> = c.lanes.iter().filter(|l| l.owner == me || l.partner_owner == Some(me)).collect();
         mine.sort_by(|a, b| b.cargo_value.total_cmp(&a.cargo_value));
         ui.label(RichText::new(format!("SHIPPING LANES ({})", mine.len())).small().strong().color(TEXT_DIM));
         if mine.is_empty() {
@@ -4240,6 +4659,24 @@ impl App {
                         painter.circle_stroke(b, 20.0, Stroke::new(1.5, col));
                     }
                 }
+            }
+        }
+
+        // Pass 3c: Allied War Target beacon on the globe.
+        if let Some(wt) = c.war_target_of(me) {
+            if let Some(sp) = self.screen(wt.lat, wt.lon, rect) {
+                let pulse = 0.5 + 0.5 * (t_anim * 4.5).sin();
+                let r = 18.0 + 4.0 * pulse;
+                let col = Color32::from_rgba_unmultiplied(245, 200, 90, (185.0 + 60.0 * pulse) as u8);
+                painter.circle_stroke(sp, r, Stroke::new(2.0, col));
+                painter.circle_stroke(sp, r + 4.5, Stroke::new(1.2, Color32::from_rgba_unmultiplied(245, 95, 85, 180)));
+                painter.text(
+                    sp + egui::vec2(0.0, -r - 6.0),
+                    Align2::CENTER_BOTTOM,
+                    format!("TARGET: {}", wt.label),
+                    FontId::proportional(10.0),
+                    col,
+                );
             }
         }
 

@@ -485,6 +485,10 @@ pub struct ShippingLane {
     /// Trade trunks routed over this leg.
     #[serde(default)]
     pub trunk_count: u16,
+    /// If `Some(partner)`, this is an allied international sea leg shared between
+    /// `owner` and `partner` (each earns half its trunk revenue and defends it).
+    #[serde(default)]
+    pub partner_owner: Option<usize>,
 }
 
 /// A port-to-port trade route over one realm's sea-leg graph (1..=4 legs,
@@ -891,6 +895,94 @@ mod manpower_serde {
     }
 }
 
+// ---- Diplomacy, alliances & coalitions (Phase 4a) -------------------------
+
+/// Default truce length (sim-days) after signing a peace treaty.
+pub const TRUCE_DAYS: f64 = 75.0;
+/// Cooldown truce (sim-days) after breaking an alliance before war may be declared.
+pub const BREAK_ALLIANCE_TRUCE_DAYS: f64 = 45.0;
+/// Incoming diplomatic proposals expire after this many sim-days if unanswered.
+pub const PROPOSAL_EXPIRY_DAYS: f64 = 45.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DipState {
+    Peace,
+    War,
+    Alliance,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DipRelation {
+    pub state: DipState,
+    /// Sim-day when active truce expires (blocks war declarations until then).
+    #[serde(default)]
+    pub truce_until: f64,
+    /// Geography-driven border friction (`0..100`) from overlapping fluid influence.
+    #[serde(default)]
+    pub friction: f32,
+    /// Transparent attitude score (`-100..+100`) computed from geography & wars.
+    #[serde(default)]
+    pub opinion: f32,
+    /// Sim-day when `state` last changed.
+    #[serde(default)]
+    pub changed_day: f64,
+}
+
+impl DipRelation {
+    fn new(state: DipState) -> Self {
+        Self {
+            state,
+            truce_until: 0.0,
+            friction: 0.0,
+            opinion: match state {
+                DipState::Alliance => 35.0,
+                DipState::Peace => 10.0,
+                DipState::War => -40.0,
+            },
+            changed_day: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalKind {
+    Alliance,
+    Peace,
+    /// Form an alliance and jointly declare war on this runaway hegemon.
+    Coalition(usize),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DipProposal {
+    pub id: u32,
+    pub from: usize,
+    pub to: usize,
+    pub kind: ProposalKind,
+    pub created_day: f64,
+    pub expires_day: f64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WarTarget {
+    pub owner: usize,
+    pub lat: f32,
+    pub lon: f32,
+    pub label: String,
+    pub set_day: f64,
+}
+
+/// Transparent breakdown of why realm `b` feels a given opinion toward `a`.
+#[derive(Clone, Debug)]
+pub struct OpinionBreakdown {
+    pub base: f32,
+    pub friction_pen: f32,
+    pub shared_enemies: f32,
+    pub hegemon_mod: f32,
+    pub state_mod: f32,
+    pub total: f32,
+}
+
 // ---------------------------------------------------------------------------
 // Campaign
 // ---------------------------------------------------------------------------
@@ -958,6 +1050,18 @@ pub struct Campaign {
     /// Vision from the player's own fluid fields (rebuilt each snapshot).
     #[serde(skip)]
     vision_base: Vec<f32>,
+    /// Symmetric `N x N` diplomatic relation matrix (Peace, War, Alliance).
+    #[serde(default)]
+    pub relations: Vec<Vec<DipRelation>>,
+    /// Pending diplomatic proposals addressed to the player (or awaiting reply).
+    #[serde(default)]
+    pub proposals: Vec<DipProposal>,
+    /// Allied war targets marked on the globe so coalition armies converge.
+    #[serde(default)]
+    pub war_targets: Vec<WarTarget>,
+    /// Cooldown (sim-days) until the next AI diplomatic evaluation pass.
+    #[serde(default)]
+    ai_dip_cd: f32,
 }
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
@@ -1364,6 +1468,10 @@ impl Campaign {
             intel: Vec::new(),
             vision: vec![0.0; SNAP_CELLS],
             vision_base: vec![0.0; SNAP_CELLS],
+            relations: Vec::new(),
+            proposals: Vec::new(),
+            war_targets: Vec::new(),
+            ai_dip_cd: 25.0,
         }
     }
 
@@ -1396,10 +1504,11 @@ impl Campaign {
                 c.seed_fleet(world, i, name, ll(la, lo));
             }
         }
+        c.ensure_relations(DipState::Peace);
         let player = &c.polities[0].name;
         c.push_log(
             Some(0),
-            format!("{theater}: you lead {player}. Space pauses; right-click to march and sail."),
+            format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
         );
         c.refresh_vision();
         c
@@ -1475,6 +1584,7 @@ impl Campaign {
             self.seed_army(world, pid, &format!("Host of {cname}"), (cl, co));
         }
         self.awaiting_capital = false;
+        self.ensure_relations(DipState::Peace);
         self.lanes_dirty = true;
         self.push_log(Some(0), format!("{name} founded as your capital; {} rivals rise around you.", self.polities.len() - 1));
         self.refresh_vision();
@@ -1664,6 +1774,12 @@ impl Campaign {
             }
             self.log_seq = self.log_seq.max(base + self.log.len() as u64);
         }
+        // Pre-Phase-4a saves have no diplomacy matrix: default to War so older
+        // campaigns keep fighting seamlessly on load.
+        if self.relations.len() != self.polities.len() {
+            self.relations.clear();
+            self.ensure_relations(DipState::War);
+        }
         // Vision is derived: sight discs now, the fluid base on the next snapshot.
         self.vision_base = vec![0.0; SNAP_CELLS];
         self.vision = vec![0.0; SNAP_CELLS];
@@ -1694,6 +1810,440 @@ impl Campaign {
 
     pub fn scout(&self, id: u32) -> Option<&Scout> {
         self.scouts.iter().find(|s| s.id == id)
+    }
+
+    // ---- Diplomacy, alliances & coalitions (Phase 4a) ---------------------
+
+    fn ensure_relations(&mut self, default_state: DipState) {
+        let n = self.polities.len();
+        if self.relations.len() == n && self.relations.iter().all(|r| r.len() == n) {
+            return;
+        }
+        self.relations = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        if i == j {
+                            DipRelation::new(DipState::Alliance)
+                        } else {
+                            DipRelation::new(default_state)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+
+    pub fn dip_state(&self, a: usize, b: usize) -> DipState {
+        if a == b {
+            return DipState::Alliance;
+        }
+        self.relations
+            .get(a)
+            .and_then(|row| row.get(b))
+            .map_or(DipState::War, |r| r.state)
+    }
+
+    pub fn are_at_war(&self, a: usize, b: usize) -> bool {
+        a != b && self.dip_state(a, b) == DipState::War
+    }
+
+    pub fn are_allied(&self, a: usize, b: usize) -> bool {
+        a != b && self.dip_state(a, b) == DipState::Alliance
+    }
+
+    pub fn is_friendly(&self, a: usize, b: usize) -> bool {
+        a == b || self.are_allied(a, b)
+    }
+
+    pub fn allies_of(&self, pid: usize) -> Vec<usize> {
+        (0..self.polities.len())
+            .filter(|&o| o != pid && self.polities[o].alive && self.are_allied(pid, o))
+            .collect()
+    }
+
+    pub fn enemies_of(&self, pid: usize) -> Vec<usize> {
+        (0..self.polities.len())
+            .filter(|&o| o != pid && self.polities[o].alive && self.are_at_war(pid, o))
+            .collect()
+    }
+
+    pub fn truce_remaining(&self, a: usize, b: usize) -> f64 {
+        self.relations
+            .get(a)
+            .and_then(|r| r.get(b))
+            .map_or(0.0, |rel| (rel.truce_until - self.sim_days).max(0.0))
+    }
+
+    pub fn border_friction(&self, a: usize, b: usize) -> f32 {
+        self.relations
+            .get(a)
+            .and_then(|r| r.get(b))
+            .map_or(0.0, |rel| rel.friction)
+    }
+
+    pub fn opinion_breakdown(&self, a: usize, b: usize) -> OpinionBreakdown {
+        let base = 10.0;
+        let friction = self.border_friction(a, b);
+        let friction_pen = -0.8 * friction;
+        let common_enemies = (0..self.polities.len())
+            .filter(|&k| k != a && k != b && self.polities[k].alive && self.are_at_war(a, k) && self.are_at_war(b, k))
+            .count();
+        let shared_enemies = (common_enemies as f32 * 35.0).min(70.0);
+        let heg = self.ai_hegemon();
+        let hegemon_mod = match heg {
+            Some(h) if h == a || h == b => -45.0,
+            Some(_) => 35.0,
+            None => 0.0,
+        };
+        let state_mod = match self.dip_state(a, b) {
+            DipState::Alliance => 25.0,
+            DipState::Peace => 0.0,
+            DipState::War => -45.0,
+        };
+        let total = (base + friction_pen + shared_enemies + hegemon_mod + state_mod).clamp(-100.0, 100.0);
+        OpinionBreakdown {
+            base,
+            friction_pen,
+            shared_enemies,
+            hegemon_mod,
+            state_mod,
+            total,
+        }
+    }
+
+    pub fn opinion(&self, a: usize, b: usize) -> f32 {
+        self.opinion_breakdown(a, b).total
+    }
+
+    /// Force a diplomatic state directly (internal + tests).
+    pub fn set_relation_state(&mut self, a: usize, b: usize, state: DipState, truce_until: f64) {
+        if a == b || a >= self.polities.len() || b >= self.polities.len() {
+            return;
+        }
+        self.ensure_relations(DipState::Peace);
+        let day = self.sim_days;
+        for (i, j) in [(a, b), (b, a)] {
+            self.relations[i][j].state = state;
+            self.relations[i][j].truce_until = truce_until.max(self.relations[i][j].truce_until);
+            self.relations[i][j].changed_day = day;
+        }
+        if state != DipState::War {
+            self.clear_hostilities_between(a, b);
+        }
+        self.lanes_dirty = true;
+        self.refresh_opinions();
+        self.refresh_vision();
+    }
+
+    /// Clear active sieges, pursuits, and war targets when two realms stop fighting.
+    fn clear_hostilities_between(&mut self, a: usize, b: usize) {
+        for c in &mut self.cities {
+            if (c.owner == a && c.siege_by == Some(b)) || (c.owner == b && c.siege_by == Some(a)) {
+                c.siege = 0.0;
+                c.siege_by = None;
+            }
+        }
+        for p in &mut self.ports {
+            if (p.owner == a && p.siege_by == Some(b)) || (p.owner == b && p.siege_by == Some(a)) {
+                p.siege = 0.0;
+                p.siege_by = None;
+            }
+        }
+        let target_owner = |armies: &[Army], fleets: &[Fleet], scouts: &[Scout], t: PursuitTarget| -> Option<usize> {
+            match t {
+                PursuitTarget::Army(id) => armies.iter().find(|x| x.id == id).map(|x| x.owner),
+                PursuitTarget::Fleet(id) => fleets.iter().find(|x| x.id == id).map(|x| x.owner),
+                PursuitTarget::Scout(id) => scouts.iter().find(|x| x.id == id).map(|x| x.owner),
+            }
+        };
+        let armies_snap = self.armies.clone();
+        let fleets_snap = self.fleets.clone();
+        let scouts_snap = self.scouts.clone();
+        for x in &mut self.armies {
+            if let Some(t) = x.pursue {
+                if let Some(to) = target_owner(&armies_snap, &fleets_snap, &scouts_snap, t) {
+                    if (x.owner == a && to == b) || (x.owner == b && to == a) {
+                        x.pursue = None;
+                    }
+                }
+            }
+        }
+        for x in &mut self.fleets {
+            if let Some(t) = x.pursue {
+                if let Some(to) = target_owner(&armies_snap, &fleets_snap, &scouts_snap, t) {
+                    if (x.owner == a && to == b) || (x.owner == b && to == a) {
+                        x.pursue = None;
+                    }
+                }
+            }
+        }
+        // Clear pending proposals of superseded kinds between a and b.
+        self.proposals.retain(|p| {
+            let same_pair = (p.from == a && p.to == b) || (p.from == b && p.to == a);
+            !same_pair
+        });
+    }
+
+    fn refresh_opinions(&mut self) {
+        let n = self.polities.len();
+        if self.relations.len() != n {
+            return;
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let op = self.opinion(i, j);
+                self.relations[i][j].opinion = op;
+                self.relations[j][i].opinion = op;
+            }
+        }
+    }
+
+    /// Put all living realms at war with one another (used in combat/soak tests).
+    pub fn declare_war_all(&mut self) {
+        let n = self.polities.len();
+        self.ensure_relations(DipState::War);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                self.set_relation_state(i, j, DipState::War, 0.0);
+            }
+        }
+    }
+
+    pub fn can_declare_war(&self, a: usize, b: usize) -> Result<(), String> {
+        if a == b || a >= self.polities.len() || b >= self.polities.len() {
+            return Err("Invalid realm".into());
+        }
+        if !self.polities[a].alive || !self.polities[b].alive {
+            return Err("That realm has fallen".into());
+        }
+        match self.dip_state(a, b) {
+            DipState::War => return Err(format!("Already at war with {}", self.polity_name(b))),
+            DipState::Alliance => return Err(format!("Break your alliance with {} first", self.polity_name(b))),
+            DipState::Peace => {}
+        }
+        let rem = self.truce_remaining(a, b);
+        if rem > 0.5 {
+            return Err(format!("Truce with {} holds for {:.0} more days", self.polity_name(b), rem.ceil()));
+        }
+        Ok(())
+    }
+
+    /// Declare war between `a` (aggressor) and `b` (defender), invoking defensive
+    /// and coalition calls to arms for their allies.
+    pub fn declare_war(&mut self, a: usize, b: usize) -> Result<String, String> {
+        self.can_declare_war(a, b)?;
+        self.set_relation_state(a, b, DipState::War, 0.0);
+        let (an, bn) = (self.polity_name(a).to_string(), self.polity_name(b).to_string());
+        self.push_log(Some(a), format!("{an} declares war on {bn}!"));
+
+        // Defensive call to arms: b's allies join against a (unless also allied to a).
+        let b_allies = self.allies_of(b);
+        for ally in b_allies {
+            if ally != a && !self.are_allied(ally, a) && !self.are_at_war(ally, a) {
+                self.set_relation_state(ally, a, DipState::War, 0.0);
+                let aln = self.polity_name(ally).to_string();
+                self.push_log(Some(ally), format!("{aln} honors its alliance with {bn} and joins the war against {an}!"));
+            }
+        }
+        // Offensive coalition call: a's allies join against b if b is a hegemon or they have no truce/alliance with b.
+        let heg = self.ai_hegemon();
+        let a_allies = self.allies_of(a);
+        for ally in a_allies {
+            if ally != b
+                && !self.are_allied(ally, b)
+                && !self.are_at_war(ally, b)
+                && (heg == Some(b) || self.truce_remaining(ally, b) <= 0.0)
+            {
+                self.set_relation_state(ally, b, DipState::War, 0.0);
+                let aln = self.polity_name(ally).to_string();
+                self.push_log(Some(ally), format!("{aln} marches alongside {an} against {bn}!"));
+            }
+        }
+        Ok(format!("{an} declared war on {bn}"))
+    }
+
+    /// Evaluate whether `target` will accept an Alliance from `proposer`.
+    pub fn will_accept_alliance(&self, proposer: usize, target: usize) -> (bool, String) {
+        if proposer == target || proposer >= self.polities.len() || target >= self.polities.len() {
+            return (false, "Invalid realm".into());
+        }
+        if !self.polities[proposer].alive || !self.polities[target].alive {
+            return (false, "Realm has fallen".into());
+        }
+        if self.are_allied(proposer, target) {
+            return (false, "Already allied".into());
+        }
+        if self.are_at_war(proposer, target) {
+            return (false, "Make peace first".into());
+        }
+        let heg = self.ai_hegemon();
+        let anti_heg = heg.is_some_and(|h| h != proposer && h != target);
+        if !anti_heg && self.allies_of(target).len() >= 2 {
+            return (false, format!("{} already holds 2 alliances", self.polity_name(target)));
+        }
+        let op = self.opinion(proposer, target);
+        let threshold = if anti_heg { -10.0 } else { 5.0 };
+        if op >= threshold {
+            let why = if anti_heg {
+                format!("Will accept (opinion {op:+.0}; united against {})", self.polity_name(heg.unwrap()))
+            } else {
+                format!("Will accept (opinion {op:+.0})")
+            };
+            (true, why)
+        } else {
+            (false, format!("Refuses (opinion {op:+.0}, needs {threshold:+.0}+)"))
+        }
+    }
+
+    pub fn propose_alliance(&mut self, proposer: usize, target: usize) -> Result<String, String> {
+        let (ok, why) = self.will_accept_alliance(proposer, target);
+        if !ok {
+            return Err(why);
+        }
+        self.set_relation_state(proposer, target, DipState::Alliance, 0.0);
+        let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
+        self.push_log(Some(proposer), format!("{pn} and {tn} forge an Alliance! (Shared vision, supply & trade)"));
+        // If either ally is already fighting a third party that isn't allied to the other, share the war against a hegemon.
+        if let Some(h) = self.ai_hegemon() {
+            if h != proposer && h != target && (self.are_at_war(proposer, h) || self.are_at_war(target, h)) {
+                if !self.are_at_war(proposer, h) {
+                    self.set_relation_state(proposer, h, DipState::War, 0.0);
+                }
+                if !self.are_at_war(target, h) {
+                    self.set_relation_state(target, h, DipState::War, 0.0);
+                }
+            }
+        }
+        Ok(format!("Alliance signed with {tn}"))
+    }
+
+    pub fn break_alliance(&mut self, a: usize, b: usize) -> Result<String, String> {
+        if !self.are_allied(a, b) {
+            return Err(format!("Not allied with {}", self.polity_name(b)));
+        }
+        let until = self.sim_days + BREAK_ALLIANCE_TRUCE_DAYS;
+        self.set_relation_state(a, b, DipState::Peace, until);
+        let (an, bn) = (self.polity_name(a).to_string(), self.polity_name(b).to_string());
+        self.push_log(Some(a), format!("{an} dissolves its alliance with {bn} ({BREAK_ALLIANCE_TRUCE_DAYS:.0}d truce)."));
+        Ok(format!("Alliance with {bn} ended"))
+    }
+
+    /// Evaluate whether `target` will accept a white peace from `proposer`.
+    pub fn will_accept_peace(&self, proposer: usize, target: usize) -> (bool, String) {
+        if !self.are_at_war(proposer, target) {
+            return (false, "Not at war".into());
+        }
+        let war_age = self
+            .relations
+            .get(proposer)
+            .and_then(|r| r.get(target))
+            .map_or(0.0, |rel| (self.sim_days - rel.changed_day).max(0.0));
+        if war_age < 20.0 {
+            return (false, format!("Too soon for peace ({:.0}d left)", (20.0 - war_age).ceil()));
+        }
+        let my_men: f32 = self.armies.iter().filter(|a| a.owner == proposer).map(|a| a.men_k).sum();
+        let their_men: f32 = self.armies.iter().filter(|a| a.owner == target).map(|a| a.men_k).sum();
+        let their_wars = self.enemies_of(target).len();
+        let their_health = self.polities[target].manpower_health();
+        let heg_elsewhere = self.ai_hegemon().is_some_and(|h| h != proposer && h != target);
+        // Willing to settle if war has dragged on, they face multiple wars/hegemon, are exhausted, or don't dominate us.
+        let willing = war_age >= 55.0
+            || their_wars >= 2
+            || heg_elsewhere
+            || their_health < 0.55
+            || self.polities[target].treasury < 15.0
+            || my_men >= their_men * 0.75;
+        if willing {
+            (true, format!("Will accept peace ({TRUCE_DAYS:.0}d truce)"))
+        } else {
+            (false, format!("{} believes it holds the upper hand", self.polity_name(target)))
+        }
+    }
+
+    pub fn offer_peace(&mut self, proposer: usize, target: usize) -> Result<String, String> {
+        let (ok, why) = self.will_accept_peace(proposer, target);
+        if !ok {
+            return Err(why);
+        }
+        let until = self.sim_days + TRUCE_DAYS;
+        self.set_relation_state(proposer, target, DipState::Peace, until);
+        let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
+        self.push_log(Some(proposer), format!("{pn} and {tn} sign a Peace Treaty ({TRUCE_DAYS:.0}d truce)."));
+        Ok(format!("Peace signed with {tn} ({TRUCE_DAYS:.0}d truce)"))
+    }
+
+    pub fn accept_proposal(&mut self, id: u32) -> Result<String, String> {
+        let idx = self.proposals.iter().position(|p| p.id == id).ok_or("Dispatch expired")?;
+        let prop = self.proposals.remove(idx);
+        if !self.polities.get(prop.from).is_some_and(|p| p.alive) || !self.polities.get(prop.to).is_some_and(|p| p.alive) {
+            return Err("That realm has fallen".into());
+        }
+        let fnm = self.polity_name(prop.from).to_string();
+        let tnm = self.polity_name(prop.to).to_string();
+        match prop.kind {
+            ProposalKind::Alliance => {
+                self.set_relation_state(prop.from, prop.to, DipState::Alliance, 0.0);
+                self.push_log(Some(prop.to), format!("{tnm} accepts {fnm}'s Alliance! (Shared vision, supply & trade)"));
+                Ok(format!("Allied with {fnm}"))
+            }
+            ProposalKind::Peace => {
+                self.set_relation_state(prop.from, prop.to, DipState::Peace, self.sim_days + TRUCE_DAYS);
+                self.push_log(Some(prop.to), format!("{tnm} and {fnm} sign Peace ({TRUCE_DAYS:.0}d truce)."));
+                Ok(format!("Peace signed with {fnm}"))
+            }
+            ProposalKind::Coalition(heg) => {
+                self.set_relation_state(prop.from, prop.to, DipState::Alliance, 0.0);
+                if heg != prop.from && heg != prop.to && self.polities.get(heg).is_some_and(|p| p.alive) {
+                    if !self.are_at_war(prop.to, heg) {
+                        self.set_relation_state(prop.to, heg, DipState::War, 0.0);
+                    }
+                    if !self.are_at_war(prop.from, heg) {
+                        self.set_relation_state(prop.from, heg, DipState::War, 0.0);
+                    }
+                }
+                let hnm = self.polity_name(heg).to_string();
+                self.push_log(Some(prop.to), format!("{tnm} joins {fnm}'s Grand Coalition against {hnm}!"));
+                Ok(format!("Joined Coalition with {fnm} vs {hnm}"))
+            }
+        }
+    }
+
+    pub fn decline_proposal(&mut self, id: u32) -> Result<String, String> {
+        let idx = self.proposals.iter().position(|p| p.id == id).ok_or("Dispatch expired")?;
+        let prop = self.proposals.remove(idx);
+        let fnm = self.polity_name(prop.from).to_string();
+        Ok(format!("Declined proposal from {fnm}"))
+    }
+
+    pub fn set_war_target(&mut self, owner: usize, lat: f32, lon: f32, label: String) {
+        self.war_targets.retain(|w| w.owner != owner);
+        self.war_targets.push(WarTarget {
+            owner,
+            lat,
+            lon,
+            label: label.clone(),
+            set_day: self.sim_days,
+        });
+        let nm = self.polity_name(owner).to_string();
+        self.push_log(Some(owner), format!("{nm} marks {label} as the Allied War Target."));
+    }
+
+    pub fn clear_war_target(&mut self, owner: usize) {
+        self.war_targets.retain(|w| w.owner != owner);
+    }
+
+    pub fn war_target_of(&self, owner: usize) -> Option<&WarTarget> {
+        self.war_targets.iter().find(|w| w.owner == owner)
+    }
+
+    /// War targets set by any ally of `pid` (used by allied AI realms to converge).
+    pub fn allied_war_targets(&self, pid: usize) -> Vec<WarTarget> {
+        self.war_targets
+            .iter()
+            .filter(|w| self.are_allied(pid, w.owner))
+            .cloned()
+            .collect()
     }
 
     // ---- Military fog of war ------------------------------------------------
@@ -1835,15 +2385,19 @@ impl Campaign {
         reach.max(60.0)
     }
 
-    /// Sight discs `(lat, lon, base_radius_km, high_ground_bonus)` of `pid`'s assets.
+    /// Sight discs `(lat, lon, base_radius_km, high_ground_bonus)` of `pid`'s
+    /// and its allies' assets (allies share live vision through the fog).
     fn sight_discs(&self, pid: usize) -> Vec<(f32, f32, f32, bool)> {
         let mut d = Vec::new();
-        d.extend(self.cities.iter().filter(|c| c.owner == pid).map(|c| (c.lat, c.lon, CITY_VISION_KM, true)));
-        d.extend(self.ports.iter().filter(|p| p.owner == pid).map(|p| (p.land_lat, p.land_lon, PORT_VISION_KM, false)));
-        d.extend(self.armies.iter().filter(|a| a.owner == pid).map(|a| (a.lat, a.lon, ARMY_VISION_KM, !a.embarked)));
-        d.extend(self.fleets.iter().filter(|f| f.owner == pid).map(|f| (f.lat, f.lon, FLEET_VISION_KM, false)));
-        d.extend(self.scouts.iter().filter(|s| s.owner == pid).map(|s| (s.lat, s.lon, SCOUT_VISION_KM, !s.embarked)));
-        for l in self.lanes.iter().filter(|l| l.owner == pid && l.throughput > LANE_VISION_MIN_THROUGHPUT) {
+        d.extend(self.cities.iter().filter(|c| self.is_friendly(pid, c.owner)).map(|c| (c.lat, c.lon, CITY_VISION_KM, true)));
+        d.extend(self.ports.iter().filter(|p| self.is_friendly(pid, p.owner)).map(|p| (p.land_lat, p.land_lon, PORT_VISION_KM, false)));
+        d.extend(self.armies.iter().filter(|a| self.is_friendly(pid, a.owner)).map(|a| (a.lat, a.lon, ARMY_VISION_KM, !a.embarked)));
+        d.extend(self.fleets.iter().filter(|f| self.is_friendly(pid, f.owner)).map(|f| (f.lat, f.lon, FLEET_VISION_KM, false)));
+        d.extend(self.scouts.iter().filter(|s| self.is_friendly(pid, s.owner)).map(|s| (s.lat, s.lon, SCOUT_VISION_KM, !s.embarked)));
+        for l in self.lanes.iter().filter(|l| {
+            (self.is_friendly(pid, l.owner) || l.partner_owner.is_some_and(|p| self.is_friendly(pid, p)))
+                && l.throughput > LANE_VISION_MIN_THROUGHPUT
+        }) {
             d.extend(l.samples.iter().step_by(2).map(|&(la, lo)| (la, lo, LANE_VISION_KM, false)));
         }
         d
@@ -1903,15 +2457,25 @@ impl Campaign {
         self.vision = vis;
     }
 
-    /// Rebuild the fluid part of the player's vision from a fresh snapshot.
+    /// Rebuild the fluid part of the player's vision from a fresh snapshot
+    /// (including allied polities' territory & sea control).
     fn rebuild_vision_base(&mut self, snap: &FieldSnapshot) {
         if self.vision_base.len() != SNAP_CELLS {
             self.vision_base = vec![0.0; SNAP_CELLS];
         }
         let Some(me) = self.live_player().filter(|&p| p < MAX_POLITIES) else { return };
+        let shared: Vec<usize> = (0..self.polities.len().min(MAX_POLITIES))
+            .filter(|&p| self.is_friendly(me, p))
+            .collect();
         for (i, v) in self.vision_base.iter_mut().enumerate() {
-            let land = snap.land.get(i).map_or(0.0, |c| c[me]);
-            let sea = snap.sea.get(i).map_or(0.0, |c| c[me]);
+            let land = snap
+                .land
+                .get(i)
+                .map_or(0.0, |c| shared.iter().map(|&p| c[p]).fold(0.0f32, f32::max));
+            let sea = snap
+                .sea
+                .get(i)
+                .map_or(0.0, |c| shared.iter().map(|&p| c[p]).fold(0.0f32, f32::max));
             *v = smoothstep(0.05, 0.14, land).max(smoothstep(0.06, 0.16, sea));
         }
     }
@@ -2021,11 +2585,11 @@ impl Campaign {
         out
     }
 
-    /// `(land_lat, land_lon, water_lat, water_lon)` of `pid`'s ports.
+    /// `(land_lat, land_lon, water_lat, water_lon)` of `pid`'s and its allies' ports.
     pub fn friendly_ports(&self, pid: usize) -> Vec<(f32, f32, f32, f32)> {
         self.ports
             .iter()
-            .filter(|p| p.owner == pid)
+            .filter(|p| self.is_friendly(pid, p.owner))
             .map(|p| (p.land_lat, p.land_lon, p.water_lat, p.water_lon))
             .collect()
     }
@@ -2033,7 +2597,7 @@ impl Campaign {
     fn nearest_friendly_port_km(&self, pid: usize, lat: f32, lon: f32) -> f32 {
         self.ports
             .iter()
-            .filter(|p| p.owner == pid)
+            .filter(|p| self.is_friendly(pid, p.owner))
             .map(|p| great_circle_km(lat, lon, p.water_lat, p.water_lon))
             .fold(f32::INFINITY, f32::min)
     }
@@ -2480,7 +3044,55 @@ impl Campaign {
                     min_security_pos: None,
                     cargo_value: 0.0,
                     trunk_count: 0,
+                    partner_owner: None,
                 });
+            }
+        }
+        // Cross-realm allied sea lanes: each allied pair links its closest reachable
+        // ports within era range, opening shared international maritime trade!
+        let np = self.polities.len();
+        for p1 in 0..np {
+            if !self.polities[p1].alive {
+                continue;
+            }
+            for p2 in (p1 + 1)..np {
+                if !self.polities[p2].alive || !self.are_allied(p1, p2) {
+                    continue;
+                }
+                let ports1: Vec<Port> = self.ports.iter().filter(|p| p.owner == p1).cloned().collect();
+                let ports2: Vec<Port> = self.ports.iter().filter(|p| p.owner == p2).cloned().collect();
+                let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+                for (i, a) in ports1.iter().enumerate() {
+                    for (j, b) in ports2.iter().enumerate() {
+                        let d = great_circle_km(a.water_lat, a.water_lon, b.water_lat, b.water_lon);
+                        if d >= LANE_MIN_KM && d <= max_km {
+                            pairs.push((i, j, d));
+                        }
+                    }
+                }
+                pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+                for (i, j, _) in pairs.into_iter().take(4) {
+                    let (pa, pb) = (&ports1[i], &ports2[j]);
+                    if let Some((pts, km)) = self.lane_path(world, pa, pb) {
+                        if (LANE_MIN_KM..=max_km).contains(&km) {
+                            let thr = old.get(&(pa.id.min(pb.id), pa.id.max(pb.id))).copied().unwrap_or(1.0);
+                            lanes.push(ShippingLane {
+                                owner: p1,
+                                from_port_id: pa.id,
+                                to_port_id: pb.id,
+                                samples: resample(&pts, 60.0),
+                                waypoints: pts,
+                                sea_km: km,
+                                throughput: thr,
+                                min_security_pos: None,
+                                cargo_value: 0.0,
+                                trunk_count: 0,
+                                partner_owner: Some(p2),
+                            });
+                            break;
+                        }
+                    }
+                }
             }
         }
         self.lanes = lanes;
@@ -2500,16 +3112,32 @@ impl Campaign {
         let n = self.polities.len().min(MAX_POLITIES);
         let alive: Vec<bool> = self.polities.iter().map(|p| p.alive).collect();
 
+        // Snapshot diplomatic tables so lane/port blockades only count enemies at WAR
+        // and allies pool naval protection.
+        let war_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| alive[a] && alive[b] && self.are_at_war(a, b)).collect())
+            .collect();
+        let friend_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| alive[b] && self.is_friendly(a, b)).collect())
+            .collect();
+
         // Physical sea legs: throughput from naval control along the route.
         for lane in &mut self.lanes {
-            let o = lane.owner;
+            let o = lane.owner.min(n.saturating_sub(1));
+            let partner = lane.partner_owner.map(|p| p.min(n.saturating_sub(1)));
             let mut worst = 0.0f32;
             let mut worst_pos = None;
             for &(la, lo) in &lane.samples {
                 let s = snap.sample_sea(la, lo);
-                let friendly = s[o];
-                let hostile = (0..n).filter(|&p| p != o && alive[p]).map(|p| s[p]).fold(0.0, f32::max);
-                // Only clear naval domination chokes a lane; contested water dims it.
+                let friendly: f32 = (0..n)
+                    .filter(|&p| friend_mat[o][p] || partner.is_some_and(|q| friend_mat[q][p]))
+                    .map(|p| s[p])
+                    .sum();
+                let hostile: f32 = (0..n)
+                    .filter(|&p| war_mat[o][p] || partner.is_some_and(|q| war_mat[q][p]))
+                    .map(|p| s[p])
+                    .fold(0.0, f32::max);
+                // Only clear enemy naval domination chokes a lane; contested water dims it.
                 let risk = smoothstep(0.30, 0.85, hostile - friendly);
                 if risk > worst {
                     worst = risk;
@@ -2539,6 +3167,7 @@ impl Campaign {
         }
         let hinterland = Hinterland::new(&self.ports);
         let mut wealth = vec![0.0f32; self.ports.len()];
+        let mut friction_acc = vec![vec![0.0f32; n]; n];
         for (i, cell) in self.snap_cells.iter().enumerate() {
             if cell.land_frac > 0.0 {
                 let l = &snap.land[i];
@@ -2559,6 +3188,14 @@ impl Campaign {
                         if share > 0.01 {
                             hinterland.spread(p, cell.center, EXPORT_LAND_RATE * prod * share, &mut wealth);
                         }
+                        // Organic border friction: overlapping land influence on fertile/inhabited frontiers.
+                        if l[p] > 0.06 {
+                            for q in (p + 1)..n {
+                                if l[q] > 0.06 {
+                                    friction_acc[p][q] += l[p].min(l[q]) * cell.area * cell.land_frac;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2569,9 +3206,27 @@ impl Campaign {
                     let denom = total.max(1.0);
                     for p in 0..n {
                         sea_mass[p] += cell.area * cell.sea_frac * s[p] / denom;
+                        if s[p] > 0.14 {
+                            for q in (p + 1)..n {
+                                if s[q] > 0.14 {
+                                    friction_acc[p][q] += 0.18 * s[p].min(s[q]) * cell.area * cell.sea_frac;
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+        // Update organic border friction (0..100) and refresh diplomatic opinions.
+        if self.relations.len() == self.polities.len() {
+            for (p, row) in friction_acc.iter().enumerate().take(n) {
+                for (q, &acc) in row.iter().enumerate().take(n).skip(p + 1) {
+                    let f = (acc * 2.4).clamp(0.0, 100.0);
+                    self.relations[p][q].friction = f;
+                    self.relations[q][p].friction = f;
+                }
+            }
+            self.refresh_opinions();
         }
         for c in &self.cities {
             let prod = EXPORT_CITY_RATE * c.size * (0.4 + 0.6 * c.arability);
@@ -2598,9 +3253,10 @@ impl Campaign {
             let target = ((port.own_trade + port.transit_cargo) / FEED_PER_GOLD + lifeline).clamp(0.0, 2.0);
             port.incoming_lane_feed = (port.incoming_lane_feed + (target - port.incoming_lane_feed) * rate).clamp(0.0, 2.0);
             let s = snap.sample_sea(port.water_lat, port.water_lon);
-            let o = port.owner;
-            let hostile = (0..n).filter(|&p| p != o && alive[p]).map(|p| s[p]).fold(0.0, f32::max);
-            let local = smoothstep(0.05, 0.40, hostile - s[o.min(MAX_POLITIES - 1)]);
+            let o = port.owner.min(n.saturating_sub(1));
+            let friendly: f32 = (0..n).filter(|&p| friend_mat[o][p]).map(|p| s[p]).sum();
+            let hostile: f32 = (0..n).filter(|&p| war_mat[o][p]).map(|p| s[p]).fold(0.0, f32::max);
+            let local = smoothstep(0.05, 0.40, hostile - friendly);
             let lane_block = if count > 0 { 1.0 - thr_sum / count as f32 } else { 0.0 };
             port.blockade = lane_block.max(local).clamp(0.0, 1.0);
         }
@@ -2784,6 +3440,48 @@ impl Campaign {
         }
         for t in &trunks {
             income[t.owner] += t.value;
+        }
+        // Cross-realm allied sea lanes earn international maritime trade split 50/50
+        // between the two allied realms.
+        for li in 0..self.lanes.len() {
+            let Some(p2) = self.lanes[li].partner_owner else { continue };
+            let p1 = self.lanes[li].owner;
+            let (fa, fb) = (self.lanes[li].from_port_id, self.lanes[li].to_port_id);
+            let (Some(ga), Some(gb)) = (
+                self.ports.iter().position(|p| p.id == fa),
+                self.ports.iter().position(|p| p.id == fb),
+            ) else {
+                continue;
+            };
+            let wa = self.ports[ga].export_wealth.max(0.15);
+            let wb = self.ports[gb].export_wealth.max(0.15);
+            let km = self.lanes[li].sea_km;
+            let thr = self.lanes[li].throughput;
+            let lat_diff = (self.ports[ga].land_lat - self.ports[gb].land_lat).abs().to_degrees();
+            let climate = 1.0 + 0.55 * (lat_diff / 28.0).min(1.0) + 0.35 * (km / 3500.0).min(1.0);
+            let decay = 1.0 / (1.0 + (km / (1.6 * max_km)).powf(1.4));
+            let val = (TRADE_SHARE * 0.75 * (wa * wb).sqrt() * climate * decay * thr).clamp(0.0, 2.2);
+            self.lanes[li].cargo_value = val;
+            self.lanes[li].trunk_count = 1;
+            self.ports[ga].own_trade += 0.5 * val;
+            self.ports[gb].own_trade += 0.5 * val;
+            if let Some(inc) = income.get_mut(p1) {
+                *inc += 0.5 * val;
+            }
+            if let Some(inc) = income.get_mut(p2) {
+                *inc += 0.5 * val;
+            }
+            for &owner in &[p1, p2] {
+                trunks.push(TradeTrunk {
+                    owner,
+                    from_port_id: fa,
+                    to_port_id: fb,
+                    via_port_ids: Vec::new(),
+                    total_km: km,
+                    throughput: thr,
+                    value: 0.5 * val,
+                });
+            }
         }
         trunks.sort_by(|a, b| b.value.total_cmp(&a.value));
         self.trunks = trunks;
@@ -3727,14 +4425,14 @@ impl Campaign {
             .map(|s| {
                 let by_army = !s.embarked
                     && self.armies.iter().any(|a| {
-                        a.owner != s.owner && !a.embarked && great_circle_km(s.lat, s.lon, a.lat, a.lon) < SCOUT_CATCH_ARMY_KM
+                        self.are_at_war(s.owner, a.owner) && !a.embarked && great_circle_km(s.lat, s.lon, a.lat, a.lon) < SCOUT_CATCH_ARMY_KM
                     });
                 let by_fleet = s.embarked
-                    && self.fleets.iter().any(|f| f.owner != s.owner && great_circle_km(s.lat, s.lon, f.lat, f.lon) < SCOUT_CATCH_FLEET_KM);
+                    && self.fleets.iter().any(|f| self.are_at_war(s.owner, f.owner) && great_circle_km(s.lat, s.lon, f.lat, f.lon) < SCOUT_CATCH_FLEET_KM);
                 let by_scout = self
                     .scouts
                     .iter()
-                    .any(|o| o.owner != s.owner && great_circle_km(s.lat, s.lon, o.lat, o.lon) < SCOUT_CATCH_SCOUT_KM);
+                    .any(|o| self.are_at_war(s.owner, o.owner) && great_circle_km(s.lat, s.lon, o.lat, o.lon) < SCOUT_CATCH_SCOUT_KM);
                 by_army || by_fleet || by_scout
             })
             .collect();
@@ -3779,10 +4477,17 @@ impl Campaign {
     }
 
     /// Validated quarry of `owner`: `(lat, lon, name, embarked)`.
-    fn pursuit_quarry(&self, owner: usize, target: PursuitTarget) -> Result<(f32, f32, String, bool), String> {
+    /// When `require_war` is true (armies and fleets), blocks pursuing peaceful or allied units.
+    fn pursuit_quarry(&self, owner: usize, target: PursuitTarget, require_war: bool) -> Result<(f32, f32, String, bool), String> {
         let (towner, la, lo, name, emb) = self.target_info(target).ok_or("That unit no longer exists")?;
         if towner == owner {
             return Err("Cannot pursue your own units".into());
+        }
+        if require_war && !self.are_at_war(owner, towner) {
+            return Err(format!(
+                "At peace with {} — declare war in Diplomacy [D] first",
+                self.polity_name(towner)
+            ));
         }
         let name = name.to_string();
         self.check_pursuit_sight(owner, la, lo, &name)?;
@@ -3821,7 +4526,7 @@ impl Campaign {
     pub fn order_fleet_pursue(&mut self, world: &ContinuumWorld, fleet_id: u32, target: PursuitTarget) -> Result<String, String> {
         let f = self.fleet(fleet_id).ok_or("No such fleet")?;
         let (owner, fname) = (f.owner, f.name.clone());
-        let (la, lo, tname, emb) = self.pursuit_quarry(owner, target)?;
+        let (la, lo, tname, emb) = self.pursuit_quarry(owner, target, true)?;
         if !matches!(target, PursuitTarget::Fleet(_)) && !emb {
             return Err(format!("{tname} is ashore: fleets intercept squadrons and convoys at sea"));
         }
@@ -3837,7 +4542,7 @@ impl Campaign {
         if matches!(target, PursuitTarget::Fleet(_)) {
             return Err("Armies cannot chase fleets: send a squadron".into());
         }
-        let (la, lo, tname, emb) = self.pursuit_quarry(owner, target)?;
+        let (la, lo, tname, emb) = self.pursuit_quarry(owner, target, true)?;
         if emb {
             return Err(format!("{tname} is at sea: send a squadron to intercept"));
         }
@@ -3850,7 +4555,7 @@ impl Campaign {
     pub fn order_scout_pursue(&mut self, world: &ContinuumWorld, scout_id: u32, target: PursuitTarget) -> Result<String, String> {
         let s = self.scout(scout_id).ok_or("No such scouts")?;
         let (owner, sname) = (s.owner, s.name.clone());
-        let (la, lo, tname, _) = self.pursuit_quarry(owner, target)?;
+        let (la, lo, tname, _) = self.pursuit_quarry(owner, target, false)?;
         self.order_scout(world, scout_id, la, lo)?;
         self.set_pursuit(PursuitTarget::Scout(scout_id), Some(target));
         Ok(format!("{sname} shadow {tname}"))
@@ -4189,17 +4894,23 @@ impl Campaign {
     /// City or Port we therefore bound supply by a `200 km` ring outside the army's
     /// own peak and by distance to the nearest friendly City or Port.
     pub fn land_supply_at(&self, snap: &FieldSnapshot, owner: usize, lat: f32, lon: f32) -> f32 {
-        let o = owner.min(MAX_POLITIES - 1);
-        let local = snap.sample_land(lat, lon)[o];
+        let friendly_land = |la: f32, lo: f32| -> f32 {
+            let f = snap.sample_land(la, lo);
+            (0..self.polities.len().min(MAX_POLITIES))
+                .filter(|&p| self.is_friendly(owner, p))
+                .map(|p| f[p])
+                .sum()
+        };
+        let local = friendly_land(lat, lon);
         let d_anchor = self
             .cities
             .iter()
-            .filter(|c| c.owner == owner)
+            .filter(|c| self.is_friendly(owner, c.owner))
             .map(|c| great_circle_km(lat, lon, c.lat, c.lon))
             .chain(
                 self.ports
                     .iter()
-                    .filter(|p| p.owner == owner)
+                    .filter(|p| self.is_friendly(owner, p.owner))
                     .map(|p| great_circle_km(lat, lon, p.land_lat, p.land_lon)),
             )
             .fold(f32::INFINITY, f32::min);
@@ -4210,7 +4921,7 @@ impl Campaign {
             return local;
         }
         // Sample 6 points on a 200 km ring (outside army_source's ~70 km core)
-        // so supply must flow from friendly territory behind the army.
+        // so supply must flow from friendly/allied territory behind the army.
         let r_rad = 200.0 / crate::continuum::EARTH_RADIUS_KM;
         let cos_lat = lat.cos().max(0.15);
         let mut ring_max = 0.0f32;
@@ -4218,29 +4929,38 @@ impl Campaign {
             let ang = k as f32 * std::f32::consts::TAU / 6.0;
             let rlat = (lat + r_rad * ang.sin()).clamp(-1.55, 1.55);
             let rlon = lon + r_rad * ang.cos() / cos_lat;
-            ring_max = ring_max.max(snap.sample_land(rlat, rlon)[o]);
+            ring_max = ring_max.max(friendly_land(rlat, rlon));
         }
         let anchor_cap = (1.0 - ((d_anchor - 450.0) / 550.0).clamp(0.0, 1.0)).max(0.0);
         local.min(ring_max * 1.15) * anchor_cap
     }
 
     fn update_supply(&mut self, snap: &FieldSnapshot, dt: f32) {
+        let n = self.polities.len().min(MAX_POLITIES);
         let port_water: Vec<(usize, f32, f32)> = self.ports.iter().map(|p| (p.owner, p.water_lat, p.water_lon)).collect();
+        let friend_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| self.is_friendly(a, b)).collect())
+            .collect();
         let port_reach = |owner: usize, lat: f32, lon: f32| -> f32 {
+            let o = owner.min(n.saturating_sub(1));
             let d = port_water
                 .iter()
-                .filter(|p| p.0 == owner)
+                .filter(|p| p.0 < n && friend_mat[o][p.0])
                 .map(|p| great_circle_km(lat, lon, p.1, p.2))
                 .fold(f32::INFINITY, f32::min);
             (1.0 - d / 1500.0).clamp(0.0, 1.0) * 0.5
+        };
+        let friendly_sea = |owner: usize, lat: f32, lon: f32| -> f32 {
+            let o = owner.min(n.saturating_sub(1));
+            let s = snap.sample_sea(lat, lon);
+            (0..n).filter(|&p| friend_mat[o][p]).map(|p| s[p]).sum()
         };
         let army_levels: Vec<f32> = self
             .armies
             .iter()
             .map(|a| {
-                let o = a.owner.min(MAX_POLITIES - 1);
                 if a.embarked {
-                    snap.sample_sea(a.lat, a.lon)[o].max(port_reach(a.owner, a.lat, a.lon))
+                    friendly_sea(a.owner, a.lat, a.lon).max(port_reach(a.owner, a.lat, a.lon))
                 } else {
                     self.land_supply_at(snap, a.owner, a.lat, a.lon)
                 }
@@ -4250,8 +4970,7 @@ impl Campaign {
             a.supply = SupplyStatus::from_level(level);
         }
         for f in &mut self.fleets {
-            let o = f.owner.min(MAX_POLITIES - 1);
-            let level = snap.sample_sea(f.lat, f.lon)[o] + port_reach(f.owner, f.lat, f.lon);
+            let level = friendly_sea(f.owner, f.lat, f.lon) + port_reach(f.owner, f.lat, f.lon);
             f.supply = SupplyStatus::from_level(level);
         }
         // Attrition (disease, hunger, desertion) and unpaid desertion.
@@ -4384,7 +5103,7 @@ impl Campaign {
         for i in 0..na {
             for j in (i + 1)..na {
                 let (a, b) = (&self.armies[i], &self.armies[j]);
-                if a.owner == b.owner || a.embarked || b.embarked {
+                if !self.are_at_war(a.owner, b.owner) || a.embarked || b.embarked {
                     continue;
                 }
                 if great_circle_km(a.lat, a.lon, b.lat, b.lon) > ARMY_ENGAGE_KM {
@@ -4405,7 +5124,7 @@ impl Campaign {
         for i in 0..nf {
             for j in (i + 1)..nf {
                 let (a, b) = (&self.fleets[i], &self.fleets[j]);
-                if a.owner == b.owner || great_circle_km(a.lat, a.lon, b.lat, b.lon) > FLEET_ENGAGE_KM {
+                if !self.are_at_war(a.owner, b.owner) || great_circle_km(a.lat, a.lon, b.lat, b.lon) > FLEET_ENGAGE_KM {
                     continue;
                 }
                 fleet_fight[i] = true;
@@ -4422,7 +5141,7 @@ impl Campaign {
         // Fleets intercept embarked convoys.
         for (fi, f) in self.fleets.iter().enumerate() {
             for (ai, a) in self.armies.iter().enumerate() {
-                if !a.embarked || a.owner == f.owner {
+                if !a.embarked || !self.are_at_war(a.owner, f.owner) {
                     continue;
                 }
                 if great_circle_km(a.lat, a.lon, f.lat, f.lon) > CONVOY_INTERCEPT_KM {
@@ -4445,7 +5164,7 @@ impl Campaign {
                 .armies
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| !a.embarked && a.owner != c.owner && great_circle_km(c.lat, c.lon, a.lat, a.lon) < CAPTURE_KM)
+                .filter(|(_, a)| !a.embarked && self.are_at_war(c.owner, a.owner) && great_circle_km(c.lat, c.lon, a.lat, a.lon) < CAPTURE_KM)
                 .map(|(idx, _)| idx)
                 .collect();
             if besiegers.is_empty() {
@@ -4521,15 +5240,22 @@ impl Campaign {
     fn resolve_captures(&mut self, snap: &FieldSnapshot, dt: f32) {
         // (kind 0 = city, 1 = port, index, new owner)
         let mut flips: Vec<(u8, usize, usize)> = Vec::new();
+        let n = self.polities.len();
+        let war_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| self.are_at_war(a, b)).collect())
+            .collect();
+        let friend_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| self.is_friendly(a, b)).collect())
+            .collect();
         let armies = &self.armies;
         let besiege = |owner: usize, siege: &mut f32, siege_by: &mut Option<usize>, lat: f32, lon: f32| -> Option<usize> {
             let mut attackers: Vec<&Army> = armies
                 .iter()
-                .filter(|a| !a.embarked && a.owner != owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+                .filter(|a| !a.embarked && a.owner < n && owner < n && war_mat[owner][a.owner] && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
                 .collect();
             let defended = armies
                 .iter()
-                .any(|a| !a.embarked && a.owner == owner && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM);
+                .any(|a| !a.embarked && a.owner < n && owner < n && friend_mat[owner][a.owner] && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM);
             if attackers.is_empty() || defended {
                 *siege = (*siege - 2.0 * dt).max(0.0);
                 if *siege == 0.0 {
@@ -4670,6 +5396,19 @@ impl Campaign {
         for p in &mut self.polities {
             p.ai_cooldown -= dt;
         }
+        // Expire stale diplomatic proposals and run periodic AI diplomacy.
+        let now = self.sim_days;
+        self.proposals.retain(|p| {
+            p.expires_day > now
+                && self.polities.get(p.from).is_some_and(|x| x.alive)
+                && self.polities.get(p.to).is_some_and(|x| x.alive)
+        });
+        self.war_targets.retain(|w| self.polities.get(w.owner).is_some_and(|p| p.alive));
+        self.ai_dip_cd -= dt;
+        if self.ai_dip_cd <= 0.0 && self.sim_days >= AI_CALM_DAYS as f64 {
+            self.ai_dip_cd = 12.0 + 6.0 * self.rand();
+            self.ai_diplomacy();
+        }
         // At most one AI realm thinks per tick (keeps pathfinding off the frame budget).
         for k in 0..n {
             let pid = (self.ai_turn_rr + k) % n;
@@ -4723,6 +5462,244 @@ impl Campaign {
         }
     }
 
+    /// Organic AI diplomacy:
+    /// 1. Coalitions & alliances when a runaway hegemon looms or two peaceful realms share high solidarity.
+    /// 2. Organic war declarations driven by border friction, ambition, or hegemon pushback.
+    /// 3. War-exhaustion peace treaties (sending dispatches to the player for player-facing offers).
+    fn ai_diplomacy(&mut self) {
+        let n = self.polities.len();
+        if n < 2 || self.relations.len() != n {
+            return;
+        }
+        let heg = self.ai_hegemon();
+        let player = self.live_player();
+
+        // Helper: whether a pending proposal from `from` to `to` already exists.
+        let has_prop = |props: &[DipProposal], from: usize, to: usize| props.iter().any(|p| p.from == from && p.to == to);
+
+        // 1. Anti-hegemon Grand Coalitions & bilateral alliances.
+        if let Some(h) = heg {
+            let candidates: Vec<usize> = (0..n).filter(|&p| p != h && self.polities[p].alive).collect();
+            for &a in &candidates {
+                if self.polities[a].is_player {
+                    continue;
+                }
+                for &b in &candidates {
+                    if a >= b {
+                        continue;
+                    }
+                    if self.dip_state(a, b) != DipState::Peace {
+                        continue;
+                    }
+                    let op = self.opinion(a, b);
+                    if op < -15.0 {
+                        continue;
+                    }
+                    if Some(b) == player {
+                        if !has_prop(&self.proposals, a, b) && self.rand() < 0.65 {
+                            let id = self.next_id();
+                            let hnm = self.polity_name(h).to_string();
+                            self.proposals.push(DipProposal {
+                                id,
+                                from: a,
+                                to: b,
+                                kind: ProposalKind::Coalition(h),
+                                created_day: self.sim_days,
+                                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                                reason: format!("Unite in a Grand Coalition to halt {hnm}'s expansion"),
+                            });
+                            let anm = self.polity_name(a).to_string();
+                            self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
+                        }
+                    } else if !self.polities[b].is_player && self.rand() < 0.55 {
+                        let _ = self.propose_alliance(a, b);
+                    }
+                }
+                // Non-hegemon AI joins war against hegemon if it has an ally or feels strong enough.
+                if self.dip_state(a, h) == DipState::Peace
+                    && self.truce_remaining(a, h) <= 0.0
+                    && (!self.allies_of(a).is_empty() || self.border_friction(a, h) > 6.0)
+                    && self.enemies_of(a).len() < 2
+                    && self.rand() < 0.45
+                {
+                    let _ = self.declare_war(a, h);
+                }
+            }
+            // Also check if `a` is after `player` in indices (so player at 0 receives coalition invites!).
+            if let Some(pl) = player {
+                if pl != h {
+                    for &a in &candidates {
+                        if a == pl || self.polities[a].is_player || self.dip_state(a, pl) != DipState::Peace {
+                            continue;
+                        }
+                        if !has_prop(&self.proposals, a, pl) && self.opinion(a, pl) >= -15.0 && self.rand() < 0.55 {
+                            let id = self.next_id();
+                            let hnm = self.polity_name(h).to_string();
+                            self.proposals.push(DipProposal {
+                                id,
+                                from: a,
+                                to: pl,
+                                kind: ProposalKind::Coalition(h),
+                                created_day: self.sim_days,
+                                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                                reason: format!("Unite in a Grand Coalition to halt {hnm}'s expansion"),
+                            });
+                            let anm = self.polity_name(a).to_string();
+                            self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Normal bilateral alliances: peaceful realms with low friction / shared enemies bond.
+            for a in 0..n {
+                if self.polities[a].is_player || !self.polities[a].alive || !self.allies_of(a).is_empty() {
+                    continue;
+                }
+                for b in 0..n {
+                    if a == b || !self.polities[b].alive || self.dip_state(a, b) != DipState::Peace {
+                        continue;
+                    }
+                    if self.allies_of(b).len() >= 2 {
+                        continue;
+                    }
+                    let op = self.opinion(a, b);
+                    if op < 12.0 || self.border_friction(a, b) > 12.0 {
+                        continue;
+                    }
+                    if Some(b) == player {
+                        if !has_prop(&self.proposals, a, b) && self.rand() < 0.14 {
+                            let id = self.next_id();
+                            let anm = self.polity_name(a).to_string();
+                            self.proposals.push(DipProposal {
+                                id,
+                                from: a,
+                                to: b,
+                                kind: ProposalKind::Alliance,
+                                created_day: self.sim_days,
+                                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                                reason: format!("Mutual defense, shared vision, and allied maritime trade (opinion {op:+.0})"),
+                            });
+                            self.push_log(Some(a), format!("{anm} offers an Alliance! Open Diplomacy [D] to respond."));
+                            break;
+                        }
+                    } else if a < b && !self.polities[b].is_player && self.rand() < 0.18 {
+                        let _ = self.propose_alliance(a, b);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Organic war declarations driven by border friction & frontier ambition.
+        for a in 0..n {
+            if self.polities[a].is_player || !self.polities[a].alive {
+                continue;
+            }
+            let cur_wars = self.enemies_of(a).len();
+            let my_armies: f32 = self.armies.iter().filter(|x| x.owner == a).map(|x| x.men_k).sum();
+            let my_corps = self.armies.iter().filter(|x| x.owner == a).count();
+            if cur_wars >= 2 || my_corps < 2 || my_armies < 32.0 || self.polities[a].treasury < 25.0 {
+                continue;
+            }
+            // Pick the highest-tension peaceful neighbor we can attack.
+            let mut best: Option<(usize, f32)> = None;
+            for b in 0..n {
+                if a == b || !self.polities[b].alive || self.can_declare_war(a, b).is_err() {
+                    continue;
+                }
+                let fr = self.border_friction(a, b);
+                let is_heg = heg == Some(b);
+                // Check nearest city-to-city distance so maritime neighbors (Britain-France, Ottomans-Egypt) also clash.
+                let min_d = self
+                    .cities
+                    .iter()
+                    .filter(|c| c.owner == a)
+                    .flat_map(|ca| {
+                        self.cities
+                            .iter()
+                            .filter(move |cb| cb.owner == b)
+                            .map(move |cb| great_circle_km(ca.lat, ca.lon, cb.lat, cb.lon))
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                if fr < 5.0 && min_d > 750.0 && !is_heg {
+                    continue;
+                }
+                let their_men: f32 = self.armies.iter().filter(|x| x.owner == b).map(|x| x.men_k).sum();
+                let op = self.opinion(a, b);
+                if op > 15.0 && !is_heg {
+                    continue;
+                }
+                // Don't start a war if massively outmatched unless backed by allies against a hegemon.
+                let ally_men: f32 = self
+                    .allies_of(a)
+                    .into_iter()
+                    .map(|al| self.armies.iter().filter(|x| x.owner == al).map(|x| x.men_k).sum::<f32>())
+                    .sum();
+                if (my_armies + 0.5 * ally_men) < their_men * 0.70 && !is_heg {
+                    continue;
+                }
+                let score = fr * 1.4 + (800.0 - min_d).max(0.0) / 25.0 - op * 0.6 + if is_heg { 40.0 } else { 0.0 };
+                if best.map_or(true, |x| score > x.1) {
+                    best = Some((b, score));
+                }
+            }
+            if let Some((b, score)) = best {
+                let chance = if cur_wars == 0 {
+                    (0.22 + (score / 180.0).min(0.45)).min(0.70)
+                } else {
+                    0.10
+                };
+                if score > 14.0 && self.rand() < chance {
+                    let _ = self.declare_war(a, b);
+                }
+            }
+        }
+
+        // 3. War exhaustion peace treaties.
+        for a in 0..n {
+            if self.polities[a].is_player || !self.polities[a].alive {
+                continue;
+            }
+            let exhausted = self.polities[a].manpower_health() < 0.42
+                || (self.polities[a].treasury < 8.0 && self.polities[a].net_income < 0.0)
+                || self.enemies_of(a).len() >= 2;
+            if !exhausted {
+                continue;
+            }
+            for b in 0..n {
+                if a == b || !self.polities[b].alive || !self.are_at_war(a, b) {
+                    continue;
+                }
+                let war_age = (self.sim_days - self.relations[a][b].changed_day).max(0.0);
+                if war_age < 80.0 {
+                    continue;
+                }
+                if Some(b) == player {
+                    if !has_prop(&self.proposals, a, b) && self.rand() < 0.30 {
+                        let id = self.next_id();
+                        let anm = self.polity_name(a).to_string();
+                        self.proposals.push(DipProposal {
+                            id,
+                            from: a,
+                            to: b,
+                            kind: ProposalKind::Peace,
+                            created_day: self.sim_days,
+                            expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                            reason: format!("War exhaustion after {war_age:.0} days ({TRUCE_DAYS:.0}d truce)"),
+                        });
+                        self.push_log(Some(a), format!("{anm} sends a peace envoy! Open Diplomacy [D] to respond."));
+                        break;
+                    }
+                } else if a < b && !self.polities[b].is_player && self.rand() < 0.25 {
+                    let _ = self.offer_peace(a, b);
+                    break;
+                }
+            }
+        }
+    }
+
     fn ai_act(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
         const AI_ROUTE_BUDGET: usize = 6;
         let my_cities: Vec<(u32, f32, f32)> =
@@ -4758,7 +5735,7 @@ impl Campaign {
             let mut score = if siege > 0.0 { 3.0 + siege } else { 0.0 };
             let mut enemy_men = 0.0_f32;
             let mut closest_enemy: Option<(u32, f32, f32, f32)> = None;
-            for a in self.armies.iter().filter(|a| a.owner != pid && !a.embarked) {
+            for a in self.armies.iter().filter(|a| self.are_at_war(pid, a.owner) && !a.embarked) {
                 let d = great_circle_km(sl, so, a.lat, a.lon);
                 if d < 500.0 {
                     score += (a.men_k / TARGET_ARMY_LEVY_K) * (1.0 - d / 500.0);
@@ -4777,6 +5754,30 @@ impl Campaign {
                     enemy_men,
                     enemy_id: closest_enemy.map(|c| c.0),
                     enemy_pos: closest_enemy.map(|c| (c.1, c.2)),
+                });
+            }
+        }
+        // Help relieve nearby besieged allied cities when our own heartland is safe.
+        for ac in self.cities.iter().filter(|c| self.are_allied(pid, c.owner) && c.siege > 0.0) {
+            let near_us = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(sl, so, ac.lat, ac.lon) < 550.0);
+            if !near_us {
+                continue;
+            }
+            let enemy_men: f32 = self
+                .armies
+                .iter()
+                .filter(|a| self.are_at_war(pid, a.owner) && !a.embarked && great_circle_km(ac.lat, ac.lon, a.lat, a.lon) < 220.0)
+                .map(|a| a.men_k)
+                .sum();
+            if enemy_men > 1.0 {
+                threats.push(SiteThreat {
+                    lat: ac.lat,
+                    lon: ac.lon,
+                    siege: ac.siege,
+                    score: 1.8 + 0.5 * ac.siege,
+                    enemy_men,
+                    enemy_id: None,
+                    enemy_pos: None,
                 });
             }
         }
@@ -4808,7 +5809,7 @@ impl Campaign {
             .armies
             .iter()
             .filter(|a| {
-                if a.owner == pid || a.embarked {
+                if !self.are_at_war(pid, a.owner) || a.embarked {
                     return false;
                 }
                 let near_site = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(sl, so, a.lat, a.lon) < 220.0);
@@ -4923,13 +5924,13 @@ impl Campaign {
             let near_enemy: f32 = self
                 .armies
                 .iter()
-                .filter(|e| e.owner != pid && !e.embarked && great_circle_km(al, ao, e.lat, e.lon) < 260.0)
+                .filter(|e| self.are_at_war(pid, e.owner) && !e.embarked && great_circle_km(al, ao, e.lat, e.lon) < 260.0)
                 .map(|e| e.men_k)
                 .sum();
             let near_friend: f32 = self
                 .armies
                 .iter()
-                .filter(|f| f.owner == pid && !f.embarked && great_circle_km(al, ao, f.lat, f.lon) < 260.0)
+                .filter(|f| self.is_friendly(pid, f.owner) && !f.embarked && great_circle_km(al, ao, f.lat, f.lon) < 260.0)
                 .map(|f| f.men_k)
                 .sum();
             let in_own_city = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(al, ao, sl, so) < 110.0);
@@ -4943,14 +5944,14 @@ impl Campaign {
                     let enemy_at_dest: f32 = self
                         .armies
                         .iter()
-                        .filter(|e| e.owner != pid && !e.embarked && great_circle_km(dl, do_, e.lat, e.lon) < 210.0)
+                        .filter(|e| self.are_at_war(pid, e.owner) && !e.embarked && great_circle_km(dl, do_, e.lat, e.lon) < 210.0)
                         .map(|e| e.men_k)
                         .sum();
                     let friend_at_dest: f32 = self
                         .armies
                         .iter()
                         .filter(|f| {
-                            f.owner == pid
+                            self.is_friendly(pid, f.owner)
                                 && !f.embarked
                                 && (great_circle_km(dl, do_, f.lat, f.lon) < 240.0
                                     || f.waypoints.last().is_some_and(|w| great_circle_km(dl, do_, w.0, w.1) < 210.0))
@@ -5082,7 +6083,7 @@ impl Campaign {
                 .armies
                 .iter()
                 .filter(|a| {
-                    if a.owner == pid || a.embarked {
+                    if !self.are_at_war(pid, a.owner) || a.embarked {
                         return false;
                     }
                     let f = snap.sample_land(a.lat, a.lon);
@@ -5141,8 +6142,9 @@ impl Campaign {
             }
         }
 
-        // 2d. Hegemon coalition targeting, concentrated offensives, and frontier staging.
+        // 2d. Hegemon coalition targeting, Allied War Targets, concentrated offensives & staging.
         let hegemon = self.ai_hegemon().filter(|&h| h != pid);
+        let allied_targets = self.allied_war_targets(pid);
         let idle: Vec<(u32, f32, f32, f32)> = self
             .armies
             .iter()
@@ -5170,13 +6172,25 @@ impl Campaign {
                 let sites = self
                     .cities
                     .iter()
-                    .filter(|c| c.owner != pid)
+                    .filter(|c| self.are_at_war(pid, c.owner))
                     .map(|c| (c.lat, c.lon, c.owner, if c.is_capital { 0.50 } else { 0.0 }, 5.0 * c.size))
-                    .chain(self.ports.iter().filter(|p| p.owner != pid).map(|p| (p.land_lat, p.land_lon, p.owner, 0.0, 2.0)))
+                    .chain(
+                        self.ports
+                            .iter()
+                            .filter(|p| self.are_at_war(pid, p.owner))
+                            .map(|p| (p.land_lat, p.land_lon, p.owner, 0.0, 2.0)),
+                    )
                     .collect::<Vec<_>>();
                 for (sl, so, owner, cap, militia_eq) in sites {
                     let is_heg = hegemon == Some(owner);
-                    let max_d = if is_heg { 1400.0 } else { 950.0 };
+                    let is_allied_target = allied_targets.iter().any(|wt| great_circle_km(wt.lat, wt.lon, sl, so) < 260.0);
+                    let max_d = if is_allied_target {
+                        1800.0
+                    } else if is_heg {
+                        1400.0
+                    } else {
+                        950.0
+                    };
                     let d = great_circle_km(al, ao, sl, so);
                     if d > max_d {
                         continue;
@@ -5185,7 +6199,7 @@ impl Campaign {
                     let hold = field[owner.min(MAX_POLITIES - 1)];
                     let mine = field[pid.min(MAX_POLITIES - 1)];
                     let mid = snap.sample_land(0.5 * (al + sl), 0.5 * (ao + so));
-                    let frontier_neighbor = mid[pid.min(MAX_POLITIES - 1)] >= 0.14 || d < 540.0 || is_heg;
+                    let frontier_neighbor = mid[pid.min(MAX_POLITIES - 1)] >= 0.14 || d < 540.0 || is_heg || is_allied_target;
                     let marchland = mine > 0.05 && mine >= 0.35 * hold;
                     let weak = hold < 0.55;
                     if !(marchland || weak || frontier_neighbor) {
@@ -5194,7 +6208,7 @@ impl Campaign {
                     let guard_men: f32 = self
                         .armies
                         .iter()
-                        .filter(|a| a.owner == owner && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
+                        .filter(|a| self.is_friendly(owner, a.owner) && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
                         .map(|a| a.men_k)
                         .sum();
                     let def_mult = self.defense_at(world, snap, owner, sl, so).clamp(1.0, 3.0);
@@ -5202,17 +6216,21 @@ impl Campaign {
                     if (guard_men > 1.0 && (local_friendly < guard_men * 1.45 || local_friendly < eff_guard * 0.85))
                         || local_friendly < militia_eq * 1.35
                     {
-                        let b_score = d - if is_heg { 300.0 } else { 0.0 };
+                        let b_score = d - if is_allied_target { 500.0 } else if is_heg { 300.0 } else { 0.0 };
                         if best_blocked.map_or(true, |b| b_score < b.2) {
                             best_blocked = Some((sl, so, b_score));
                         }
                         continue;
                     }
                     let guard_pen = eff_guard / TARGET_ARMY_LEVY_K;
-                    let coalition_mod = match hegemon {
-                        Some(h) if h == owner => -0.85,
-                        Some(_) => 0.55,
-                        None => 0.0,
+                    let coalition_mod = if is_allied_target {
+                        -1.45
+                    } else {
+                        match hegemon {
+                            Some(h) if h == owner => -0.85,
+                            Some(_) => 0.55,
+                            None => 0.0,
+                        }
                     };
                     let score = d / 650.0 + 1.25 * guard_pen + 0.65 * hold + cap + coalition_mod - 0.35 * self.rand();
                     if best.map_or(true, |b| score < b.2) {
@@ -5280,7 +6298,7 @@ impl Campaign {
                 } else if let Some((rl, ro)) = self
                     .cities
                     .iter()
-                    .filter(|c| c.owner != pid && hegemon.map_or(true, |h| c.owner == h))
+                    .filter(|c| self.are_at_war(pid, c.owner) && hegemon.map_or(true, |h| c.owner == h || !self.are_at_war(pid, h)))
                     .map(|c| (c.lat, c.lon, great_circle_km(al, ao, c.lat, c.lon)))
                     .min_by(|a, b| a.2.total_cmp(&b.2))
                     .map(|(la, lo, _)| (la, lo))
@@ -5452,7 +6470,7 @@ impl Campaign {
             let hostile: f32 = self
                 .fleets
                 .iter()
-                .filter(|f| f.owner != pid && great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon) < 220.0)
+                .filter(|f| self.are_at_war(pid, f.owner) && great_circle_km(f.lat, f.lon, p.water_lat, p.water_lon) < 220.0)
                 .map(|f| f.strength)
                 .sum();
             if hostile > 1.2 * FLEET_LAUNCH_STRENGTH {
@@ -5533,7 +6551,7 @@ impl Campaign {
         let convoys: Vec<(u32, f32, f32)> = self
             .armies
             .iter()
-            .filter(|a| a.owner != pid && a.embarked)
+            .filter(|a| self.are_at_war(pid, a.owner) && a.embarked)
             .map(|a| (a.id, a.lat, a.lon))
             .collect();
         for (cid, cl, co) in convoys {
@@ -5562,11 +6580,11 @@ impl Campaign {
             }
         }
 
-        // b) Protect threatened shipping lanes (pursue the raider if present, else patrol the choke).
+        // b) Protect threatened shipping lanes (own and allied).
         let weak_lanes: Vec<((f32, f32), f32)> = self
             .lanes
             .iter()
-            .filter(|l| l.owner == pid && l.throughput < 0.75)
+            .filter(|l| (l.owner == pid || l.partner_owner == Some(pid)) && l.throughput < 0.75)
             .filter_map(|l| l.min_security_pos.map(|p| (p, l.throughput)))
             .collect();
         for ((la, lo), _) in weak_lanes {
@@ -5585,7 +6603,7 @@ impl Campaign {
             let raider = self
                 .fleets
                 .iter()
-                .filter(|f| f.owner != pid && great_circle_km(f.lat, f.lon, la, lo) < 320.0)
+                .filter(|f| self.are_at_war(pid, f.owner) && great_circle_km(f.lat, f.lon, la, lo) < 320.0)
                 .map(|f| (f.id, f.strength))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((rid, rstr)) = raider {
@@ -5629,7 +6647,7 @@ impl Campaign {
             let enemies: Vec<(u32, f32, f32, f32)> = self
                 .fleets
                 .iter()
-                .filter(|f| f.owner != pid)
+                .filter(|f| self.are_at_war(pid, f.owner))
                 .map(|f| (f.id, f.lat, f.lon, f.strength))
                 .collect();
             for (eid, el, eo, estr) in enemies {
@@ -5672,7 +6690,9 @@ impl Campaign {
                 break;
             }
             let mut best: Option<(f32, f32, f32)> = None;
-            for l in self.lanes.iter().filter(|l| l.owner != pid) {
+            for l in self.lanes.iter().filter(|l| {
+                self.are_at_war(pid, l.owner) || l.partner_owner.is_some_and(|p| self.are_at_war(pid, p))
+            }) {
                 let is_heg = hegemon == Some(l.owner);
                 let cargo_bonus = l.cargo_value.min(3.0) * 180.0 + if is_heg { 350.0 } else { 0.0 };
                 for &(la, lo) in l.samples.iter().step_by(3) {
@@ -5957,6 +6977,7 @@ mod tests {
     fn shipping_lanes_form_and_feel_blockades() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         c.rebuild_lanes(w);
         let id = |n: &str| c.ports.iter().find(|p| p.name == n).unwrap().id;
         let (marseille, brest) = (id("Marseille"), id("Brest"));
@@ -6039,6 +7060,7 @@ mod tests {
     fn undefended_city_falls_and_capital_moves() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let snap = fake_snapshot(&c);
         // Clear Austrian armies, park a French army on Vienna.
         c.armies.retain(|a| a.owner != 2);
@@ -6060,6 +7082,7 @@ mod tests {
     fn armies_fight_and_fleets_sink_convoys() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let snap = fake_snapshot(&c);
         let fr = c.armies.iter().position(|a| a.owner == 0).unwrap();
         let at = c.armies.iter().position(|a| a.owner == 2).unwrap();
@@ -6077,6 +7100,7 @@ mod tests {
 
         // An embarked convoy next to an enemy fleet is mauled.
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let fleet = c.fleets.iter().find(|f| f.owner == 1).unwrap().clone();
         let a = c.armies.iter_mut().find(|a| a.owner == 0).unwrap();
         a.lat = fleet.lat;
@@ -6201,6 +7225,7 @@ mod tests {
     fn malta_can_be_invaded_and_captured() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let malta = c.ports.iter().find(|p| p.name == "Malta").unwrap().clone();
         assert!(w.is_land(malta.land_lat, malta.land_lon, c.era), "Malta must sit on a real land pixel");
 
@@ -6760,6 +7785,7 @@ mod tests {
     fn ai_defends_secondary_threat_and_intercepts_invader() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
         let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
         let vienna = city(&c, "Vienna");
@@ -6936,6 +7962,7 @@ mod tests {
     fn scouts_muster_ride_fast_cross_water_and_get_intercepted() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let snap = fake_snapshot(&c);
         c.on_snapshot(&snap);
         let paris = city(&c, "Paris");
@@ -7036,6 +8063,7 @@ mod tests {
     fn fleets_and_armies_pursue_then_lose_quarry_in_the_fog() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         c.rebuild_lanes(w);
         // No fluid base: vision comes from sight discs alone.
         let snap = FieldSnapshot::new();
@@ -7156,6 +8184,7 @@ mod tests {
     fn city_defender_beats_equal_attacker_and_militia_bleeds_besiegers() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let paris = city(&c, "Paris");
         let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
         // Set up an exact 25k vs 25k clash at Paris (French capital).
@@ -7344,6 +8373,7 @@ mod tests {
     fn ai_commits_multiple_corps_in_one_turn_and_retreats_battered_army() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
         let vienna = city(&c, "Vienna");
         let prague = city(&c, "Prague");
@@ -7393,6 +8423,7 @@ mod tests {
     fn ai_hegemon_detection_and_naval_wolfpack_pursuit() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.declare_war_all();
         c.sim_days = 200.0;
         // Hand half the map's cities to France (pid 0) -> France becomes hegemon.
         let half = c.cities.len() / 2;
@@ -7421,5 +8452,104 @@ mod tests {
             .filter(|f| f.owner == brit && f.pursue == Some(PursuitTarget::Fleet(enemy_fid)))
             .count();
         assert_eq!(pursuing, 2, "Two 60-str squadrons should form a wolfpack to pursue a 95-str rival squadron");
+    }
+
+    #[test]
+    fn peace_blocks_combat_and_truce_guards_war_declarations() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        assert_eq!(c.dip_state(0, aus), DipState::Peace);
+
+        // Park French army directly on Vienna while at peace: no combat, no siege.
+        let vienna = city(&c, "Vienna");
+        c.armies.clear();
+        c.seed_army(w, 0, "French Envoy", (vienna.lat, vienna.lon));
+        c.seed_army(w, aus, "Vienna Guard", (vienna.lat, vienna.lon));
+        let snap = fake_snapshot(&c);
+        for _ in 0..8 {
+            c.tick(0.5, w, &snap);
+        }
+        assert!(c.armies.iter().all(|a| !a.in_combat));
+        assert_eq!(city(&c, "Vienna").owner, aus);
+        assert_eq!(city(&c, "Vienna").siege, 0.0);
+
+        // Alliance defensive call to arms: Russia allied with Austria joins when France declares war on Austria.
+        c.set_relation_state(aus, rus, DipState::Alliance, 0.0);
+        c.declare_war(0, aus).unwrap();
+        assert!(c.are_at_war(0, aus));
+        assert!(c.are_at_war(0, rus), "Austria's ally Russia must answer defensive call to arms");
+        c.tick(0.5, w, &snap);
+        assert!(c.armies.iter().any(|a| a.in_combat), "Combat starts once at war");
+
+        // Signing peace imposes a truce that prevents immediate re-declaration.
+        c.sim_days += 65.0;
+        c.offer_peace(0, aus).unwrap();
+        assert_eq!(c.dip_state(0, aus), DipState::Peace);
+        assert!(c.truce_remaining(0, aus) > 70.0);
+        assert!(c.can_declare_war(0, aus).is_err());
+    }
+
+    #[test]
+    fn alliance_shares_vision_supply_trade_and_war_target() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let vienna = city(&c, "Vienna");
+        let snap = fake_snapshot(&c);
+        let empty_snap = FieldSnapshot::new();
+        c.on_snapshot(&empty_snap);
+        // Before alliance, Vienna is outside French live vision.
+        assert!(!c.is_visible_to_player(vienna.lat, vienna.lon), "Vienna should be in fog before alliance");
+        c.set_relation_state(0, aus, DipState::Alliance, 0.0);
+        c.on_snapshot(&empty_snap);
+        assert!(c.is_visible_to_player(vienna.lat, vienna.lon), "Alliance must share live vision over Vienna");
+        c.on_snapshot(&snap);
+
+        // French army standing inside allied Austria receives allied supply!
+        let sup = c.land_supply_at(&snap, 0, vienna.lat, vienna.lon);
+        assert!(sup >= SUPPLIED_LEVEL, "Allied territory must supply our armies (got {sup:.2})");
+
+        // Alliance with Britain opens an international cross-realm sea lane earning trade for both!
+        c.set_relation_state(0, brit, DipState::Alliance, 0.0);
+        c.rebuild_lanes(w);
+        assert!(
+            c.lanes.iter().any(|l| l.partner_owner.is_some()),
+            "Alliance between maritime realms should open an international sea lane"
+        );
+        c.on_snapshot(&snap);
+        assert!(c.lanes.iter().any(|l| l.partner_owner.is_some() && l.cargo_value > 0.05));
+    }
+
+    #[test]
+    fn ai_diplomacy_proposes_coalition_against_hegemon() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        c.sim_days = 150.0;
+        // Make Russia a runaway hegemon holding half of Europe's cities.
+        let half = c.cities.len() / 2 + 2;
+        for ci in c.cities.iter_mut().filter(|ci| ci.owner != 0).take(half) {
+            ci.owner = rus;
+        }
+        assert_eq!(c.ai_hegemon(), Some(rus));
+        for k in 0..12 {
+            c.rng ^= 0x9E37_79B9 * (k + 1);
+            c.ai_diplomacy();
+            if c.proposals.iter().any(|p| p.to == 0 && p.kind == ProposalKind::Coalition(rus)) {
+                break;
+            }
+        }
+        let prop = c
+            .proposals
+            .iter()
+            .find(|p| p.to == 0 && p.kind == ProposalKind::Coalition(rus))
+            .expect("Threatened AI should propose a Grand Coalition against hegemon Russia")
+            .clone();
+        c.accept_proposal(prop.id).unwrap();
+        assert!(c.are_allied(0, prop.from));
+        assert!(c.are_at_war(0, rus));
     }
 }

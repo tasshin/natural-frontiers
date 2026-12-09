@@ -66,10 +66,16 @@ Implemented (`src/campaign.rs`, `src/continuum_globe.rs`, `src/main.rs`, `src/te
 - *WEGO campaign seasons:* issue orders during a planning council, then watch a technology-scaled campaign window play out (6–12 months Ancient → 3 months Napoleonic → 1 month Rail → real-time Modern).
 - Possibly combine both (toggleable campaign mode). Also: fog for the AI (today the AI stays omniscient), spy networks, patrol frigates as dedicated pickets.
 
-### Phase 4 — Political Settlements & Borders Layer
-Keep raw fluid influence as the living substrate; add diplomacy on top:
-- Treaties and peace settlements crystallize formal borders (snapping to rivers, ridges, or equilibrium contours).
-- Tension and claims build organically whenever real fluid influence drifts across a settled diplomatic border.
+### Phase 4a — Diplomacy, Alliances & Balance-of-Power Coalitions *(Done)*
+Implemented (`src/campaign.rs`, `src/main.rs`):
+- **Peace start & three core states (`DipState::Peace | War | Alliance`):** Campaigns open at Peace (pre-Phase-4a saves default to War on load). Combat, sieges, scout harrying, pursuit (armies/fleets), and naval blockades apply only between realms at War. Peace treaties enforce a 75-day truce (45-day truce after breaking an alliance).
+- **Geography-driven friction & opinion:** Overlapping land and coastal sea influence computes live `border_friction (0..100)` each snapshot; transparent opinion combines base, border friction, shared enemies (`+35` each), hegemon solidarity/threat (`+35 / −45`), and current state.
+- **Alliances & shared infrastructure:** Allies share live vision through military fog, share land/sea supply lines and embarkation ports, defend each other's besieged cities, answer defensive/coalition calls to arms, and open cross-realm international sea lanes (`ShippingLane::partner_owner`) splitting maritime trade 50/50.
+- **Allied War Target coordination:** Players with allies can mark any hostile City or Port (`Mark Allied Target`) to place a pulsing beacon on the globe that allied AI armies strongly prioritize (1,800 km reach).
+- **Organic AI diplomacy & Coalitions (`ai_diplomacy`):** After calm days, AI realms organically ignite border-friction wars, sign war-exhaustion peace treaties, forge bilateral alliances, and send interactive **Diplomatic Dispatches** (Alliance, Peace, and Grand Coalition invites against a runaway hegemon) surfaced in the top bar and the `Diplomacy [D]` tab.
+
+### Phase 4b — Optional Formal Peace Borders *(Deferred)*
+- Treaties and peace settlements could optionally crystallize formal borders (snapping to rivers, ridges, or equilibrium contours) with claims when fluid influence drifts across them.
 
 ### Phase 5a — 4K Visual Relief, Coast-Masked Fluids & Real Place Names *(Done)*
 Implemented (`scripts/bake_continuum.py`, `src/continuum.rs`, `src/continuum_globe.rs`, `src/campaign.rs`, `src/main.rs`, `examples/continuum_smoke.rs`):

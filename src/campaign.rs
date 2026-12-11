@@ -1436,10 +1436,16 @@ pub const BROKEN_PACT_GOODWILL_PEN: f32 = -25.0;
 pub const ALLIANCE_STRAIN_OPINION: f32 = -15.0;
 /// Minimum alliance age (sim-days) before an ally issues subsidy demands.
 pub const ALLIANCE_MIN_STRAIN_AGE_DAYS: f64 = 45.0;
-/// City share above which a hegemon becomes too mighty for an ally to trust.
-pub const ENDGAME_HEGEMON_CITY_SHARE: f32 = 0.45;
-/// City share threshold when only three living powers remain.
-pub const ENDGAME_THREE_POWER_CITY_SHARE: f32 = 0.40;
+/// World power share above which a runaway realm triggers anti-hegemon coalitions.
+pub const HEGEMON_POWER_SHARE: f32 = 0.34;
+/// Minimum ratio over the runner-up's world power share to count as a hegemon.
+pub const HEGEMON_POWER_RATIO: f32 = 1.45;
+/// Minimum absolute lead over the runner-up's world power share to count as a hegemon.
+pub const HEGEMON_POWER_MARGIN: f32 = 0.10;
+/// World power share above which a hegemon becomes too mighty for an ally to trust.
+pub const ENDGAME_HEGEMON_POWER_SHARE: f32 = 0.45;
+/// World power share threshold when only three living powers remain.
+pub const ENDGAME_THREE_POWER_SHARE: f32 = 0.40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DipState {
@@ -3737,6 +3743,109 @@ impl Campaign {
         alive_realms <= 2
     }
 
+    /// Holistic live share (`0..1`) of world strength held by each living polity,
+    /// blending urban/civic base (35%), gross daily income (30%), military & reserve
+    /// firepower (20%), territorial reach (15%), and relative tech lead.
+    /// When snapshot-derived pillars (`econ` / `terr`) have not populated yet, their
+    /// weight folds into the urban pillar rather than distorting military share.
+    pub fn polity_power_shares(&self) -> Vec<f32> {
+        let n = self.polities.len();
+        let mut shares = vec![0.0f32; n];
+        let alive_pids: Vec<usize> = (0..n).filter(|&i| self.polities[i].alive).collect();
+        if alive_pids.is_empty() {
+            return shares;
+        }
+
+        let mut urban = vec![0.0f32; n];
+        let mut econ = vec![0.0f32; n];
+        let mut terr = vec![0.0f32; n];
+        let mut mil = vec![0.0f32; n];
+        let mut market_tax = vec![0.0f32; n];
+        let mut army_men = vec![0.0f32; n];
+        let mut fleet_str = vec![0.0f32; n];
+
+        for c in &self.cities {
+            if self.polities.get(c.owner).is_some_and(|p| p.alive) {
+                urban[c.owner] += c.size.max(0.0) + 0.25 * c.buildings.len() as f32;
+                market_tax[c.owner] += c.market_tax();
+            }
+        }
+        for po in &self.ports {
+            if self.polities.get(po.owner).is_some_and(|p| p.alive) {
+                urban[po.owner] += 0.30 + 0.15 * po.buildings.len() as f32;
+            }
+        }
+        for a in &self.armies {
+            if self.polities.get(a.owner).is_some_and(|p| p.alive) {
+                army_men[a.owner] += a.men_k.max(0.0);
+            }
+        }
+        for f in &self.fleets {
+            if self.polities.get(f.owner).is_some_and(|p| p.alive) {
+                fleet_str[f.owner] += f.strength.max(0.0);
+            }
+        }
+
+        let mut min_techs = usize::MAX;
+        for &pid in &alive_pids {
+            let p = &self.polities[pid];
+            let fx = p.tech.effects();
+            econ[pid] = (p.harvest_income + p.trade_income + market_tax[pid]).max(0.0);
+            terr[pid] = p.land_mass.max(0.0) + 0.25 * p.sea_mass.max(0.0);
+            mil[pid] = army_men[pid] * fx.army_combat_mult
+                + fleet_str[pid] * 0.12 * fx.fleet_combat_mult
+                + 0.20 * p.manpower_max_k.max(0.0) * fx.army_combat_mult;
+            min_techs = min_techs.min(p.tech.unlocked.len());
+        }
+
+        let tot_urban: f32 = alive_pids.iter().map(|&i| urban[i]).sum();
+        let tot_econ: f32 = alive_pids.iter().map(|&i| econ[i]).sum();
+        let tot_terr: f32 = alive_pids.iter().map(|&i| terr[i]).sum();
+        let tot_mil: f32 = alive_pids.iter().map(|&i| mil[i]).sum();
+
+        let w_econ = if tot_econ > 1e-3 { 0.30 } else { 0.0 };
+        let w_terr = if tot_terr > 1e-3 { 0.15 } else { 0.0 };
+        let w_mil = if tot_mil > 1e-3 { 0.20 } else { 0.0 };
+        let w_urban = if tot_urban > 1e-3 {
+            0.35 + (0.30 - w_econ) + (0.15 - w_terr)
+        } else {
+            0.0
+        };
+        let w_sum = w_urban + w_econ + w_terr + w_mil;
+        if w_sum <= 1e-6 {
+            return shares;
+        }
+
+        let mut weighted = vec![0.0f32; n];
+        let mut tot_weighted = 0.0f32;
+        for &pid in &alive_pids {
+            let mut base = 0.0f32;
+            if w_urban > 0.0 {
+                base += w_urban * (urban[pid] / tot_urban);
+            }
+            if w_econ > 0.0 {
+                base += w_econ * (econ[pid] / tot_econ);
+            }
+            if w_terr > 0.0 {
+                base += w_terr * (terr[pid] / tot_terr);
+            }
+            if w_mil > 0.0 {
+                base += w_mil * (mil[pid] / tot_mil);
+            }
+            let tech_lead = self.polities[pid].tech.unlocked.len().saturating_sub(min_techs) as f32;
+            let tech_mult = 1.0 + 0.05 * tech_lead;
+            let score = (base / w_sum) * tech_mult;
+            weighted[pid] = score;
+            tot_weighted += score;
+        }
+        if tot_weighted > 1e-6 {
+            for &pid in &alive_pids {
+                shares[pid] = weighted[pid] / tot_weighted;
+            }
+        }
+        shares
+    }
+
     /// Whether `partner` has grown so dominant (or so few powers remain) that `ally`'s
     /// balance-of-power fear outgrows any subsidy or goodwill.
     pub fn endgame_break_reason(&self, ally: usize, partner: usize) -> Option<String> {
@@ -3746,24 +3855,24 @@ impl Campaign {
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
             return None;
         }
-        let (alive_realms, total_cities, counts) = self.living_realm_city_stats();
+        let (alive_realms, total_cities, _) = self.living_realm_city_stats();
         if alive_realms <= 2 {
             return Some("only two great powers remain to contest the world".to_string());
         }
-        if total_cities >= 10 {
-            let p_cities = counts[partner];
-            let a_cities = counts[ally];
-            let share = p_cities as f32 / total_cities as f32;
-            let pct = (share * 100.0).round() as u32;
-            if share >= ENDGAME_HEGEMON_CITY_SHARE && p_cities >= a_cities + 4 {
+        if total_cities >= 6 {
+            let shares = self.polity_power_shares();
+            let p_share = shares[partner];
+            let a_share = shares[ally];
+            let pct = (p_share * 100.0).round() as u32;
+            if p_share >= ENDGAME_HEGEMON_POWER_SHARE && p_share >= a_share * 1.65 {
                 return Some(format!(
-                    "{} holds {pct}% of all cities — too mighty to trust as an ally",
+                    "{} holds {pct}% of world power — too mighty to trust as an ally",
                     self.polity_name(partner)
                 ));
             }
-            if alive_realms == 3 && share >= ENDGAME_THREE_POWER_CITY_SHARE && p_cities >= a_cities + 3 {
+            if alive_realms == 3 && p_share >= ENDGAME_THREE_POWER_SHARE && p_share >= a_share * 1.45 {
                 return Some(format!(
-                    "with only three powers left, {}'s {pct}% share threatens the balance of power",
+                    "with only three powers left, {}'s {pct}% share of world power threatens the balance of power",
                     self.polity_name(partner)
                 ));
             }
@@ -4140,14 +4249,16 @@ impl Campaign {
             format!("{pn} & {tn} forged an Alliance"),
         );
         self.push_log(Some(proposer), format!("{pn} and {tn} forge an Alliance! (Shared vision, supply & trade)"));
-        // If either ally is already fighting a third party that isn't allied to the other, share the war against a hegemon.
+        // If either ally is already fighting a hegemon that isn't allied to the other, share the coalition war.
         if let Some(h) = self.ai_hegemon() {
             if h != proposer && h != target && (self.are_at_war(proposer, h) || self.are_at_war(target, h)) {
-                if !self.are_at_war(proposer, h) {
-                    self.set_relation_state(proposer, h, DipState::War, 0.0);
-                }
-                if !self.are_at_war(target, h) {
-                    self.set_relation_state(target, h, DipState::War, 0.0);
+                let hn = self.polity_name(h).to_string();
+                for joiner in [proposer, target] {
+                    if !self.are_at_war(joiner, h) && !self.are_allied(joiner, h) {
+                        self.set_relation_state(joiner, h, DipState::War, 0.0);
+                        let jn = self.polity_name(joiner).to_string();
+                        self.push_log(Some(joiner), format!("{jn} joins the coalition war against {hn}!"));
+                    }
                 }
             }
         }
@@ -9923,38 +10034,34 @@ impl Campaign {
         }
     }
 
-    /// Detect a runaway hegemon holding >= 30% of all living cities & ports and
-    /// leading the runner-up by >= 3 sites (after day 120). Surviving rivals
-    /// naturally pivot pressure toward the hegemon instead of bleeding each other.
+    /// Detect a runaway hegemon holding a dominant holistic share of living world
+    /// strength (urban/civic base, income, military & reserve firepower, territory,
+    /// and tech lead) after day 120. Surviving rivals naturally pivot pressure toward
+    /// the hegemon instead of bleeding each other.
     fn ai_hegemon(&self) -> Option<usize> {
         if self.sim_days < 120.0 {
             return None;
         }
-        let mut counts = vec![0usize; self.polities.len()];
-        let mut total = 0usize;
-        for c in &self.cities {
-            if self.polities.get(c.owner).is_some_and(|p| p.alive) {
-                counts[c.owner] += 1;
-                total += 1;
-            }
-        }
-        for p in &self.ports {
-            if self.polities.get(p.owner).is_some_and(|x| x.alive) {
-                counts[p.owner] += 1;
-                total += 1;
-            }
-        }
-        if total < 10 {
+        let (alive_realms, total_cities, _) = self.living_realm_city_stats();
+        if alive_realms < 3 || total_cities < 6 {
             return None;
         }
-        let mut ranked: Vec<(usize, usize)> = counts.into_iter().enumerate().filter(|&(_, c)| c > 0).collect();
+        let shares = self.polity_power_shares();
+        let mut ranked: Vec<(usize, f32)> = shares
+            .into_iter()
+            .enumerate()
+            .filter(|&(pid, s)| self.polities[pid].alive && s > 0.0)
+            .collect();
         if ranked.len() < 3 {
             return None;
         }
-        ranked.sort_by(|a, b| b.1.cmp(&a.1));
-        let (top_id, top_n) = ranked[0];
-        let second_n = ranked[1].1;
-        if top_n * 10 >= total * 3 && top_n >= second_n + 3 {
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let (top_id, top_s) = ranked[0];
+        let second_s = ranked[1].1;
+        if top_s >= HEGEMON_POWER_SHARE
+            && top_s >= second_s * HEGEMON_POWER_RATIO
+            && (top_s - second_s) >= HEGEMON_POWER_MARGIN
+        {
             Some(top_id)
         } else {
             None
@@ -10064,7 +10171,10 @@ impl Campaign {
 
         // 1. Anti-hegemon Grand Coalitions & bilateral alliances.
         if let Some(h) = heg {
-            let candidates: Vec<usize> = (0..n).filter(|&p| p != h && self.polities[p].alive).collect();
+            // Active allies of the hegemon must dissolve their pact before joining a coalition against it.
+            let candidates: Vec<usize> = (0..n)
+                .filter(|&p| p != h && self.polities[p].alive && !self.are_allied(p, h))
+                .collect();
             for &a in &candidates {
                 if self.polities[a].is_player {
                     continue;
@@ -15878,6 +15988,111 @@ mod tests {
         assert!(
             gain_two < gain_one * 1.35,
             "Two rail ports must split rather than duplicate inland city exports (one={gain_one:.3}, two={gain_two:.3})"
+        );
+    }
+
+    #[test]
+    fn holistic_hegemon_ignores_raw_site_spam_and_tracks_real_strength() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.sim_days = 280.0;
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+
+        // Give France (pid 0) many raw ports and small frontier villages so it leads in
+        // raw `cities + ports`, while Russia dominates real economy, territory, and armies.
+        for po in &mut c.ports {
+            if po.owner == 0 || po.owner == rus {
+                po.owner = 0;
+            }
+        }
+        let mut extra_ports_taken = 0usize;
+        for po in &mut c.ports {
+            if po.owner != 0 && extra_ports_taken < 5 {
+                po.owner = 0;
+                extra_ports_taken += 1;
+            }
+        }
+        for ci in c.cities.iter_mut().filter(|ci| ci.owner == 0) {
+            ci.size = 0.85;
+            ci.buildings.clear();
+        }
+        for ci in c.cities.iter_mut().filter(|ci| ci.owner == rus) {
+            ci.size = 2.7;
+            ci.buildings = vec![CityBuilding::University, CityBuilding::Market, CityBuilding::Granary];
+        }
+        for (pid, p) in c.polities.iter_mut().enumerate() {
+            p.land_mass = if pid == rus { 1100.0 } else if pid == 0 { 520.0 } else { 320.0 };
+            p.harvest_income = if pid == rus { 10.5 } else if pid == 0 { 4.2 } else { 2.8 };
+            p.trade_income = if pid == rus { 4.0 } else { 1.0 };
+            p.manpower_max_k = if pid == rus { 180.0 } else { 55.0 };
+        }
+        c.armies.clear();
+        let moscow = city(&c, "Moscow");
+        let paris = city(&c, "Paris");
+        for i in 0..4 {
+            c.seed_army(w, rus, &format!("Rus {i}"), (moscow.lat, moscow.lon));
+        }
+        c.seed_army(w, 0, "French Guard", (paris.lat, paris.lon));
+        for p in &mut c.polities {
+            if p.id == rus {
+                p.tech.unlocked.push(TechId::Railways);
+                p.tech.unlocked.push(TechId::Telegraph);
+                p.tech.unlocked.push(TechId::Rifling);
+            }
+        }
+
+        let shares = c.polity_power_shares();
+        assert!(
+            shares[rus] > shares[0] * 1.45,
+            "Russia's real strength ({:.1}%) should clearly beat France's raw site spam ({:.1}%)",
+            shares[rus] * 100.0,
+            shares[0] * 100.0
+        );
+        assert_eq!(
+            c.ai_hegemon(),
+            Some(rus),
+            "Holistic hegemon check should flag truly dominant Russia rather than port-heavy France"
+        );
+    }
+
+    #[test]
+    fn coalition_alliance_never_silently_flips_hegemons_ally_to_war() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        c.sim_days = 200.0;
+
+        // Make France (pid 0) a clear hegemon.
+        let half = c.cities.len() / 2 + 1;
+        for ci in c.cities.iter_mut().take(half) {
+            ci.owner = 0;
+        }
+        assert_eq!(c.ai_hegemon(), Some(0));
+
+        // Britain is allied to France; Austria is already at war with France; Russia is neutral.
+        c.set_relation_state(0, brit, DipState::Alliance, 0.0);
+        c.set_relation_state(0, aus, DipState::War, 0.0);
+        c.refresh_opinions();
+
+        // 1. Even if Britain signs an alliance with Austria, Britain's alliance with France
+        // must NOT silently turn into War.
+        c.propose_alliance(brit, aus).unwrap();
+        assert_eq!(
+            c.dip_state(0, brit),
+            DipState::Alliance,
+            "propose_alliance must not silently overwrite an existing alliance with the hegemon into War"
+        );
+
+        // 2. When neutral Russia allies warring Austria against hegemon France, Russia joins
+        // the coalition war AND emits a clear log entry.
+        let log_before = c.log.len();
+        c.propose_alliance(rus, aus).unwrap();
+        assert_eq!(c.dip_state(0, rus), DipState::War);
+        assert!(
+            c.log[log_before..].iter().any(|e| e.text.contains("joins the coalition war")),
+            "Coalition war entry via propose_alliance must be logged"
         );
     }
 }

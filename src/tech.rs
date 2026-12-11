@@ -59,7 +59,7 @@ impl CityBuilding {
     pub fn cost(self) -> f32 {
         match self {
             Self::Granary => 45.0,
-            Self::University => 65.0,
+            Self::University => 80.0,
             Self::Fortress => 60.0,
             Self::Bastion => 95.0,
             Self::Depot => 55.0,
@@ -70,7 +70,7 @@ impl CityBuilding {
     pub fn upkeep(self) -> f32 {
         match self {
             Self::Granary => 0.06,
-            Self::University => 0.14,
+            Self::University => 0.22,
             Self::Fortress => 0.10,
             Self::Bastion => 0.18,
             Self::Depot => 0.10,
@@ -120,7 +120,7 @@ impl CityBuilding {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Granary => "Town (0.90+): scaled urban levies, +60% local levy recovery, +30% city exports",
-            Self::University => "City (1.45+): scaled RP/day (base 2.5, 3.5 w/ Telegraph), +8% authority",
+            Self::University => "City (1.45+): scaled RP/day (base 0.65, 0.85 w/ Telegraph; diminishing per extra), +8% authority",
             Self::Fortress => "2x siege hold, +0.55 local defense, +0.45 garrison fire",
             Self::Bastion => "3.2x siege hold, +1.15 local defense, +0.95 garrison fire",
             Self::Depot => "+50% nearby reinforce, +25% levy recovery, +20% authority",
@@ -362,18 +362,18 @@ impl TechId {
     /// Research points needed to unlock this tech.
     pub fn cost_rp(self) -> f32 {
         match self {
-            Self::Spyglass => 50.0,
-            Self::ImperialRoads | Self::Semaphore => 55.0,
-            Self::Artillery | Self::Cartography => 60.0,
-            Self::Rangefinders => 130.0,
-            Self::Telegraph => 135.0,
-            Self::Railways => 145.0,
-            Self::Rifling | Self::Steamships => 150.0,
-            Self::Radio => 260.0,
-            Self::AerialRecon => 270.0,
-            Self::Motorization => 280.0,
-            Self::BlueWater => 290.0,
-            Self::CombinedArms => 300.0,
+            Self::Spyglass => 110.0,
+            Self::ImperialRoads | Self::Semaphore => 120.0,
+            Self::Artillery | Self::Cartography => 130.0,
+            Self::Rangefinders => 280.0,
+            Self::Telegraph => 290.0,
+            Self::Railways => 310.0,
+            Self::Rifling | Self::Steamships => 320.0,
+            Self::Radio => 560.0,
+            Self::AerialRecon => 580.0,
+            Self::Motorization => 600.0,
+            Self::BlueWater => 620.0,
+            Self::CombinedArms => 640.0,
         }
     }
 
@@ -383,7 +383,7 @@ impl TechId {
             Self::Railways => "Build & run Railways (7.5x march on track; tech needed to operate)",
             Self::Motorization => "2x off-road, 126 km/d on roads, 216 km/d on rail; low authority decay",
             Self::Semaphore => "Order cooldown 10d -> 5d (scouts 4d -> 2d); +15% authority spread",
-            Self::Telegraph => "Order cooldown 5d -> 2d; +25% spread; Universities +1 RP/d",
+            Self::Telegraph => "Order cooldown 5d -> 2d; +25% spread; Universities +0.20 base RP/d",
             Self::Radio => "Order cooldown 2d -> 0.5d (scouts instant); +30% fleet/land C2",
             Self::Spyglass => "+25% sight radius for all units, cities, ports & scouts",
             Self::Rangefinders => "+30% sight radius; +18% naval gunnery & fleet combat",
@@ -438,9 +438,9 @@ impl ResearchFunding {
     pub fn bonus_rp_per_day(self) -> f32 {
         match self {
             Self::None => 0.0,
-            Self::Modest => 1.8,
-            Self::Generous => 3.4,
-            Self::Crash => 6.0,
+            Self::Modest => 0.6,
+            Self::Generous => 1.1,
+            Self::Crash => 2.0,
         }
     }
 }
@@ -578,7 +578,7 @@ impl TechState {
             e.order_cooldown_days = 2.0;
             e.scout_order_cooldown_days = 1.0;
             e.land_diff_rate *= 1.20;
-            e.university_rp = 3.5;
+            e.university_rp = 0.85;
         }
         if self.has(TechId::Radio) {
             e.order_cooldown_days = 0.5;
@@ -707,7 +707,7 @@ impl PolityTechEffects {
             siege_speed_mult: 1.0,
             entrench_cap_def: 0.25,
             entrench_pierce: 0.0,
-            university_rp: 2.5,
+            university_rp: 0.65,
             max_road_tier: None,
             road_profile: RoadSpeedProfile::foot_base(),
         }

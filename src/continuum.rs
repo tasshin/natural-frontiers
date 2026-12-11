@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub const MAX_POLITIES: usize = 8;
+pub const MAX_POLITIES: usize = 64;
 
 pub const WATER_LAND: u8 = 0;
 pub const WATER_LAKE: u8 = 1;

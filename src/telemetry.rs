@@ -609,7 +609,7 @@ mod tests {
         // Phase 1 state: a bled basin around Paris, a battered corps, a busy shipyard.
         let mut france = FieldSnapshot::new();
         for cell in france.land.iter_mut() {
-            cell[0] = 1.2;
+            cell.set(0, 1.2);
         }
         let drawn = c.draw_basin_manpower(&france, 0, 48.86_f32.to_radians(), 2.35_f32.to_radians(), 350.0, 30.0);
         assert!(drawn > 29.9);
@@ -836,8 +836,8 @@ mod tests {
         let tmp = TempDir::new("save");
         let state = live_state();
         let mut snap = FieldSnapshot::new();
-        snap.land[1234][2] = 0.9;
-        snap.sea[777][5] = 1.1;
+        snap.land[1234].set(2, 0.9);
+        snap.sea[777].set(5, 1.1);
         let path = tmp.0.join("saves").join("test_d0004.json");
         save_game(&path, &state, Some(&snap)).unwrap();
         assert!(path.exists() && sidecar_path(&path).exists());

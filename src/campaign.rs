@@ -11,7 +11,7 @@
 //!    and the regional AI by `sim_days`.
 
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
-use crate::gpu_sim::{FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
+use crate::gpu_sim::{FieldCell, FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
 use crate::pathfind::{find_army_route, find_army_route_with_roads, find_land_path, find_sea_path, land_arc_clear, sea_arc_clear};
 use crate::summary::{
     build_history_sample, format_duration, CampaignHistory, CampaignOutcome, MilestoneKind, PolityStats, INITIAL_HISTORY_INTERVAL_DAYS,
@@ -313,12 +313,13 @@ pub const AI_ESCORT_MIN_NET: f32 = 0.45;
 /// AI realms only defend (no offensives) during the opening days.
 pub const AI_CALM_DAYS: f32 = 30.0;
 
-pub const THEATERS: [&str; 6] = [
+pub const THEATERS: [&str; 7] = [
     "Europe & Med",
     "Eurasia",
     "Americas",
     "Ancient Med",
     "World Powers",
+    "Global 64",
     "Custom Start",
 ];
 
@@ -395,6 +396,14 @@ pub fn scenario_info(theater: &str) -> ScenarioInfo {
             (28.0, 18.0, 2.55),
             false,
             WORLD_POWERS,
+        ),
+        "Global 64" => (
+            "Global 64",
+            "64-Realm Global Free-for-All",
+            "Found your capital anywhere on Earth. Sixty-three AI realms rise simultaneously across every inhabited continent.",
+            (24.0, 15.0, 2.55),
+            true,
+            &[],
         ),
         "Custom Start" => (
             "Custom Start",
@@ -1672,7 +1681,44 @@ const C_PURPLE: [f32; 3] = [0.60, 0.34, 0.86];
 const C_TEAL: [f32; 3] = [0.18, 0.76, 0.84];
 const C_PINK: [f32; 3] = [0.90, 0.44, 0.70];
 
-pub const PALETTE: [[f32; 3]; MAX_POLITIES] = [C_BLUE, C_RED, C_GOLD, C_GREEN, C_ORANGE, C_PURPLE, C_TEAL, C_PINK];
+pub fn palette() -> [[f32; 3]; MAX_POLITIES] {
+    let base: [[f32; 3]; 8] = [C_BLUE, C_RED, C_GOLD, C_GREEN, C_ORANGE, C_PURPLE, C_TEAL, C_PINK];
+    let mut out = [[0.5; 3]; MAX_POLITIES];
+    for i in 0..MAX_POLITIES {
+        if i < base.len() {
+            out[i] = base[i];
+        } else {
+            let h = ((i as f32) * 137.508) % 360.0;
+            let s = match i % 3 {
+                0 => 0.74,
+                1 => 0.58,
+                _ => 0.84,
+            };
+            let v = match (i / 3) % 3 {
+                0 => 0.88,
+                1 => 0.72,
+                _ => 0.94,
+            };
+            let c = v * s;
+            let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+            let m = v - c;
+            let (r, g, b) = match (h as u32 / 60) % 6 {
+                0 => (c, x, 0.0),
+                1 => (x, c, 0.0),
+                2 => (0.0, c, x),
+                3 => (0.0, x, c),
+                4 => (x, 0.0, c),
+                _ => (c, 0.0, x),
+            };
+            out[i] = [r + m, g + m, b + m];
+        }
+    }
+    out
+}
+
+pub fn palette_color(idx: usize) -> [f32; 3] {
+    palette()[idx % MAX_POLITIES]
+}
 
 const EUROPE: &[PolitySeed] = &[
     PolitySeed {
@@ -2174,7 +2220,7 @@ impl CityCatchment {
         &self,
         at: Vec3,
         surplus: f32,
-        land_row: &[f32; MAX_POLITIES],
+        land_row: &FieldCell,
         denom: f32,
         dom_owner: usize,
         war_mat: &[Vec<bool>],
@@ -2467,6 +2513,14 @@ impl Campaign {
             "Americas" => AMERICAS,
             "Ancient Med" => ANCIENT_MED,
             "World Powers" => WORLD_POWERS,
+            "Global 64" => {
+                c.awaiting_capital = true;
+                c.push_log(
+                    None,
+                    "Global 64: click any land on Earth to found your capital — 63 rival realms will rise across the globe.".into(),
+                );
+                return c;
+            }
             "Custom Start" => {
                 c.awaiting_capital = true;
                 c.push_log(None, "Custom Start: click any land on Earth to found your capital.".into());
@@ -2502,11 +2556,14 @@ impl Campaign {
         c
     }
 
-    /// Custom Start: found the player's capital at `(lat, lon)` and seed
-    /// regional AI rivals around it.
+    /// Custom Start / Global 64: found the player's capital at `(lat, lon)` and
+    /// seed AI rivals around the region or across the whole Earth.
     pub fn found_custom_capital(&mut self, world: &ContinuumWorld, lat: f32, lon: f32) -> Result<(), String> {
         if !self.awaiting_capital {
             return Err("Capital already founded".into());
+        }
+        if self.theater == "Global 64" {
+            return self.found_global_64_capital(world, lat, lon, true);
         }
         let era = self.era;
         let (lat, lon) = world.nearest_land_near(lat, lon, era, 1).ok_or("Pick a land location")?;
@@ -2514,7 +2571,7 @@ impl Campaign {
             .nearest_unused_place(lat, lon, PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n))
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "New Capital".to_string());
-        self.add_polity("Your Realm", PALETTE[0], true);
+        self.add_polity("Your Realm", palette_color(0), true);
         self.seed_city(world, 0, &name, (lat, lon), true);
         if world.nearest_water_near(lat, lon, era, 3).is_some() {
             self.seed_port(world, 0, &format!("{name} Harbour"), (lat, lon));
@@ -2558,7 +2615,7 @@ impl Campaign {
         for (k, (cl, co, cname)) in chosen.into_iter().enumerate() {
             let pid = k + 1;
             let Some((cl, co)) = world.nearest_land_near(cl, co, era, 1) else { continue };
-            self.add_polity(&format!("Realm of {cname}"), PALETTE[pid % MAX_POLITIES], false);
+            self.add_polity(&format!("Realm of {cname}"), palette_color(pid), false);
             self.seed_city(world, pid, &cname, (cl, co), true);
             // A second city toward the player, if it lands on fertile ground.
             let b = bearing(cl, co, lat, lon) + (self.rand() - 0.5) * 1.6;
@@ -2578,6 +2635,225 @@ impl Campaign {
         self.refresh_vision();
         self.sync_peak_stats();
         Ok(())
+    }
+
+    /// Seed a full 64-realm global campaign anchored by `(lat, lon)` for polity 0
+    /// (human when `player_human`, else AI) and 63 well-spaced AI realms across
+    /// every inhabited continent with neighbor-contrasting colors.
+    pub fn found_global_64_capital(
+        &mut self,
+        world: &ContinuumWorld,
+        lat: f32,
+        lon: f32,
+        player_human: bool,
+    ) -> Result<(), String> {
+        if !self.awaiting_capital {
+            return Err("Capital already founded".into());
+        }
+        let era = self.era;
+        let (lat, lon) = world.nearest_land_near(lat, lon, era, 1).ok_or("Pick a land location")?;
+        let name = world
+            .nearest_unused_place(lat, lon, PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "New Capital".to_string());
+
+        let pal = palette();
+        let mut color_used = [false; MAX_POLITIES];
+        color_used[0] = true;
+        let p0_name = if player_human {
+            "Your Realm".to_string()
+        } else {
+            format!("Realm of {name}")
+        };
+        self.add_polity(&p0_name, pal[0], player_human);
+        self.seed_city(world, 0, &name, (lat, lon), true);
+        if world.nearest_water_near(lat, lon, era, 3).is_some() {
+            self.seed_port(world, 0, &format!("{name} Harbour"), (lat, lon));
+        }
+        self.seed_army(world, 0, if player_human { "Royal Guard" } else { "Imperial Guard" }, (lat, lon));
+        if player_human {
+            self.polities[0].treasury = START_TREASURY + 40.0;
+        }
+
+        // Helper: score local fertile land basin within ~180 km so tiny mid-ocean
+        // speck islands (Honolulu, Suva, Mauritius) never spawn as doomed empires.
+        let basin_score = |la: f32, lo: f32| -> f32 {
+            let mut s = world.arability_at(la, lo);
+            for &dist in &[90.0f32, 180.0] {
+                for k in 0..8 {
+                    let b = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    let (pla, plo) = destination(la, lo, b, dist);
+                    if world.is_land(pla, plo, era) {
+                        s += world.arability_at(pla, plo);
+                    }
+                }
+            }
+            s
+        };
+
+        // Gather habitable real-world city candidates from `places.bin` (1,400+ global places).
+        let mut pool: Vec<(f32, f32, String, u8, f32, f32)> = world
+            .places
+            .iter()
+            .filter_map(|p| {
+                let (la, lo) = world.nearest_land_near(p.lat_rad, p.lon_rad, era, 1)?;
+                let arab = world.arability_at(la, lo);
+                if arab < 0.20 || la.to_degrees() < -52.0 || la.to_degrees() > 65.0 {
+                    return None;
+                }
+                let basin = basin_score(la, lo);
+                if basin < 2.2 {
+                    return None;
+                }
+                Some((la, lo, p.name.clone(), p.pop_rank, arab, basin))
+            })
+            .collect();
+
+        // Keep track of placed capitals `(lat, lon, color)` for spacing & neighbor color contrast.
+        let mut placed: Vec<(f32, f32, [f32; 3])> = vec![(lat, lon, pal[0])];
+        let mut chosen: Vec<(f32, f32, String)> = Vec::with_capacity(MAX_POLITIES - 1);
+
+        // Greedy farthest-point + importance + basin hybrid so realms span all continents naturally.
+        let min_spacings = [620.0f32, 480.0, 360.0, 260.0];
+        for &min_sep in &min_spacings {
+            while chosen.len() + 1 < MAX_POLITIES {
+                let mut best_idx: Option<usize> = None;
+                let mut best_score = f32::NEG_INFINITY;
+                for (i, &(la, lo, ref cname, pop, arab, basin)) in pool.iter().enumerate() {
+                    if cname == &name || chosen.iter().any(|o| o.2 == *cname) {
+                        continue;
+                    }
+                    let min_d = placed
+                        .iter()
+                        .map(|&(pla, plo, _)| great_circle_km(pla, plo, la, lo))
+                        .fold(f32::INFINITY, f32::min);
+                    if min_d < min_sep {
+                        continue;
+                    }
+                    // Cap distance bonus at 1,400 km and reward fertile heartland basins.
+                    let score = min_d.min(1400.0) + (pop as f32) * 145.0 + arab * 260.0 + basin.min(10.0) * 65.0;
+                    if score > best_score {
+                        best_score = score;
+                        best_idx = Some(i);
+                    }
+                }
+                let Some(idx) = best_idx else { break };
+                let (la, lo, cname, _, _, _) = pool.swap_remove(idx);
+                chosen.push((la, lo, cname));
+                placed.push((la, lo, [0.0; 3]));
+            }
+            if chosen.len() + 1 >= MAX_POLITIES {
+                break;
+            }
+        }
+
+        // Assign each rival the unused palette color with maximum RGB contrast against neighbors.
+        let mut placed_colored: Vec<(f32, f32, [f32; 3])> = vec![(lat, lon, pal[0])];
+        let mut capitals: Vec<(usize, f32, f32, String)> = vec![(0, lat, lon, name.clone())];
+        for (k, (cl, co, cname)) in chosen.into_iter().enumerate() {
+            let pid = k + 1;
+            let mut best_c = pid % MAX_POLITIES;
+            let mut best_dist = -1.0f32;
+            for ci in 0..MAX_POLITIES {
+                if color_used[ci] {
+                    continue;
+                }
+                let cand = pal[ci];
+                let min_rgb = placed_colored
+                    .iter()
+                    .filter(|&&(pla, plo, _)| great_circle_km(pla, plo, cl, co) < 2800.0)
+                    .map(|&(_, _, oc)| {
+                        let dr = cand[0] - oc[0];
+                        let dg = cand[1] - oc[1];
+                        let db = cand[2] - oc[2];
+                        dr * dr + dg * dg + db * db
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                if min_rgb > best_dist {
+                    best_dist = min_rgb;
+                    best_c = ci;
+                }
+            }
+            color_used[best_c] = true;
+            let col = pal[best_c];
+            placed_colored.push((cl, co, col));
+
+            self.add_polity(&cname, col, false);
+            self.seed_city(world, pid, &cname, (cl, co), true);
+            if world.nearest_water_near(cl, co, era, 3).is_some() {
+                self.seed_port(world, pid, &format!("{cname} Harbour"), (cl, co));
+            }
+            self.seed_army(world, pid, &format!("Host of {cname}"), (cl, co));
+            capitals.push((pid, cl, co, cname));
+        }
+
+        // Give each realm a 2nd regional town (~160-320 km away on fertile land, keeping clear
+        // of other capitals) and a second coastal port when reachable, so 64-realm economies
+        // fund real armies and domestic sea lanes instead of stalling in 1-city poverty.
+        for &(pid, cl, co, ref cname) in &capitals {
+            let mut best_sub: Option<(f32, f32, String, f32)> = None;
+            for p in &world.places {
+                let d = great_circle_km(cl, co, p.lat_rad, p.lon_rad);
+                if !(150.0..=340.0).contains(&d) || self.name_in_use(&p.name) {
+                    continue;
+                }
+                let Some((la, lo)) = world.nearest_land_near(p.lat_rad, p.lon_rad, era, 1) else { continue };
+                let arab = world.arability_at(la, lo);
+                if arab < 0.22 {
+                    continue;
+                }
+                if self.cities.iter().any(|c| great_circle_km(c.lat, c.lon, la, lo) < 150.0) {
+                    continue;
+                }
+                let score = arab * 100.0 + (p.pop_rank as f32) * 18.0 - (d - 220.0).abs() * 0.2;
+                if best_sub.as_ref().map_or(true, |b| score > b.3) {
+                    best_sub = Some((la, lo, p.name.clone(), score));
+                }
+            }
+            if let Some((sla, slo, sname, _)) = best_sub {
+                self.seed_city(world, pid, &sname, (sla, slo), false);
+                if world.nearest_water_near(sla, slo, era, 3).is_some()
+                    && !self.ports.iter().any(|p| p.owner == pid && great_circle_km(p.land_lat, p.land_lon, sla, slo) < 180.0)
+                {
+                    self.seed_port(world, pid, &format!("{sname} Harbour"), (sla, slo));
+                }
+            } else {
+                // Fallback: fertile point ~210 km out on the best bearing.
+                for k in 0..8 {
+                    let b = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sla, slo) = destination(cl, co, b, 210.0);
+                    if world.is_land(sla, slo, era)
+                        && world.arability_at(sla, slo) >= 0.22
+                        && !self.cities.iter().any(|c| great_circle_km(c.lat, c.lon, sla, slo) < 150.0)
+                    {
+                        self.seed_city(world, pid, &format!("{cname} March"), (sla, slo), false);
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.awaiting_capital = false;
+        self.ensure_relations(DipState::Peace);
+        self.lanes_dirty = true;
+        self.push_log(
+            Some(0),
+            format!(
+                "Global 64: {name} founded; {} realms rise across Earth!",
+                self.polities.len()
+            ),
+        );
+        self.refresh_vision();
+        self.sync_peak_stats();
+        Ok(())
+    }
+
+    /// Headless constructor for `"Global 64"` (used by `soak_sim` and tests):
+    /// seeds Paris as polity 0 and 63 global rivals immediately.
+    pub fn new_global_64(world: &ContinuumWorld, era: Era, with_player: bool) -> Self {
+        let mut c = Self::new(world, era, "Global 64");
+        let _ = c.found_global_64_capital(world, 48.86_f32.to_radians(), 2.35_f32.to_radians(), with_player);
+        c
     }
 
     fn add_polity(&mut self, name: &str, color: [f32; 3], is_player: bool) -> usize {
@@ -5009,7 +5285,7 @@ impl Campaign {
     }
 
     pub fn polity_colors(&self) -> [[f32; 3]; MAX_POLITIES] {
-        let mut out = PALETTE;
+        let mut out = palette();
         for p in self.polities.iter().take(MAX_POLITIES) {
             out[p.id] = p.color;
         }
@@ -5088,7 +5364,7 @@ impl Campaign {
             return 0.0;
         }
         let l = &snap.land[i];
-        let total: f32 = l.iter().sum();
+        let total = l.total();
         if total <= 0.02 {
             return 0.0;
         }
@@ -5616,14 +5892,19 @@ impl Campaign {
             let mut worst_pos = None;
             for &(la, lo) in &lane.samples {
                 let s = snap.sample_sea(la, lo);
-                let friendly: f32 = (0..n)
-                    .filter(|&p| friend_mat[o][p] || partner.is_some_and(|q| friend_mat[q][p]))
-                    .map(|p| s[p])
-                    .sum();
-                let hostile: f32 = (0..n)
-                    .filter(|&p| war_mat[o][p] || partner.is_some_and(|q| war_mat[q][p]))
-                    .map(|p| s[p])
-                    .fold(0.0, f32::max);
+                let mut friendly = 0.0f32;
+                let mut hostile = 0.0f32;
+                for (p, v) in s.iter() {
+                    if p >= n {
+                        continue;
+                    }
+                    if friend_mat[o][p] || partner.is_some_and(|q| friend_mat[q][p]) {
+                        friendly += v;
+                    }
+                    if war_mat[o][p] || partner.is_some_and(|q| war_mat[q][p]) {
+                        hostile = hostile.max(v);
+                    }
+                }
                 // Only clear enemy naval domination chokes a lane; contested water dims it.
                 let risk = smoothstep(0.30, 0.85, hostile - friendly);
                 if risk > worst {
@@ -5664,14 +5945,19 @@ impl Campaign {
             let samples = resample(&road.waypoints, 60.0);
             for (la, lo) in samples {
                 let l = snap.sample_land(la, lo);
-                let safe: f32 = (0..n)
-                    .filter(|&p| friend_mat[oa_i][p] || friend_mat[ob_i][p])
-                    .map(|p| l[p])
-                    .sum();
-                let hostile: f32 = (0..n)
-                    .filter(|&p| war_mat[oa_i][p] || war_mat[ob_i][p])
-                    .map(|p| l[p])
-                    .fold(0.0, f32::max);
+                let mut safe = 0.0f32;
+                let mut hostile = 0.0f32;
+                for (p, v) in l.iter() {
+                    if p >= n {
+                        continue;
+                    }
+                    if friend_mat[oa_i][p] || friend_mat[ob_i][p] {
+                        safe += v;
+                    }
+                    if war_mat[oa_i][p] || war_mat[ob_i][p] {
+                        hostile = hostile.max(v);
+                    }
+                }
                 let risk_inf = smoothstep(0.22, 0.75, hostile - safe);
                 let mut risk_army = 0.0f32;
                 let mut hostile_men = 0.0f32;
@@ -5720,7 +6006,7 @@ impl Campaign {
         for (i, cell) in self.snap_cells.iter().enumerate() {
             if cell.land_frac > 0.0 {
                 let l = &snap.land[i];
-                let total: f32 = l.iter().sum();
+                let total = l.total();
                 if total > 0.02 {
                     snap_has_land = true;
                     let denom = total.max(1.0);
@@ -5728,26 +6014,30 @@ impl Campaign {
                     // Fields lie fallow while their men are under arms.
                     let labor_mult = 0.35 + 0.65 * health;
                     let prod = cell.area * cell.land_frac * cell.arability * labor_mult;
-                    let mut dom_owner = 0usize;
-                    let mut dom_val = -1.0f32;
-                    for p in 0..n {
-                        if l[p] > dom_val {
-                            dom_val = l[p];
-                            dom_owner = p;
+                    let dom_owner = l.dominant().map_or(0, |d| d.0.min(n.saturating_sub(1)));
+                    let mut active = [(0usize, 0.0f32); 4];
+                    let mut an = 0usize;
+                    for (p, v) in l.iter() {
+                        if p >= n {
+                            continue;
                         }
-                        let share = l[p] / denom;
+                        let share = v / denom;
                         harvest[p] += prod * share;
                         land_mass[p] += cell.area * cell.land_frac * share;
                         if share > 0.01 {
                             hinterland.spread(p, cell.center, EXPORT_LAND_RATE * prod * share, &mut wealth);
                         }
-                        // Organic border friction: overlapping land influence on fertile/inhabited frontiers.
-                        if l[p] > 0.06 {
-                            for q in (p + 1)..n {
-                                if l[q] > 0.06 {
-                                    friction_acc[p][q] += l[p].min(l[q]) * cell.area * cell.land_frac;
-                                }
-                            }
+                        if v > 0.06 && an < active.len() {
+                            active[an] = (p, v);
+                            an += 1;
+                        }
+                    }
+                    // Organic border friction: overlapping land influence on fertile/inhabited frontiers.
+                    for a in 0..an {
+                        let (pa, va) = active[a];
+                        for &(pb, vb) in &active[a + 1..an] {
+                            let (lo, hi) = if pa < pb { (pa, pb) } else { (pb, pa) };
+                            friction_acc[lo][hi] += va.min(vb) * cell.area * cell.land_frac;
                         }
                     }
                     // Structural basin capacity uses base cell fertility (not `labor_mult`)
@@ -5768,17 +6058,26 @@ impl Campaign {
             }
             if cell.sea_frac > 0.0 {
                 let s = &snap.sea[i];
-                let total: f32 = s.iter().sum();
+                let total = s.total();
                 if total > 0.02 {
                     let denom = total.max(1.0);
-                    for p in 0..n {
-                        sea_mass[p] += cell.area * cell.sea_frac * s[p] / denom;
-                        if s[p] > 0.14 {
-                            for q in (p + 1)..n {
-                                if s[q] > 0.14 {
-                                    friction_acc[p][q] += 0.18 * s[p].min(s[q]) * cell.area * cell.sea_frac;
-                                }
-                            }
+                    let mut active = [(0usize, 0.0f32); 4];
+                    let mut an = 0usize;
+                    for (p, v) in s.iter() {
+                        if p >= n {
+                            continue;
+                        }
+                        sea_mass[p] += cell.area * cell.sea_frac * v / denom;
+                        if v > 0.14 && an < active.len() {
+                            active[an] = (p, v);
+                            an += 1;
+                        }
+                    }
+                    for a in 0..an {
+                        let (pa, va) = active[a];
+                        for &(pb, vb) in &active[a + 1..an] {
+                            let (lo, hi) = if pa < pb { (pa, pb) } else { (pb, pa) };
+                            friction_acc[lo][hi] += 0.18 * va.min(vb) * cell.area * cell.sea_frac;
                         }
                     }
                 }
@@ -5904,13 +6203,16 @@ impl Campaign {
         for (i, cell) in self.snap_cells.iter().enumerate() {
             if cell.land_frac > 0.0 {
                 let l = &snap.land[i];
-                let total: f32 = l.iter().sum();
+                let total = l.total();
                 if total > 0.02 {
                     let denom = total.max(1.0);
                     let health = self.manpower_health.get(i).copied().unwrap_or(1.0);
                     let cap = cell.levy_k + urban_cap.get(i).copied().unwrap_or(0.0);
-                    for p in 0..n {
-                        let share = l[p] / denom;
+                    for (p, v) in l.iter() {
+                        if p >= n {
+                            continue;
+                        }
+                        let share = v / denom;
                         levy_max[p] += cap * share;
                         levy_avail[p] += cap * share * health;
                     }
@@ -5934,8 +6236,19 @@ impl Campaign {
             port.incoming_lane_feed = (port.incoming_lane_feed + (target - port.incoming_lane_feed) * rate).clamp(0.0, 2.0);
             let s = snap.sample_sea(port.water_lat, port.water_lon);
             let o = port.owner.min(n.saturating_sub(1));
-            let friendly: f32 = (0..n).filter(|&p| friend_mat[o][p]).map(|p| s[p]).sum();
-            let hostile: f32 = (0..n).filter(|&p| war_mat[o][p]).map(|p| s[p]).fold(0.0, f32::max);
+            let mut friendly = 0.0f32;
+            let mut hostile = 0.0f32;
+            for (p, v) in s.iter() {
+                if p >= n {
+                    continue;
+                }
+                if friend_mat[o][p] {
+                    friendly += v;
+                }
+                if war_mat[o][p] {
+                    hostile = hostile.max(v);
+                }
+            }
             let local = smoothstep(0.05, 0.40, hostile - friendly);
             let lane_block = if count > 0 { 1.0 - thr_sum / count as f32 } else { 0.0 };
             let fort_scale = if port.has_building(PortBuilding::HarbourFort) { 0.65 } else { 1.0 };
@@ -6605,16 +6918,11 @@ impl Campaign {
                     continue;
                 }
                 let l = &snap.land[i];
-                let total: f32 = l.iter().sum();
+                let total = l.total();
                 let denom = total.max(1.0);
-                let mut dom_owner = pid.min(n.saturating_sub(1));
-                let mut dom_val = -1.0f32;
-                for p in 0..n {
-                    if l[p] > dom_val {
-                        dom_val = l[p];
-                        dom_owner = p;
-                    }
-                }
+                let dom_owner = l
+                    .dominant()
+                    .map_or(pid.min(n.saturating_sub(1)), |d| d.0.min(n.saturating_sub(1)));
                 let health = self.manpower_health.get(i).copied().unwrap_or(1.0);
                 let labor_mult = 0.35 + 0.65 * health;
                 // A newly founded city will anchor its own surrounding cells up to >= 0.45 presence.
@@ -10019,7 +10327,10 @@ impl Campaign {
             self.ai_dip_cd = 12.0 + 6.0 * self.rand();
             self.ai_diplomacy();
         }
-        // At most one AI realm thinks per tick (keeps pathfinding off the frame budget).
+        // Scale AI thinking slots with polity count (1/tick for <=8 realms, up to 8/tick for 64 realms)
+        // so large global campaigns keep AIs responsive without stalling the frame budget.
+        let ai_slots = n.div_ceil(8).clamp(1, 8);
+        let mut acted = 0usize;
         for k in 0..n {
             let pid = (self.ai_turn_rr + k) % n;
             let p = &self.polities[pid];
@@ -10030,7 +10341,10 @@ impl Campaign {
             self.ai_turn_rr = (pid + 1) % n;
             self.ai_act(world, snap, pid);
             self.ai_scouting(world, snap, pid);
-            break;
+            acted += 1;
+            if acted >= ai_slots {
+                break;
+            }
         }
     }
 
@@ -10083,6 +10397,48 @@ impl Campaign {
 
         // Helper: whether a pending proposal from `from` to `to` already exists.
         let has_prop = |props: &[DipProposal], from: usize, to: usize| props.iter().any(|p| p.from == from && p.to == to);
+        let player_prop_count = |props: &[DipProposal]| {
+            player.map_or(0, |pl| props.iter().filter(|p| p.to == pl).count())
+        };
+        const MAX_PLAYER_PROPOSALS: usize = 5;
+
+        // Precompute each polity's city coordinates and capital for fast O(1) proximity checks.
+        let mut pol_cities: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
+        let mut pol_cap: Vec<Option<(f32, f32)>> = vec![None; n];
+        for c in &self.cities {
+            if c.owner < n {
+                pol_cities[c.owner].push((c.lat, c.lon));
+                if c.is_capital || pol_cap[c.owner].is_none() {
+                    pol_cap[c.owner] = Some((c.lat, c.lon));
+                }
+            }
+        }
+        let min_city_km = |a: usize, b: usize| -> f32 {
+            // Quick capital-distance reject for huge global maps.
+            if n > 12 {
+                if let (Some((ca_la, ca_lo)), Some((cb_la, cb_lo))) = (pol_cap[a], pol_cap[b]) {
+                    if great_circle_km(ca_la, ca_lo, cb_la, cb_lo) > 5500.0 {
+                        return f32::INFINITY;
+                    }
+                }
+            }
+            let mut best = f32::INFINITY;
+            for &(la1, lo1) in &pol_cities[a] {
+                for &(la2, lo2) in &pol_cities[b] {
+                    let d = great_circle_km(la1, lo1, la2, lo2);
+                    if d < best {
+                        best = d;
+                    }
+                }
+            }
+            best
+        };
+        let cap_km = |a: usize, b: usize| -> f32 {
+            match (pol_cap[a], pol_cap[b]) {
+                (Some((la1, lo1)), Some((la2, lo2))) => great_circle_km(la1, lo1, la2, lo2),
+                _ => f32::INFINITY,
+            }
+        };
 
         // 0. Alliance strain: endgame balance-of-power breaks & graduated subsidy demands.
         for a in 0..n {
@@ -10186,12 +10542,18 @@ impl Campaign {
                     if self.dip_state(a, b) != DipState::Peace {
                         continue;
                     }
+                    if n > 12 && (self.allies_of(a).len() >= 3 || self.allies_of(b).len() >= 3 || cap_km(a, b) > 4500.0) {
+                        continue;
+                    }
                     let op = self.opinion(a, b);
                     if op < -15.0 {
                         continue;
                     }
                     if Some(b) == player {
-                        if !has_prop(&self.proposals, a, b) && self.rand() < 0.65 {
+                        if !has_prop(&self.proposals, a, b)
+                            && player_prop_count(&self.proposals) < MAX_PLAYER_PROPOSALS
+                            && self.rand() < 0.65
+                        {
                             let id = self.next_id();
                             let hnm = self.polity_name(h).to_string();
                             self.proposals.push(DipProposal {
@@ -10227,7 +10589,12 @@ impl Campaign {
                         if a == pl || self.polities[a].is_player || self.dip_state(a, pl) != DipState::Peace {
                             continue;
                         }
-                        if !has_prop(&self.proposals, a, pl) && self.opinion(a, pl) >= -15.0 && self.rand() < 0.55 {
+                        if !has_prop(&self.proposals, a, pl)
+                            && player_prop_count(&self.proposals) < MAX_PLAYER_PROPOSALS
+                            && (n <= 12 || cap_km(a, pl) < 4500.0)
+                            && self.opinion(a, pl) >= -15.0
+                            && self.rand() < 0.55
+                        {
                             let id = self.next_id();
                             let hnm = self.polity_name(h).to_string();
                             self.proposals.push(DipProposal {
@@ -10267,8 +10634,18 @@ impl Campaign {
                     if op < 12.0 || self.border_friction(a, b) > 12.0 {
                         continue;
                     }
+                    // On global maps, only forge bilateral pacts with regional peers or realms sharing an enemy.
+                    if n > 12 && cap_km(a, b) > 3600.0 && self.border_friction(a, b) <= 0.0 {
+                        let shared_enemy = (0..n).any(|e| self.polities[e].alive && self.are_at_war(a, e) && self.are_at_war(b, e));
+                        if !shared_enemy {
+                            continue;
+                        }
+                    }
                     if Some(b) == player {
-                        if !has_prop(&self.proposals, a, b) && self.rand() < 0.14 {
+                        if !has_prop(&self.proposals, a, b)
+                            && player_prop_count(&self.proposals) < MAX_PLAYER_PROPOSALS
+                            && self.rand() < 0.14
+                        {
                             let id = self.next_id();
                             let anm = self.polity_name(a).to_string();
                             self.proposals.push(DipProposal {
@@ -10299,11 +10676,14 @@ impl Campaign {
             let cur_wars = self.enemies_of(a).len();
             let my_armies: f32 = self.armies.iter().filter(|x| x.owner == a).map(|x| x.men_k).sum();
             let my_corps = self.armies.iter().filter(|x| x.owner == a).count();
-            if cur_wars >= 2 || my_corps < 2 || my_armies < 32.0 || self.polities[a].treasury < 25.0 {
+            let min_corps = if n > 12 { 1 } else { 2 };
+            let min_men = if n > 12 { 20.0 } else { 32.0 };
+            if cur_wars >= 2 || my_corps < min_corps || my_armies < min_men || self.polities[a].treasury < 25.0 {
                 continue;
             }
             // Pick the highest-tension peaceful neighbor we can attack.
             let mut best: Option<(usize, f32)> = None;
+            let reach_km = if n > 12 { 950.0 } else { 750.0 };
             for b in 0..n {
                 if a == b || !self.polities[b].alive || self.can_declare_war(a, b).is_err() {
                     continue;
@@ -10311,18 +10691,8 @@ impl Campaign {
                 let fr = self.border_friction(a, b);
                 let is_heg = heg == Some(b) || self.endgame_break_reason(a, b).is_some();
                 // Check nearest city-to-city distance so maritime neighbors (Britain-France, Ottomans-Egypt) also clash.
-                let min_d = self
-                    .cities
-                    .iter()
-                    .filter(|c| c.owner == a)
-                    .flat_map(|ca| {
-                        self.cities
-                            .iter()
-                            .filter(move |cb| cb.owner == b)
-                            .map(move |cb| great_circle_km(ca.lat, ca.lon, cb.lat, cb.lon))
-                    })
-                    .fold(f32::INFINITY, f32::min);
-                if fr < 5.0 && min_d > 750.0 && !is_heg {
+                let min_d = min_city_km(a, b);
+                if fr < 5.0 && min_d > reach_km && !is_heg {
                     continue;
                 }
                 let their_men: f32 = self.armies.iter().filter(|x| x.owner == b).map(|x| x.men_k).sum();
@@ -10339,7 +10709,7 @@ impl Campaign {
                 if (my_armies + 0.5 * ally_men) < their_men * 0.70 && !is_heg {
                     continue;
                 }
-                let score = fr * 1.4 + (800.0 - min_d).max(0.0) / 25.0 - op * 0.6 + if is_heg { 40.0 } else { 0.0 };
+                let score = fr * 1.4 + ((reach_km + 50.0) - min_d).max(0.0) / 25.0 - op * 0.6 + if is_heg { 40.0 } else { 0.0 };
                 if best.map_or(true, |x| score > x.1) {
                     best = Some((b, score));
                 }
@@ -12391,7 +12761,7 @@ impl Campaign {
             if f < FOUND_CITY_MIN_INFLUENCE {
                 continue;
             }
-            let rival = field.iter().enumerate().filter(|(i, _)| *i != pid).map(|(_, v)| *v).fold(0.0, f32::max);
+            let rival = field.iter().filter(|&(i, _)| i != pid).map(|(_, v)| v).fold(0.0, f32::max);
             if rival > f {
                 continue;
             }
@@ -12607,17 +12977,26 @@ mod tests {
                 for city in &c.cities {
                     let d = great_circle_km(lat, lon, city.lat, city.lon);
                     let v = 1.2 * (-d / 350.0).exp();
-                    s.land[i][city.owner] = s.land[i][city.owner].max(v);
+                    let cur = s.land[i].get(city.owner);
+                    if v > cur {
+                        s.land[i].set(city.owner, v);
+                    }
                 }
                 for p in &c.ports {
                     let d = great_circle_km(lat, lon, p.water_lat, p.water_lon);
                     let v = 1.1 * (-d / 300.0).exp();
-                    s.sea[i][p.owner] = s.sea[i][p.owner].max(v);
+                    let cur = s.sea[i].get(p.owner);
+                    if v > cur {
+                        s.sea[i].set(p.owner, v);
+                    }
                 }
                 for f in &c.fleets {
                     let d = great_circle_km(lat, lon, f.lat, f.lon);
                     let v = 1.3 * (-d / 250.0).exp();
-                    s.sea[i][f.owner] = s.sea[i][f.owner].max(v);
+                    let cur = s.sea[i].get(f.owner);
+                    if v > cur {
+                        s.sea[i].set(f.owner, v);
+                    }
                 }
             }
         }
@@ -12761,7 +13140,7 @@ mod tests {
             let (x, y) = (i % SNAP_W, i / SNAP_W);
             let (lat, lon) = crate::continuum::uv_to_latlon((x as f32 + 0.5) / SNAP_W as f32, (y as f32 + 0.5) / SNAP_H as f32);
             if great_circle_km(lat, lon, 35.95_f32.to_radians(), (-5.6_f32).to_radians()) < 300.0 {
-                cell[1] = 1.2;
+                cell.set(1, 1.2);
             }
         }
         c.sim_days += 10.0;
@@ -13026,7 +13405,7 @@ mod tests {
     fn sole_owner_snapshot(pid: usize) -> FieldSnapshot {
         let mut s = FieldSnapshot::new();
         for cell in s.land.iter_mut().chain(s.sea.iter_mut()) {
-            cell[pid] = 1.2;
+            cell.set(pid, 1.2);
         }
         s
     }
@@ -13056,9 +13435,10 @@ mod tests {
         println!("full-share: Libya {:.1}k  Paris {:.1}k", libya.max_k, paris.max_k);
         assert!(libya.max_k < 10.0, "Libyan coast {:.1}k", libya.max_k);
         assert!(paris.max_k > 5.0 * libya.max_k);
-        // Rivals' land counts for nothing.
+        // Rivals' land counts for little (uncompeted fake_snapshot leaves a small Strasbourg tail;
+        // top-4 FieldCell omits ranks 5..7 from total, shifting the tail from ~2.9k to ~3.1k).
         let rival = c.basin_manpower(&fake, 0, city(&c, "Vienna").lat, city(&c, "Vienna").lon, 150.0);
-        assert!(rival.max_k < 3.0, "France around Vienna: {:.1}k", rival.max_k);
+        assert!(rival.max_k < 3.5, "France around Vienna: {:.1}k", rival.max_k);
     }
 
     #[test]
@@ -13336,7 +13716,7 @@ mod tests {
     fn france_land_snapshot() -> FieldSnapshot {
         let mut s = FieldSnapshot::new();
         for cell in s.land.iter_mut() {
-            cell[0] = 1.2;
+            cell.set(0, 1.2);
         }
         s
     }
@@ -13437,7 +13817,7 @@ mod tests {
         for (i, cell) in snap.sea.iter_mut().enumerate() {
             let (la, lo) = snap_cell_center(i);
             if great_circle_km(la, lo, choke.0, choke.1) < 450.0 {
-                cell[1] = 1.2;
+                cell.set(1, 1.2);
             }
         }
         c.sim_days += 10.0;
@@ -13530,7 +13910,7 @@ mod tests {
                 .chain(c.ports.iter().map(|p| (p.owner, great_circle_km(la, lo, p.land_lat, p.land_lon) * 1.6)))
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((o, d)) = near.filter(|n| n.1 < 450.0) {
-                cell[o] = 1.2 * (1.0 - d / 600.0);
+                cell.set(o, 1.2 * (1.0 - d / 600.0));
             }
         }
         c.on_snapshot(&snap);
@@ -13939,7 +14319,7 @@ mod tests {
             for dx in -1i32..=1 {
                 let x = (sx as i32 + dx).rem_euclid(SNAP_W as i32) as usize;
                 let y = (sy as i32 + dy).clamp(0, SNAP_H as i32 - 1) as usize;
-                snap.land[y * SNAP_W + x][0] = 0.9;
+                snap.land[y * SNAP_W + x].set(0, 0.9);
             }
         }
         assert!(snap.sample_land(moscow.lat, moscow.lon)[0] > 0.5, "army projects its own local bubble");
@@ -14796,7 +15176,7 @@ mod tests {
     fn owned_snapshot(pid: usize, val: f32) -> FieldSnapshot {
         let mut s = FieldSnapshot::new();
         for px in &mut s.land {
-            px[pid] = val;
+            px.set(pid, val);
         }
         s
     }
@@ -15035,7 +15415,7 @@ mod tests {
         c.polities[0].treasury = 800.0;
         c.polities[2].treasury = 800.0;
         let mut snap = FieldSnapshot::new();
-        snap.land.fill([0.8; MAX_POLITIES]);
+        snap.land.fill(FieldCell::from_dense(&[0.8; 4]));
 
         // Polity 0 = Ancient, Polity 2 = ImperialRoads, Polity 3 = Railways (all foot armies).
         c.polities[2].tech.unlocked.push(TechId::ImperialRoads);
@@ -15133,7 +15513,7 @@ mod tests {
             let mut c = Campaign::new(w, era, "Europe & Med");
             c.declare_war_all();
             let mut snap = FieldSnapshot::new();
-            snap.sea.fill([0.6; MAX_POLITIES]);
+            snap.sea.fill(FieldCell::from_dense(&[0.6; 4]));
             // Keep only two squadrons in the open Western Mediterranean (away from land & AI noise).
             let fr_id = c.fleets.iter().find(|f| f.owner == 0).unwrap().id;
             let gb_id = c.fleets.iter().find(|f| f.owner == 1).unwrap().id;
@@ -15201,7 +15581,7 @@ mod tests {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
         let mut snap = FieldSnapshot::new();
-        snap.sea.fill([0.7; MAX_POLITIES]);
+        snap.sea.fill(FieldCell::from_dense(&[0.7; 4]));
         c.fleets.clear();
         c.armies.clear();
         c.seed_fleet(w, 0, "Fresh", deg(41.2, 4.2));
@@ -15229,8 +15609,8 @@ mod tests {
         let mut solo = Campaign::new(w, Era::Napoleonic, "Europe & Med");
         let mut with_ally = Campaign::new(w, Era::Napoleonic, "Europe & Med");
         let mut snap = FieldSnapshot::new();
-        snap.sea.fill([0.7; MAX_POLITIES]);
-        snap.land.fill([0.7; MAX_POLITIES]);
+        snap.sea.fill(FieldCell::from_dense(&[0.7; 4]));
+        snap.land.fill(FieldCell::from_dense(&[0.7; 4]));
 
         let start = deg(41.2, 4.2);
         let goal = deg(38.8, 7.5);
@@ -15263,8 +15643,8 @@ mod tests {
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
         c.declare_war_all();
         let mut snap = FieldSnapshot::new();
-        snap.sea.fill([0.7; MAX_POLITIES]);
-        snap.land.fill([0.7; MAX_POLITIES]);
+        snap.sea.fill(FieldCell::from_dense(&[0.7; 4]));
+        snap.land.fill(FieldCell::from_dense(&[0.7; 4]));
 
         // 1. Fleet posture: Engage auto-latches inside FLEET_ENGAGE_KM, Hold obeys its move order.
         let fr_id = c.fleets.iter().find(|f| f.owner == 0).unwrap().id;
@@ -15333,7 +15713,7 @@ mod tests {
         let aid = c.armies[0].id;
         c.armies[0].posture = UnitPosture::Hold;
         let mut snap = FieldSnapshot::new();
-        snap.land.fill([0.8; MAX_POLITIES]);
+        snap.land.fill(FieldCell::from_dense(&[0.8; 4]));
 
         // 1. Stationary supplied army digs to full entrenchment over ~ENTRENCH_DAYS.
         for _ in 0..32 {
@@ -15515,9 +15895,9 @@ mod tests {
         for (i, cell) in snap.land.iter_mut().enumerate() {
             let (_, clo) = snap_cell_center(i);
             if clo < (vlo + blo) * 0.5 {
-                cell[0] = 1.0; // France holds west of the border
+                cell.set(0, 1.0); // France holds west of the border
             } else {
-                cell[2] = 1.0; // Austria holds east of the border
+                cell.set(2, 1.0); // Austria holds east of the border
             }
         }
         c.polities[0].treasury = 500.0;
@@ -16094,5 +16474,26 @@ mod tests {
             c.log[log_before..].iter().any(|e| e.text.contains("joins the coalition war")),
             "Coalition war entry via propose_alliance must be logged"
         );
+    }
+
+    #[test]
+    fn global_64_seeds_64_realms_across_continents() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Global 64");
+        assert!(c.awaiting_capital && c.polities.is_empty());
+        c.found_custom_capital(w, 48.86_f32.to_radians(), 2.35_f32.to_radians())
+            .expect("Global 64 capital placement");
+        assert!(!c.awaiting_capital);
+        assert_eq!(c.polities.len(), MAX_POLITIES);
+        assert!(c.cities.len() >= MAX_POLITIES && c.cities.len() <= MAX_POLITIES * 2);
+        assert_eq!(c.armies.len(), MAX_POLITIES);
+        // Should span both hemispheres (Americas, Eurasia/Africa, Southern Hemisphere).
+        assert!(c.cities.iter().any(|x| x.lon.to_degrees() < -50.0), "Americas represented");
+        assert!(c.cities.iter().any(|x| x.lon.to_degrees() > 90.0), "East Asia / Oceania represented");
+        assert!(c.cities.iter().any(|x| x.lat.to_degrees() < -15.0), "Southern Hemisphere represented");
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+        c.tick(1.0, w, &snap);
+        assert_eq!(c.relations.len(), MAX_POLITIES);
     }
 }

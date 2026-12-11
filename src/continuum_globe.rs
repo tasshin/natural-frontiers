@@ -205,7 +205,7 @@ impl Default for GlobePaintOptions {
             land_alpha: 0.72,
             sea_overlay_alpha: 0.55,
             time: 0.0,
-            polity_colors: DEFAULT_POLITY_COLORS,
+            polity_colors: default_polity_colors(),
             suez_open: false,
             panama_open: false,
             fog_enabled: false,
@@ -213,16 +213,53 @@ impl Default for GlobePaintOptions {
     }
 }
 
-pub const DEFAULT_POLITY_COLORS: [[f32; 3]; MAX_POLITIES] = [
-    [0.24, 0.48, 0.92],
-    [0.88, 0.25, 0.27],
-    [0.16, 0.72, 0.58],
-    [0.94, 0.66, 0.18],
-    [0.62, 0.34, 0.86],
-    [0.36, 0.76, 0.30],
-    [0.94, 0.44, 0.20],
-    [0.30, 0.74, 0.92],
-];
+pub fn default_polity_colors() -> [[f32; 3]; MAX_POLITIES] {
+    let base: [[f32; 3]; 8] = [
+        [0.24, 0.48, 0.92],
+        [0.88, 0.25, 0.27],
+        [0.16, 0.72, 0.58],
+        [0.94, 0.66, 0.18],
+        [0.62, 0.34, 0.86],
+        [0.36, 0.76, 0.30],
+        [0.94, 0.44, 0.20],
+        [0.30, 0.74, 0.92],
+    ];
+    let mut out = [[0.5; 3]; MAX_POLITIES];
+    for i in 0..MAX_POLITIES {
+        if i < base.len() {
+            out[i] = base[i];
+        } else {
+            let h = ((i as f32) * 137.508) % 360.0;
+            let s = match i % 3 {
+                0 => 0.72,
+                1 => 0.58,
+                _ => 0.82,
+            };
+            let v = match (i / 3) % 3 {
+                0 => 0.88,
+                1 => 0.74,
+                _ => 0.94,
+            };
+            out[i] = hsv_to_rgb(h, s, v);
+        }
+    }
+    out
+}
+
+fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
+    let c = v * s;
+    let x = c * (1.0 - (((h_deg / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h_deg as u32 / 60) % 6 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r + m, g + m, b + m]
+}
 
 struct DynamicRibbons {
     vbo: glow::Buffer,
@@ -476,10 +513,10 @@ impl ContinuumGlobeRenderer {
                 ("u_elev", 0),
                 ("u_meta", 1),
                 ("u_albedo", 2),
-                ("u_land03", 3),
-                ("u_land47", 4),
-                ("u_sea03", 5),
-                ("u_sea47", 6),
+                ("u_land_ids", 3),
+                ("u_land_vals", 4),
+                ("u_sea_ids", 5),
+                ("u_sea_vals", 6),
                 ("u_vision", 7),
             ] {
                 crate::gpu_sim::set_sampler(gl, globe_program, name, unit);
@@ -936,15 +973,15 @@ in vec3 v_world_pos;
 uniform sampler2D u_elev;
 uniform sampler2D u_meta;
 uniform sampler2D u_albedo;
-uniform sampler2D u_land03;
-uniform sampler2D u_land47;
-uniform sampler2D u_sea03;
-uniform sampler2D u_sea47;
+uniform usampler2D u_land_ids;
+uniform sampler2D u_land_vals;
+uniform usampler2D u_sea_ids;
+uniform sampler2D u_sea_vals;
 uniform sampler2D u_vision;
 
 uniform vec3 u_eye;
 uniform vec3 u_sun;
-uniform vec3 u_polity_colors[8];
+uniform vec3 u_polity_colors[64];
 uniform float u_land_alpha;
 uniform float u_sea_overlay_alpha;
 uniform float u_time;
@@ -958,63 +995,94 @@ uniform float u_relief_exag;
 out vec4 f_color;
 
 const float PI = 3.14159265358979;
+const uint EMPTY_ID = 255u;
 
 float height_m(vec2 uv) {
     return max(texture(u_elev, uv).r * 6000.0, 0.0);
 }
 
-void weighted(vec4 a, vec4 b, out float sum_v, out vec3 col, out float m1, out float m2) {
-    float v[8] = float[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
-    sum_v = 0.0;
-    col = vec3(0.0);
-    m1 = 0.0;
-    m2 = 0.0;
-    for (int i = 0; i < 8; ++i) {
-        float x = max(v[i], 0.0);
-        sum_v += x;
-        col += u_polity_colors[i] * x;
-        if (x > m1) { m2 = m1; m1 = x; }
-        else if (x > m2) { m2 = x; }
-    }
-    col = sum_v > 1e-5 ? col / sum_v : vec3(0.0);
-}
-
-// Masked (normalized) bilinear sampling of the fluid fields for the 4K
-// coast: the land field is interpolated only from sim-land texels and the sea
-// field only from sim-sea texels, then renormalized. Plain bilinear filtering
-// of a field that drops to ~0 across the 0.25 deg coast leaves a blurred
-// pixel staircase; this leaves no grid imprint at all, so the crisp 4K mask
-// alone decides where each wash ends. Falls back smoothly to plain bilinear
-// where no texel of the wanted kind is in reach (tiny islands, fjords).
-void coast_fields(vec2 uv, out vec4 l03, out vec4 l47, out vec4 s03, out vec4 s47) {
-    ivec2 size = textureSize(u_land03, 0);
+// Sparse top-4 manual 2x2 bilinear sampling keyed by `polity_id`, with
+// coast-masked renormalization when the 4K visual atlas is active.
+void sample_sparse_field(
+    vec2 uv,
+    bool want_land,
+    bool mask_coast,
+    usampler2D id_tex,
+    sampler2D val_tex,
+    out float sum_v,
+    out vec3 col,
+    out float m1,
+    out float m2
+) {
+    ivec2 size = textureSize(id_tex, 0);
     vec2 f = uv * vec2(size) - 0.5;
     vec2 fl = floor(f);
     vec2 t = f - fl;
     ivec2 i0 = ivec2(fl);
-    vec4 al = vec4(0.0), bl = vec4(0.0), as = vec4(0.0), bs = vec4(0.0);
-    float wl = 0.0, ws = 0.0;
+
+    ivec2 cc[4];
+    float bw[4];
+    float cm[4];
+    float w_mask = 0.0;
     for (int k = 0; k < 4; ++k) {
         ivec2 o = ivec2(k & 1, k >> 1);
         ivec2 c = ivec2(((i0.x + o.x) % size.x + size.x) % size.x, clamp(i0.y + o.y, 0, size.y - 1));
         float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
-        int cls = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
-        float land = (cls == 0 || cls >= 5) ? 1.0 : 0.0;
-        al += texelFetch(u_land03, c, 0) * (w * land);
-        bl += texelFetch(u_land47, c, 0) * (w * land);
-        as += texelFetch(u_sea03, c, 0) * (w * (1.0 - land));
-        bs += texelFetch(u_sea47, c, 0) * (w * (1.0 - land));
-        wl += w * land;
-        ws += w * (1.0 - land);
+        cc[k] = c;
+        bw[k] = w;
+        if (mask_coast) {
+            int cls = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
+            float is_land = (cls == 0 || cls >= 5) ? 1.0 : 0.0;
+            float m = want_land ? is_land : (1.0 - is_land);
+            cm[k] = m;
+            w_mask += w * m;
+        } else {
+            cm[k] = 1.0;
+        }
     }
-    vec4 pl03 = textureLod(u_land03, uv, 0.0), pl47 = textureLod(u_land47, uv, 0.0);
-    vec4 ps03 = textureLod(u_sea03, uv, 0.0), ps47 = textureLod(u_sea47, uv, 0.0);
-    float kl = smoothstep(0.0, 0.2, wl);
-    float ks = smoothstep(0.0, 0.2, ws);
-    l03 = mix(pl03, al / max(wl, 1e-4), kl);
-    l47 = mix(pl47, bl / max(wl, 1e-4), kl);
-    s03 = mix(ps03, as / max(ws, 1e-4), ks);
-    s47 = mix(ps47, bs / max(ws, 1e-4), ks);
+    float km = mask_coast ? smoothstep(0.0, 0.2, w_mask) : 0.0;
+    float inv_wm = 1.0 / max(w_mask, 1e-4);
+
+    uint aid[8];
+    float aval[8];
+    int an = 0;
+    for (int k = 0; k < 4; ++k) {
+        float ew = mix(bw[k], bw[k] * cm[k] * inv_wm, km);
+        if (ew <= 1e-6) continue;
+        vec4 vs = texelFetch(val_tex, cc[k], 0);
+        if (vs.x <= 0.0) continue;
+        uvec4 is_ = texelFetch(id_tex, cc[k], 0);
+        for (int s = 0; s < 4; ++s) {
+            float v = vs[s];
+            uint id = is_[s];
+            if (v <= 0.0 || id >= EMPTY_ID) break;
+            float contrib = ew * v;
+            int found = -1;
+            for (int j = 0; j < an; ++j) {
+                if (aid[j] == id) { found = j; break; }
+            }
+            if (found >= 0) {
+                aval[found] += contrib;
+            } else if (an < 8) {
+                aid[an] = id;
+                aval[an] = contrib;
+                an += 1;
+            }
+        }
+    }
+
+    sum_v = 0.0;
+    col = vec3(0.0);
+    m1 = 0.0;
+    m2 = 0.0;
+    for (int j = 0; j < an; ++j) {
+        float x = max(aval[j], 0.0);
+        sum_v += x;
+        col += u_polity_colors[min(aid[j], 63u)] * x;
+        if (x > m1) { m2 = m1; m1 = x; }
+        else if (x > m2) { m2 = x; }
+    }
+    col = sum_v > 1e-5 ? col / sum_v : vec3(0.0);
 }
 
 void main() {
@@ -1113,38 +1181,29 @@ void main() {
     float sea_alpha = u_sea_overlay_alpha * mix(1.0, 0.28, fog);
 
     // ---- Live land influence: soft luminous fluid wash ----
-    float sumL, m1, m2;
-    vec3 pcol;
-    vec4 la, lb, sa, sb;
-    if (hi_res) {
-        coast_fields(v_uv, la, lb, sa, sb);
-    } else {
-        la = texture(u_land03, v_uv);
-        lb = texture(u_land47, v_uv);
-        sa = texture(u_sea03, v_uv);
-        sb = texture(u_sea47, v_uv);
-    }
-    weighted(la, lb, sumL, pcol, m1, m2);
-    // 4K: the wash stops crisply at the true coastline; 0.25 deg fallback:
-    // shelf bridging reads as a faint halo.
     float land_mask = hi_res ? hi_land : (water ? 0.45 : 1.0);
-    if (land_alpha > 0.0 && sumL > 1e-3 && land_mask > 0.0) {
-        float wash = smoothstep(0.02, 0.75, sumL) * land_alpha * land_mask;
-        vec3 lit_pol = pcol * (0.50 + 0.55 * light);
-        // Iso-contour ripples on the outer slopes reveal the pressure gradient.
-        float slope_band = smoothstep(0.04, 0.22, m1) * (1.0 - smoothstep(0.55, 1.05, m1));
-        float ripple = 0.5 + 0.5 * sin(m1 * 18.0);
-        lit_pol *= 1.0 + 0.16 * (ripple - 0.5) * slope_band;
-        col = mix(col, mix(col, lit_pol, 0.82), wash);
-        // Core glow.
-        col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * land_alpha * (hi_res ? hi_land : 1.0);
-        // Contested marchland shimmer.
-        float ratio = m2 / max(m1, 1e-4);
-        float contested = smoothstep(0.15, 0.30, m2) * smoothstep(0.45, 0.90, ratio);
-        if (contested > 0.0) {
-            float shimmer = 0.5 + 0.5 * sin(u_time * 2.6 + dot(up, vec3(173.0, 211.0, 197.0)));
-            col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light),
-                      contested * (0.22 + 0.18 * shimmer) * land_alpha * (hi_res ? hi_land : 1.0));
+    if (land_alpha > 0.0 && land_mask > 0.0) {
+        float sumL, m1, m2;
+        vec3 pcol;
+        sample_sparse_field(v_uv, true, hi_res, u_land_ids, u_land_vals, sumL, pcol, m1, m2);
+        if (sumL > 1e-3) {
+            float wash = smoothstep(0.02, 0.75, sumL) * land_alpha * land_mask;
+            vec3 lit_pol = pcol * (0.50 + 0.55 * light);
+            // Iso-contour ripples on the outer slopes reveal the pressure gradient.
+            float slope_band = smoothstep(0.04, 0.22, m1) * (1.0 - smoothstep(0.55, 1.05, m1));
+            float ripple = 0.5 + 0.5 * sin(m1 * 18.0);
+            lit_pol *= 1.0 + 0.16 * (ripple - 0.5) * slope_band;
+            col = mix(col, mix(col, lit_pol, 0.82), wash);
+            // Core glow.
+            col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * land_alpha * (hi_res ? hi_land : 1.0);
+            // Contested marchland shimmer.
+            float ratio = m2 / max(m1, 1e-4);
+            float contested = smoothstep(0.15, 0.30, m2) * smoothstep(0.45, 0.90, ratio);
+            if (contested > 0.0) {
+                float shimmer = 0.5 + 0.5 * sin(u_time * 2.6 + dot(up, vec3(173.0, 211.0, 197.0)));
+                col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light),
+                          contested * (0.22 + 0.18 * shimmer) * land_alpha * (hi_res ? hi_land : 1.0));
+            }
         }
     }
 
@@ -1153,7 +1212,7 @@ void main() {
     if (sea_px && sea_alpha > 0.0) {
         float sumS, s1, s2;
         vec3 scol;
-        weighted(sa, sb, sumS, scol, s1, s2);
+        sample_sparse_field(v_uv, false, hi_res, u_sea_ids, u_sea_vals, sumS, scol, s1, s2);
         if (sumS > 1e-3) {
             float a = smoothstep(0.02, 0.6, sumS) * sea_alpha * hi_sea;
             float flow = 0.5 + 0.5 * sin(u_time * 1.3 + (v_uv.x * 900.0 + v_uv.y * 450.0) + s1 * 4.0);

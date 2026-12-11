@@ -276,12 +276,20 @@ impl Smoke {
         let compare = |a: &FieldSnapshot, b: &FieldSnapshot| -> (f32, f32) {
             let (mut sum, mut n, mut max) = (0.0f32, 0u32, 0.0f32);
             for (x, y) in a.land.iter().zip(&b.land).chain(a.sea.iter().zip(&b.sea)) {
-                for k in 0..x.len() {
-                    if x[k] > 0.01 || y[k] > 0.01 {
-                        let d = (x[k] - y[k]).abs();
+                for (pid, vx) in x.iter() {
+                    let vy = y.get(pid);
+                    if vx > 0.01 || vy > 0.01 {
+                        let d = (vx - vy).abs();
                         sum += d;
                         n += 1;
                         max = max.max(d);
+                    }
+                }
+                for (pid, vy) in y.iter() {
+                    if x.get(pid) == 0.0 && vy > 0.01 {
+                        sum += vy;
+                        n += 1;
+                        max = max.max(vy);
                     }
                 }
             }
@@ -346,7 +354,7 @@ impl Smoke {
             .land
             .iter()
             .chain(snap.sea.iter())
-            .all(|p| p.iter().all(|v| v.is_finite() && (0.0..=1.5).contains(v)));
+            .all(|p| p.vals.iter().all(|v| v.is_finite() && (0.0..=1.5).contains(v)));
         self.check(finite, "all fields finite and within [0, 1.5]".into());
 
         let names: Vec<String> = self.campaign.polities.iter().map(|p| p.name.clone()).collect();
@@ -374,11 +382,11 @@ impl Smoke {
         }
         for &(place, lat, lon) in &[("Mid-Atlantic", 30.0f32, -40.0f32), ("Central Med", 35.5, 18.0)] {
             let l = snap.sample_land(lat.to_radians(), lon.to_radians());
-            let m = l.iter().cloned().fold(0.0, f32::max);
+            let m = l.vals[0];
             self.check(m < 0.01, format!("{place:18} land influence {m:.3} (open sea must be ~0)"));
         }
         let s = snap.sample_sea(47.0f32.to_radians(), 10.0f32.to_radians());
-        let m = s.iter().cloned().fold(0.0, f32::max);
+        let m = s.vals[0];
         self.check(m < 0.01, format!("{:18} sea control {m:.3} (inland must be 0)", "Bavaria"));
         for &(place, lat, lon, want) in &[
             ("English Channel", 50.2f32, -1.0f32, 1usize),
@@ -403,7 +411,7 @@ impl Smoke {
         // Enclosed seas fill with naval control.
         for &(place, lat, lon) in &[("Tyrrhenian", 40.0f32, 12.0f32), ("Black Sea (central)", 43.0, 34.5), ("Red Sea (north)", 27.0, 34.5)] {
             let s = snap.sample_sea(lat.to_radians(), lon.to_radians());
-            let m = s.iter().cloned().fold(0.0, f32::max);
+            let m = s.vals[0];
             println!("  [info] {place:18} strongest sea control {m:.2}");
         }
         // Soft marchlands: two powers overlap between neighbouring capitals.
@@ -416,7 +424,7 @@ impl Smoke {
             println!("  [info] {place:16} {} {:.2} / {} {:.2}", name(a), l[a], name(b), l[b]);
         }
         let la = snap.sample_land(48.5f32.to_radians(), 10.5f32.to_radians());
-        let mut v: Vec<f32> = la.to_vec();
+        let mut v: Vec<f32> = la.vals.to_vec();
         v.sort_by(|x, y| y.total_cmp(x));
         self.check(v[1] > 0.05, format!("Swabia is a contested marchland (top two {:.2} / {:.2})", v[0], v[1]));
         for p in &self.campaign.polities {
@@ -445,6 +453,53 @@ impl Smoke {
             );
         }
     }
+
+    fn phase_e_global64(&mut self, gl: &glow::Context, g: &mut Gpu) {
+        println!("== Phase E: Global 64 sparse top-4 GPU stress check ==");
+        let mut c64 = Campaign::new_global_64(&self.world, ERA, false);
+        c64.rebuild_lanes(&self.world);
+        let (land, sea) = c64.build_gpu_sources();
+        g.sim.reset(gl);
+        unsafe { gl.finish() };
+        let t_src = Instant::now();
+        g.sim.set_sources(gl, &land, &sea);
+        unsafe { gl.finish() };
+        let src_ms = t_src.elapsed().as_secs_f64() * 1000.0;
+
+        let params = GpuSimParams::from_era(ERA, DT);
+        let t_step = Instant::now();
+        g.sim.step(gl, &params, 40);
+        unsafe { gl.finish() };
+        let per = t_step.elapsed().as_secs_f64() * 1000.0 / 40.0;
+        println!(
+            "  Global 64: {} polities, {}L/{}S sources, tile-bake {src_ms:.2} ms, PDE {per:.3} ms/substep",
+            c64.polities.len(),
+            land.len(),
+            sea.len()
+        );
+        g.sim.seed_burst(gl, &GpuSimParams::from_era(ERA, campaign::WARMUP_DT), 180);
+        unsafe { gl.finish() };
+
+        let mut snap = FieldSnapshot::new();
+        g.sim.readback_snapshot(gl, &mut snap);
+        let mut owned = 0usize;
+        for cap in c64.cities.iter().filter(|ci| ci.is_capital) {
+            if snap.dominant_land(cap.lat, cap.lon).map(|d| d.0) == Some(cap.owner) {
+                owned += 1;
+            }
+        }
+        let finite = snap
+            .land
+            .iter()
+            .chain(snap.sea.iter())
+            .all(|p| p.vals.iter().all(|v| v.is_finite() && (0.0..=1.5).contains(v)));
+        self.check(finite, "Global 64 fields finite and bounded".into());
+        self.check(
+            owned >= 62,
+            format!("Global 64 capitals keep their own polity ID ({owned}/64, incl. high IDs 32..63)"),
+        );
+        self.check(per < 8.0, format!("Global 64 PDE substep {per:.3} ms (< 8 ms budget)"));
+    }
 }
 
 impl eframe::App for Smoke {
@@ -464,6 +519,12 @@ impl eframe::App for Smoke {
             self.phase_b(&gl, &mut g);
             self.phase_c(&gl, &mut g);
             self.phase_d(&gl, &mut g);
+            self.phase_e_global64(&gl, &mut g);
+            // Restore Europe & Med fields for the screenshot render.
+            let (land, sea) = self.campaign.build_gpu_sources();
+            g.sim.reset(&gl);
+            g.sim.set_sources(&gl, &land, &sea);
+            g.sim.seed_burst(&gl, &GpuSimParams::from_era(ERA, campaign::WARMUP_DT), 180);
             let lanes: Vec<RibbonPath> = self
                 .campaign
                 .lanes

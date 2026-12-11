@@ -592,8 +592,8 @@ mod tests {
         c.rebuild_lanes(w);
         let mut snap = FieldSnapshot::new();
         for cell in snap.land.iter_mut() {
-            cell[0] = 0.8;
-            cell[2] = 0.6;
+            cell.set(0, 0.8);
+            cell.set(2, 0.6);
         }
         c.on_snapshot(&snap);
         assert_eq!(c.history.samples.len(), 1, "day 0 sample captured on first snapshot");

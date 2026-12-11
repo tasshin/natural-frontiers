@@ -1,48 +1,67 @@
-//! OpenGL 3.3 Core GPU fluid-influence simulator.
+//! OpenGL 3.3 Core sparse top-K GPU fluid-influence simulator.
 //!
 //! Pure `#version 330 core` fragment-shader ping-pong over 4-attachment MRT
 //! framebuffers at the full 1440x720 continuum resolution (no compute shaders,
 //! so it runs on macOS' GL 4.1 core profile).
 //!
-//! Per substep one full-screen pass reads `fields[cur]` and writes
-//! `fields[1 - cur]`:
+//! Instead of dense per-polity attachments (capped at 8 polities), each texel
+//! stores the **top-4 `(polity_id, value)` pairs** sorted descending for land
+//! and top-4 for naval sea control (still 4 MRT attachments total, supporting
+//! up to 64+ polities at flat memory and bandwidth):
 //!
-//! * attachment 0/1: land influence for polities 0..3 / 4..7
-//! * attachment 2/3: naval sea control for polities 0..3 / 4..7
+//! * attachment 0 (`RGBA8UI`):  top-4 land polity IDs (`255` = empty)
+//! * attachment 1 (`RGBA32F`):  top-4 land influence values (sorted descending)
+//! * attachment 2 (`RGBA8UI`):  top-4 sea polity IDs (`255` = empty)
+//! * attachment 3 (`RGBA32F`):  top-4 naval sea control values (sorted descending)
 //!
-//! Sources (armies, capitals, ports, fleets) are splatted once per
-//! [`GpuFieldSim::set_sources`] into a "source field" MRT with instanced,
-//! additively-blended quads, so the PDE pass costs four texel fetches for all
-//! sources regardless of their count.
+//! Sources (cities, ports, armies, fleets) are binned on the CPU into a coarse
+//! `90x45` (`16x16` px) tile index and baked in a single full-screen pass into
+//! a sparse top-4 source MRT (`src_field`), so the PDE pass costs four texel
+//! fetches for all sources regardless of their count (up to [`MAX_SOURCES`]
+//! per kind) without needing integer-attachment blending or compute atomics.
 //!
-//! Stability: every term is integrated in one semi-implicit (Jacobi-style)
-//! update, `L' = (L + dt*(D*sum_k*L_k + S*T)) / (1 + dt*(D*sum_k + S + decay +
-//! compete*others))`. For small `dt` this equals forward Euler; for large `dt`
-//! it becomes a Jacobi relaxation sweep toward the exact steady state. Every
-//! update is a convex combination of the old value, the 3x3 neighbourhood and
-//! the source target, so it is positive, bounded and stable for any `dt`, and
-//! (unlike a CFL clamp on the diffusion term alone) never shrinks territories
-//! when the substep is coarse.
+//! Stability: every candidate polity in the 3x3 neighbourhood + local source is
+//! integrated in one semi-implicit (Jacobi-style) update,
+//! `L' = (L + dt*(D*sum_k*L_k + S*T)) / (1 + dt*(D*sum_k + S + decay + compete*others))`.
+//! Every update is a convex combination of the old value, the 3x3 neighbourhood
+//! and the source target, so it is positive, bounded and stable for any `dt`.
 
 use crate::continuum::{ContinuumWorld, Era, MAX_POLITIES};
 use eframe::glow::{self, HasContext};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::num::NonZeroU32;
+use std::ops::Index;
 
 pub const SIM_W: usize = 1440;
 pub const SIM_H: usize = 720;
 pub const SNAP_W: usize = 240;
 pub const SNAP_H: usize = 120;
+/// Top-K polities retained per texel for land and sea separately.
+pub const TOP_K: usize = 4;
+/// Sentinel polity ID for an unused top-K slot.
+pub const EMPTY_POLITY: u8 = 255;
 /// Max sources per kind (land and sea each).
-pub const MAX_SOURCES: usize = 512;
+pub const MAX_SOURCES: usize = 2048;
 /// Field values are clamped to `[0, FIELD_MAX]`.
 pub const FIELD_MAX: f32 = 1.5;
 /// Below this a polity is considered absent from a location.
 pub const MIN_PRESENCE: f32 = 0.02;
 
-const SRC_TEX_W: i32 = (MAX_SOURCES * 2) as i32;
-/// Magic of the compact binary [`FieldSnapshot`] sidecar (`*.field`).
-pub const FIELD_SNAPSHOT_MAGIC: &[u8; 8] = b"NFRS0001";
-const SEA_SRC_BASE: i32 = MAX_SOURCES as i32;
+const SRC_TEX_W: i32 = MAX_SOURCES as i32;
+const SRC_TEX_H: i32 = 4; // rows 0..1 = land, rows 2..3 = sea
+const TILE_PX: usize = 16;
+const TILES_X: usize = SIM_W / TILE_PX; // 90
+const TILES_Y: usize = SIM_H / TILE_PX; // 45
+const TILE_LIST_W: usize = 1024;
+const TILE_LIST_H: usize = 64;
+const TILE_LIST_CAP: usize = TILE_LIST_W * TILE_LIST_H;
+
+/// Legacy 8-polity dense binary sidecar magic (`*.field`).
+pub const FIELD_SNAPSHOT_MAGIC_V1: &[u8; 8] = b"NFRS0001";
+/// Sparse top-4 binary [`FieldSnapshot`] sidecar magic (`*.field`).
+pub const FIELD_SNAPSHOT_MAGIC: &[u8; 8] = b"NFRS0002";
+
+static ZERO_F32: f32 = 0.0;
 
 // ---------------------------------------------------------------------------
 // Public data types
@@ -57,6 +76,174 @@ pub struct FieldSource {
     /// Relaxation rate toward the source target (1 / day).
     pub strength: f32,
     pub polity: u8,
+}
+
+/// Sparse top-4 `(polity_id, value)` cell, always maintained sorted descending
+/// by value with [`EMPTY_POLITY`] / `0.0` in unused trailing slots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldCell {
+    pub ids: [u8; TOP_K],
+    pub vals: [f32; TOP_K],
+}
+
+impl Default for FieldCell {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl FieldCell {
+    pub const EMPTY: Self = Self {
+        ids: [EMPTY_POLITY; TOP_K],
+        vals: [0.0; TOP_K],
+    };
+
+    /// Single-polity cell (useful in tests and mock snapshots).
+    pub fn single(pid: usize, val: f32) -> Self {
+        let mut c = Self::EMPTY;
+        c.set(pid, val);
+        c
+    }
+
+    /// Pack the top-4 entries of a dense slice into a [`FieldCell`].
+    pub fn from_dense(vals: &[f32]) -> Self {
+        let mut c = Self::EMPTY;
+        for (pid, &v) in vals.iter().enumerate().take(MAX_POLITIES) {
+            if v > 0.0 {
+                c.insert_sorted(pid as u8, v);
+            }
+        }
+        c
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vals[0] <= 0.0 || self.ids[0] == EMPTY_POLITY
+    }
+
+    #[inline]
+    pub fn get(&self, pid: usize) -> f32 {
+        if pid >= MAX_POLITIES {
+            return 0.0;
+        }
+        let target = pid as u8;
+        for k in 0..TOP_K {
+            if self.ids[k] == target {
+                return self.vals[k];
+            }
+            if self.vals[k] <= 0.0 {
+                break;
+            }
+        }
+        0.0
+    }
+
+    #[inline]
+    pub fn total(&self) -> f32 {
+        self.vals[0] + self.vals[1] + self.vals[2] + self.vals[3]
+    }
+
+    /// Iterate over active `(polity_id, value)` entries in descending order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
+        (0..TOP_K)
+            .take_while(|&k| self.vals[k] > 0.0 && (self.ids[k] as usize) < MAX_POLITIES)
+            .map(|k| (self.ids[k] as usize, self.vals[k]))
+    }
+
+    /// Set `pid`'s value (removing it if `val <= 0.0`), maintaining descending
+    /// top-4 order.
+    pub fn set(&mut self, pid: usize, val: f32) {
+        if pid >= MAX_POLITIES {
+            return;
+        }
+        let target = pid as u8;
+        // Remove existing entry for `pid` if present.
+        if let Some(pos) = (0..TOP_K).find(|&k| self.ids[k] == target) {
+            for j in pos..TOP_K - 1 {
+                self.ids[j] = self.ids[j + 1];
+                self.vals[j] = self.vals[j + 1];
+            }
+            self.ids[TOP_K - 1] = EMPTY_POLITY;
+            self.vals[TOP_K - 1] = 0.0;
+        }
+        if val > 0.0 {
+            self.insert_sorted(target, val);
+        }
+    }
+
+    /// Add `delta` to `pid`'s value (used during bilinear / scatter merges).
+    pub fn add(&mut self, pid: usize, delta: f32) {
+        if delta <= 0.0 || pid >= MAX_POLITIES {
+            return;
+        }
+        let cur = self.get(pid);
+        self.set(pid, cur + delta);
+    }
+
+    /// Insert a polity known not to be present yet, keeping top-4 descending.
+    #[inline]
+    fn insert_sorted(&mut self, id: u8, val: f32) {
+        if val <= self.vals[TOP_K - 1] || id == EMPTY_POLITY {
+            return;
+        }
+        let mut pos = TOP_K - 1;
+        while pos > 0 && val > self.vals[pos - 1] {
+            self.ids[pos] = self.ids[pos - 1];
+            self.vals[pos] = self.vals[pos - 1];
+            pos -= 1;
+        }
+        self.ids[pos] = id;
+        self.vals[pos] = val;
+    }
+
+    /// `(winner_polity, winner_val, runner_up_val)`; `None` if nobody is present.
+    #[inline]
+    pub fn dominant(&self) -> Option<(usize, f32, f32)> {
+        if self.vals[0] >= MIN_PRESENCE && (self.ids[0] as usize) < MAX_POLITIES {
+            let ru = if (self.ids[1] as usize) < MAX_POLITIES {
+                self.vals[1].max(0.0)
+            } else {
+                0.0
+            };
+            Some((self.ids[0] as usize, self.vals[0], ru))
+        } else {
+            None
+        }
+    }
+
+    /// Construct from raw `(ids, vals)` arrays, sanitizing and sorting descending.
+    pub fn from_raw(ids: [u8; TOP_K], vals: [f32; TOP_K]) -> Self {
+        let mut out = Self::EMPTY;
+        for k in 0..TOP_K {
+            let id = ids[k];
+            let v = vals[k];
+            if (id as usize) < MAX_POLITIES && v > 0.0 {
+                out.add(id as usize, v);
+            }
+        }
+        out
+    }
+}
+
+impl Index<usize> for FieldCell {
+    type Output = f32;
+
+    #[inline]
+    fn index(&self, pid: usize) -> &f32 {
+        if pid < MAX_POLITIES {
+            let target = pid as u8;
+            for k in 0..TOP_K {
+                if self.ids[k] == target {
+                    return &self.vals[k];
+                }
+                if self.vals[k] <= 0.0 {
+                    break;
+                }
+            }
+        }
+        &ZERO_F32
+    }
 }
 
 /// Uniforms for one simulation substep (see [`crate::continuum::EraParams`]).
@@ -82,13 +269,13 @@ pub struct GpuSimParams {
     pub panama_open: bool,
     /// Level the sources relax toward (below `FIELD_MAX`).
     pub source_target: f32,
-    /// Per-polity overland diffusion rates (defaults to `[land_diff; 8]`).
+    /// Per-polity overland diffusion rates.
     pub polity_land_diff: [f32; MAX_POLITIES],
-    /// Per-polity overland decay rates (defaults to `[land_decay; 8]`).
+    /// Per-polity overland decay rates.
     pub polity_land_decay: [f32; MAX_POLITIES],
-    /// Per-polity sea diffusion scale factors (defaults to `[1.0; 8]`).
+    /// Per-polity sea diffusion scale factors.
     pub polity_sea_scale: [f32; MAX_POLITIES],
-    /// Per-polity sea decay rates (defaults to `[sea_decay; 8]`).
+    /// Per-polity sea decay rates.
     pub polity_sea_decay: [f32; MAX_POLITIES],
 }
 
@@ -132,13 +319,13 @@ impl GpuSimParams {
     }
 }
 
-/// CPU cache of the fields at 240x120 (1.5 deg), row 0 = north edge.
+/// CPU cache of the sparse top-4 fields at 240x120 (1.5 deg), row 0 = north edge.
 #[derive(Clone, Debug)]
 pub struct FieldSnapshot {
     pub width: usize,
     pub height: usize,
-    pub land: Vec<[f32; MAX_POLITIES]>,
-    pub sea: Vec<[f32; MAX_POLITIES]>,
+    pub land: Vec<FieldCell>,
+    pub sea: Vec<FieldCell>,
     /// Simulated days at the time of readback.
     pub sim_days: f64,
 }
@@ -154,13 +341,14 @@ impl FieldSnapshot {
         Self {
             width: SNAP_W,
             height: SNAP_H,
-            land: vec![[0.0; MAX_POLITIES]; SNAP_W * SNAP_H],
-            sea: vec![[0.0; MAX_POLITIES]; SNAP_W * SNAP_H],
+            land: vec![FieldCell::EMPTY; SNAP_W * SNAP_H],
+            sea: vec![FieldCell::EMPTY; SNAP_W * SNAP_H],
             sim_days: 0.0,
         }
     }
 
-    fn bilinear(&self, data: &[[f32; MAX_POLITIES]], lat_rad: f32, lon_rad: f32) -> [f32; MAX_POLITIES] {
+    #[inline]
+    fn bilinear_coords(&self, lat_rad: f32, lon_rad: f32) -> (usize, usize, usize, usize, f32, f32) {
         let (u, v) = crate::continuum::latlon_to_uv(lat_rad, lon_rad);
         let (w, h) = (self.width as i32, self.height as i32);
         let fx = u * w as f32 - 0.5;
@@ -173,55 +361,89 @@ impl FieldSnapshot {
         let xb = (x0 as i32 + 1).rem_euclid(w) as usize;
         let ya = y0 as usize;
         let yb = (y0 as i32 + 1).min(h - 1) as usize;
-        let at = |x: usize, y: usize| &data[y * self.width + x];
-        let (a, b, c, d) = (at(xa, ya), at(xb, ya), at(xa, yb), at(xb, yb));
-        let mut out = [0.0; MAX_POLITIES];
-        for i in 0..MAX_POLITIES {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bot = c[i] + (d[i] - c[i]) * tx;
-            out[i] = top + (bot - top) * ty;
+        (ya * self.width + xa, ya * self.width + xb, yb * self.width + xa, yb * self.width + xb, tx, ty)
+    }
+
+    fn bilinear(&self, data: &[FieldCell], lat_rad: f32, lon_rad: f32) -> FieldCell {
+        let (ia, ib, ic, id, tx, ty) = self.bilinear_coords(lat_rad, lon_rad);
+        let wa = (1.0 - tx) * (1.0 - ty);
+        let wb = tx * (1.0 - ty);
+        let wc = (1.0 - tx) * ty;
+        let wd = tx * ty;
+        // Merge matching polity IDs across the 4 corners (at most 16 entries).
+        let mut ids = [EMPTY_POLITY; 16];
+        let mut vals = [0.0f32; 16];
+        let mut n = 0usize;
+        for (cell, w) in [(&data[ia], wa), (&data[ib], wb), (&data[ic], wc), (&data[id], wd)] {
+            if w <= 0.0 || cell.is_empty() {
+                continue;
+            }
+            for (pid, v) in cell.iter() {
+                let contrib = v * w;
+                let p = pid as u8;
+                if let Some(pos) = (0..n).find(|&k| ids[k] == p) {
+                    vals[pos] += contrib;
+                } else if n < 16 {
+                    ids[n] = p;
+                    vals[n] = contrib;
+                    n += 1;
+                }
+            }
+        }
+        let mut out = FieldCell::EMPTY;
+        for k in 0..n {
+            out.insert_sorted(ids[k], vals[k]);
         }
         out
     }
 
-    pub fn sample_land(&self, lat_rad: f32, lon_rad: f32) -> [f32; MAX_POLITIES] {
+    fn bilinear_of(&self, data: &[FieldCell], lat_rad: f32, lon_rad: f32, pid: usize) -> f32 {
+        let (ia, ib, ic, id, tx, ty) = self.bilinear_coords(lat_rad, lon_rad);
+        let a = data[ia].get(pid);
+        let b = data[ib].get(pid);
+        let c = data[ic].get(pid);
+        let d = data[id].get(pid);
+        let top = a + (b - a) * tx;
+        let bot = c + (d - c) * tx;
+        top + (bot - top) * ty
+    }
+
+    pub fn sample_land(&self, lat_rad: f32, lon_rad: f32) -> FieldCell {
         self.bilinear(&self.land, lat_rad, lon_rad)
     }
 
-    pub fn sample_sea(&self, lat_rad: f32, lon_rad: f32) -> [f32; MAX_POLITIES] {
+    pub fn sample_sea(&self, lat_rad: f32, lon_rad: f32) -> FieldCell {
         self.bilinear(&self.sea, lat_rad, lon_rad)
     }
 
+    pub fn sample_land_of(&self, lat_rad: f32, lon_rad: f32, pid: usize) -> f32 {
+        self.bilinear_of(&self.land, lat_rad, lon_rad, pid)
+    }
+
+    pub fn sample_sea_of(&self, lat_rad: f32, lon_rad: f32, pid: usize) -> f32 {
+        self.bilinear_of(&self.sea, lat_rad, lon_rad, pid)
+    }
+
     /// `(winner_polity, winner_val, runner_up_val)`; `None` if nobody is present.
-    pub fn dominant(vals: &[f32; MAX_POLITIES]) -> Option<(usize, f32, f32)> {
-        let mut best = (0usize, f32::MIN);
-        let mut second = 0.0f32;
-        for (i, &v) in vals.iter().enumerate() {
-            if v > best.1 {
-                second = second.max(best.1);
-                best = (i, v);
-            } else {
-                second = second.max(v);
-            }
-        }
-        (best.1 >= MIN_PRESENCE).then_some((best.0, best.1, second.max(0.0)))
+    pub fn dominant(cell: &FieldCell) -> Option<(usize, f32, f32)> {
+        cell.dominant()
     }
 
     pub fn dominant_land(&self, lat_rad: f32, lon_rad: f32) -> Option<(usize, f32, f32)> {
-        Self::dominant(&self.sample_land(lat_rad, lon_rad))
+        self.sample_land(lat_rad, lon_rad).dominant()
     }
 
     pub fn dominant_sea(&self, lat_rad: f32, lon_rad: f32) -> Option<(usize, f32, f32)> {
-        Self::dominant(&self.sample_sea(lat_rad, lon_rad))
+        self.sample_sea(lat_rad, lon_rad).dominant()
     }
 
-    /// Compact binary sidecar: `NFRS0001`, `width: u32`, `height: u32`,
-    /// `sim_days: f64` (all little-endian), then `width*height*8` land bytes and
-    /// as many sea bytes, each `round(value / FIELD_MAX * 255)`. A 240x120
-    /// snapshot is ~460 KB. Quantization error is at most `FIELD_MAX / 510`.
+    /// Compact binary sidecar (`NFRS0002`): `width: u32`, `height: u32`,
+    /// `sim_days: f64` (all little-endian), then `width*height*8` land bytes
+    /// (4 polity IDs + 4 quantized values per cell) and as many sea bytes.
+    /// A 240x120 snapshot stays ~460 KB regardless of polity count (up to 255).
     pub fn to_bytes(&self) -> Vec<u8> {
         let n = self.width * self.height;
-        let mut out = Vec::with_capacity(24 + n * MAX_POLITIES * 2);
+        let mut out = Vec::with_capacity(24 + n * TOP_K * 2 * 2);
         out.extend_from_slice(FIELD_SNAPSHOT_MAGIC);
         out.extend_from_slice(&(self.width as u32).to_le_bytes());
         out.extend_from_slice(&(self.height as u32).to_le_bytes());
@@ -229,16 +451,24 @@ impl FieldSnapshot {
         let q = |v: f32| (v / FIELD_MAX * 255.0).round().clamp(0.0, 255.0) as u8;
         for data in [&self.land, &self.sea] {
             for i in 0..n {
-                let px = data.get(i).copied().unwrap_or([0.0; MAX_POLITIES]);
-                out.extend(px.iter().map(|&v| q(v)));
+                let px = data.get(i).copied().unwrap_or(FieldCell::EMPTY);
+                out.extend_from_slice(&px.ids);
+                out.extend(px.vals.iter().map(|&v| q(v)));
             }
         }
         out
     }
 
-    /// Inverse of [`FieldSnapshot::to_bytes`].
+    /// Inverse of [`FieldSnapshot::to_bytes`]; also reads legacy `NFRS0001`
+    /// 8-polity dense sidecars so older saves remain loadable.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 24 || &bytes[..8] != FIELD_SNAPSHOT_MAGIC {
+        if bytes.len() < 24 {
+            return Err("not a field snapshot (too short)".into());
+        }
+        let magic = &bytes[..8];
+        let is_v2 = magic == FIELD_SNAPSHOT_MAGIC;
+        let is_v1 = magic == FIELD_SNAPSHOT_MAGIC_V1;
+        if !is_v2 && !is_v1 {
             return Err("not a field snapshot (bad magic)".into());
         }
         let width = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -249,45 +479,68 @@ impl FieldSnapshot {
             .filter(|&n| n > 0 && n <= SIM_W * SIM_H)
             .ok_or_else(|| format!("field snapshot has invalid size {width}x{height}"))?;
         let body = &bytes[24..];
-        if body.len() != n * MAX_POLITIES * 2 {
+        let expected = n * 8 * 2;
+        if body.len() != expected {
             return Err(format!(
-                "field snapshot body is {} bytes, expected {} for {width}x{height}",
+                "field snapshot body is {} bytes, expected {expected} for {width}x{height}",
                 body.len(),
-                n * MAX_POLITIES * 2
             ));
         }
         let scale = FIELD_MAX / 255.0;
-        let decode = |chunk: &[u8]| -> Vec<[f32; MAX_POLITIES]> {
-            chunk
-                .chunks_exact(MAX_POLITIES)
-                .map(|c| std::array::from_fn(|k| c[k] as f32 * scale))
-                .collect()
+        let (land_raw, sea_raw) = body.split_at(n * 8);
+        let decode = |chunk: &[u8]| -> Vec<FieldCell> {
+            if is_v2 {
+                chunk
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let ids = [c[0], c[1], c[2], c[3]];
+                        let vals = [
+                            c[4] as f32 * scale,
+                            c[5] as f32 * scale,
+                            c[6] as f32 * scale,
+                            c[7] as f32 * scale,
+                        ];
+                        FieldCell::from_raw(ids, vals)
+                    })
+                    .collect()
+            } else {
+                chunk
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let dense: [f32; 8] = std::array::from_fn(|k| c[k] as f32 * scale);
+                        FieldCell::from_dense(&dense)
+                    })
+                    .collect()
+            }
         };
-        let (land, sea) = body.split_at(n * MAX_POLITIES);
         Ok(Self {
             width,
             height,
-            land: decode(land),
-            sea: decode(sea),
+            land: decode(land_raw),
+            sea: decode(sea_raw),
             sim_days,
         })
     }
 
-    /// RGBA8 texel data for the four field attachments (land 0..3, land 4..7,
-    /// sea 0..3, sea 4..7), `value / FIELD_MAX` quantized, row 0 = north.
+    /// Texel data for the four sparse field attachments:
+    /// `[land_ids (RGBA8UI), land_vals (RGBA8), sea_ids (RGBA8UI), sea_vals (RGBA8)]`,
+    /// row 0 = north.
     pub fn attachment_bytes(&self) -> [Vec<u8>; 4] {
         let n = self.width * self.height;
         let q = |v: f32| (v / FIELD_MAX * 255.0).round().clamp(0.0, 255.0) as u8;
-        std::array::from_fn(|att| {
-            let data = if att < 2 { &self.land } else { &self.sea };
-            let off = (att % 2) * 4;
-            let mut out = Vec::with_capacity(n * 4);
-            for i in 0..n {
-                let px = data.get(i).copied().unwrap_or([0.0; MAX_POLITIES]);
-                out.extend((0..4).map(|c| q(px[off + c])));
-            }
-            out
-        })
+        let mut land_ids = Vec::with_capacity(n * 4);
+        let mut land_vals = Vec::with_capacity(n * 4);
+        let mut sea_ids = Vec::with_capacity(n * 4);
+        let mut sea_vals = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let l = self.land.get(i).copied().unwrap_or(FieldCell::EMPTY);
+            land_ids.extend_from_slice(&l.ids);
+            land_vals.extend(l.vals.iter().map(|&v| q(v)));
+            let s = self.sea.get(i).copied().unwrap_or(FieldCell::EMPTY);
+            sea_ids.extend_from_slice(&s.ids);
+            sea_vals.extend(s.vals.iter().map(|&v| q(v)));
+        }
+        [land_ids, land_vals, sea_ids, sea_vals]
     }
 }
 
@@ -380,12 +633,6 @@ pub(crate) unsafe fn set_f32(gl: &glow::Context, program: glow::Program, name: &
     }
 }
 
-pub(crate) unsafe fn set_vec4(gl: &glow::Context, program: glow::Program, name: &str, v: [f32; 4]) {
-    if let Some(loc) = gl.get_uniform_location(program, name) {
-        gl.uniform_4_f32(Some(&loc), v[0], v[1], v[2], v[3]);
-    }
-}
-
 pub(crate) unsafe fn set_i32(gl: &glow::Context, program: glow::Program, name: &str, v: i32) {
     if let Some(loc) = gl.get_uniform_location(program, name) {
         gl.uniform_1_i32(Some(&loc), v);
@@ -451,8 +698,8 @@ impl SavedGlState {
     }
 }
 
-/// A framebuffer with four same-format color attachments.
-struct MrtTarget {
+/// A 4-attachment sparse MRT: `(land_ids RGBA8UI, land_vals, sea_ids RGBA8UI, sea_vals)`.
+struct SparseMrtTarget {
     fbo: glow::Framebuffer,
     tex: [glow::Texture; 4],
     width: usize,
@@ -466,21 +713,38 @@ const DRAW_BUFFERS: [u32; 4] = [
     glow::COLOR_ATTACHMENT3,
 ];
 
-impl MrtTarget {
+impl SparseMrtTarget {
     unsafe fn new(
         gl: &glow::Context,
         width: usize,
         height: usize,
-        internal: u32,
-        ty: u32,
-        filter: u32,
+        val_internal: u32,
+        val_ty: u32,
         label: &str,
     ) -> Result<Self, String> {
-        let mut tex = Vec::with_capacity(4);
-        for _ in 0..4 {
-            tex.push(create_texture(gl, width, height, internal, glow::RGBA, ty, filter, None)?);
-        }
-        let tex: [glow::Texture; 4] = [tex[0], tex[1], tex[2], tex[3]];
+        let t0 = create_texture(
+            gl,
+            width,
+            height,
+            glow::RGBA8UI,
+            glow::RGBA_INTEGER,
+            glow::UNSIGNED_BYTE,
+            glow::NEAREST,
+            None,
+        )?;
+        let t1 = create_texture(gl, width, height, val_internal, glow::RGBA, val_ty, glow::NEAREST, None)?;
+        let t2 = create_texture(
+            gl,
+            width,
+            height,
+            glow::RGBA8UI,
+            glow::RGBA_INTEGER,
+            glow::UNSIGNED_BYTE,
+            glow::NEAREST,
+            None,
+        )?;
+        let t3 = create_texture(gl, width, height, val_internal, glow::RGBA, val_ty, glow::NEAREST, None)?;
+        let tex = [t0, t1, t2, t3];
         let fbo = gl.create_framebuffer()?;
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
         for (i, &t) in tex.iter().enumerate() {
@@ -504,7 +768,6 @@ impl MrtTarget {
         })
     }
 
-    /// Bind as draw target (viewport + all four draw buffers).
     unsafe fn bind_draw(&self, gl: &glow::Context) {
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
         gl.draw_buffers(&DRAW_BUFFERS);
@@ -513,9 +776,11 @@ impl MrtTarget {
 
     unsafe fn clear(&self, gl: &glow::Context) {
         self.bind_draw(gl);
-        for i in 0..4 {
-            gl.clear_buffer_f32_slice(glow::COLOR, i, &[0.0; 4]);
-        }
+        let empty_id = [EMPTY_POLITY as u32; 4];
+        gl.clear_buffer_u32_slice(glow::COLOR, 0, &empty_id);
+        gl.clear_buffer_f32_slice(glow::COLOR, 1, &[0.0; 4]);
+        gl.clear_buffer_u32_slice(glow::COLOR, 2, &empty_id);
+        gl.clear_buffer_f32_slice(glow::COLOR, 3, &[0.0; 4]);
     }
 
     unsafe fn destroy(&self, gl: &glow::Context) {
@@ -536,19 +801,22 @@ pub struct GpuFieldSim {
     albedo_tex: glow::Texture,
     infra_tex: glow::Texture,
     src_data_tex: glow::Texture,
-    src_field: MrtTarget,
-    fields: [MrtTarget; 2],
+    tile_header_tex: glow::Texture,
+    tile_list_tex: glow::Texture,
+    src_field: SparseMrtTarget,
+    fields: [SparseMrtTarget; 2],
     cur: usize,
-    readback: MrtTarget,
+    readback: SparseMrtTarget,
     sim_program: glow::Program,
-    splat_program: glow::Program,
+    src_bake_program: glow::Program,
     down_program: glow::Program,
     seed_program: glow::Program,
     vao: glow::VertexArray,
     land_src_count: usize,
     sea_src_count: usize,
     sim_days: f64,
-    readback_buf: Vec<u8>,
+    readback_ids_buf: Vec<u8>,
+    readback_vals_buf: Vec<u8>,
 }
 
 impl GpuFieldSim {
@@ -632,39 +900,45 @@ impl GpuFieldSim {
             let src_data_tex = create_texture(
                 gl,
                 SRC_TEX_W as usize,
-                2,
+                SRC_TEX_H as usize,
                 glow::RGBA32F,
                 glow::RGBA,
                 glow::FLOAT,
                 glow::NEAREST,
-                Some(bytemuck::cast_slice(&vec![0.0f32; SRC_TEX_W as usize * 2 * 4])),
+                Some(bytemuck::cast_slice(&vec![0.0f32; (SRC_TEX_W * SRC_TEX_H * 4) as usize])),
+            )?;
+            let tile_header_tex = create_texture(
+                gl,
+                TILES_X,
+                TILES_Y,
+                glow::RGBA32UI,
+                glow::RGBA_INTEGER,
+                glow::UNSIGNED_INT,
+                glow::NEAREST,
+                Some(bytemuck::cast_slice(&vec![0u32; TILES_X * TILES_Y * 4])),
+            )?;
+            let tile_list_tex = create_texture(
+                gl,
+                TILE_LIST_W,
+                TILE_LIST_H,
+                glow::R16UI,
+                glow::RED_INTEGER,
+                glow::UNSIGNED_SHORT,
+                glow::NEAREST,
+                Some(bytemuck::cast_slice(&vec![0u16; TILE_LIST_CAP])),
             )?;
 
-            let f16 = |label: &str| {
-                MrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA16F, glow::HALF_FLOAT, glow::LINEAR, label)
-            };
-            // The fields themselves are fp32: in the far tail of a bloom the
-            // per-substep increments (~1e-4) are below half an fp16 ulp, which
-            // would freeze the fluid edge long before it reaches steady state.
-            let f32_target = |label: &str| {
-                MrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA32F, glow::FLOAT, glow::LINEAR, label)
-            };
-            let src_field = f16("source field")?;
-            let fields = [f32_target("field ping")?, f32_target("field pong")?];
-            let readback = MrtTarget::new(
-                gl,
-                SNAP_W,
-                SNAP_H,
-                glow::RGBA8,
-                glow::UNSIGNED_BYTE,
-                glow::NEAREST,
-                "readback",
-            )?;
+            let src_field = SparseMrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA16F, glow::HALF_FLOAT, "source field")?;
+            let fields = [
+                SparseMrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA32F, glow::FLOAT, "field ping")?,
+                SparseMrtTarget::new(gl, SIM_W, SIM_H, glow::RGBA32F, glow::FLOAT, "field pong")?,
+            ];
+            let readback = SparseMrtTarget::new(gl, SNAP_W, SNAP_H, glow::RGBA8, glow::UNSIGNED_BYTE, "readback")?;
 
             let sim_program = compile_program(gl, FULLSCREEN_VERT_SHADER, SIM_FRAG_SHADER)
                 .map_err(|e| format!("sim program: {e}"))?;
-            let splat_program = compile_program(gl, SPLAT_VERT_SHADER, SPLAT_FRAG_SHADER)
-                .map_err(|e| format!("splat program: {e}"))?;
+            let src_bake_program = compile_program(gl, FULLSCREEN_VERT_SHADER, SRC_BAKE_FRAG_SHADER)
+                .map_err(|e| format!("src bake program: {e}"))?;
             let down_program = compile_program(gl, FULLSCREEN_VERT_SHADER, DOWNSAMPLE_FRAG_SHADER)
                 .map_err(|e| format!("downsample program: {e}"))?;
             let seed_program = compile_program(gl, FULLSCREEN_VERT_SHADER, SEED_FRAG_SHADER)
@@ -674,26 +948,32 @@ impl GpuFieldSim {
             for (name, unit) in [
                 ("u_terrain", 0),
                 ("u_meta", 1),
-                ("u_land03", 2),
-                ("u_land47", 3),
-                ("u_sea03", 4),
-                ("u_sea47", 5),
-                ("u_srcL03", 6),
-                ("u_srcL47", 7),
-                ("u_srcS03", 8),
-                ("u_srcS47", 9),
+                ("u_land_ids", 2),
+                ("u_land_vals", 3),
+                ("u_sea_ids", 4),
+                ("u_sea_vals", 5),
+                ("u_src_land_ids", 6),
+                ("u_src_land_vals", 7),
+                ("u_src_sea_ids", 8),
+                ("u_src_sea_vals", 9),
                 ("u_infra", 10),
             ] {
                 set_sampler(gl, sim_program, name, unit);
             }
-            gl.use_program(Some(splat_program));
-            set_sampler(gl, splat_program, "u_src", 0);
+            gl.use_program(Some(src_bake_program));
+            set_sampler(gl, src_bake_program, "u_src_data", 0);
+            set_sampler(gl, src_bake_program, "u_tile_header", 1);
+            set_sampler(gl, src_bake_program, "u_tile_list", 2);
+
             gl.use_program(Some(down_program));
-            for (i, name) in ["u_f0", "u_f1", "u_f2", "u_f3"].iter().enumerate() {
+            for (i, name) in ["u_land_ids", "u_land_vals", "u_sea_ids", "u_sea_vals"].iter().enumerate() {
                 set_sampler(gl, down_program, name, i as i32);
             }
             gl.use_program(Some(seed_program));
-            for (i, name) in ["u_s0", "u_s1", "u_s2", "u_s3", "u_meta"].iter().enumerate() {
+            for (i, name) in ["u_s_land_ids", "u_s_land_vals", "u_s_sea_ids", "u_s_sea_vals", "u_meta"]
+                .iter()
+                .enumerate()
+            {
                 set_sampler(gl, seed_program, name, i as i32);
             }
 
@@ -705,19 +985,22 @@ impl GpuFieldSim {
                 albedo_tex,
                 infra_tex,
                 src_data_tex,
+                tile_header_tex,
+                tile_list_tex,
                 src_field,
                 fields,
                 cur: 0,
                 readback,
                 sim_program,
-                splat_program,
+                src_bake_program,
                 down_program,
                 seed_program,
                 vao,
                 land_src_count: 0,
                 sea_src_count: 0,
                 sim_days: 0.0,
-                readback_buf: vec![0u8; SNAP_W * SNAP_H * 4],
+                readback_ids_buf: vec![0u8; SNAP_W * SNAP_H * 4],
+                readback_vals_buf: vec![0u8; SNAP_W * SNAP_H * 4],
             };
             gl.disable(glow::SCISSOR_TEST);
             sim.src_field.clear(gl);
@@ -731,7 +1014,15 @@ impl GpuFieldSim {
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            for t in [self.terrain_tex, self.meta_tex, self.albedo_tex, self.infra_tex, self.src_data_tex] {
+            for t in [
+                self.terrain_tex,
+                self.meta_tex,
+                self.albedo_tex,
+                self.infra_tex,
+                self.src_data_tex,
+                self.tile_header_tex,
+                self.tile_list_tex,
+            ] {
                 gl.delete_texture(t);
             }
             self.src_field.destroy(gl);
@@ -739,7 +1030,7 @@ impl GpuFieldSim {
             self.fields[1].destroy(gl);
             self.readback.destroy(gl);
             gl.delete_program(self.sim_program);
-            gl.delete_program(self.splat_program);
+            gl.delete_program(self.src_bake_program);
             gl.delete_program(self.down_program);
             gl.delete_program(self.seed_program);
             gl.delete_vertex_array(self.vao);
@@ -757,12 +1048,12 @@ impl GpuFieldSim {
     pub fn albedo_tex(&self) -> glow::Texture {
         self.albedo_tex
     }
-    /// `[land_0_3, land_4_7]` of the most recently written state.
+    /// `[land_ids (RGBA8UI), land_vals (RGBA32F)]` of the most recently written state.
     pub fn current_land_textures(&self) -> [glow::Texture; 2] {
         let t = &self.fields[self.cur].tex;
         [t[0], t[1]]
     }
-    /// `[sea_0_3, sea_4_7]` of the most recently written state.
+    /// `[sea_ids (RGBA8UI), sea_vals (RGBA32F)]` of the most recently written state.
     pub fn current_sea_textures(&self) -> [glow::Texture; 2] {
         let t = &self.fields[self.cur].tex;
         [t[2], t[3]]
@@ -789,31 +1080,87 @@ impl GpuFieldSim {
         self.sim_days = 0.0;
     }
 
-    /// Upload sources (truncated to [`MAX_SOURCES`] per kind; polities >= 8 are
-    /// dropped) and rebuild the splatted source field.
+    /// Upload sources (truncated to [`MAX_SOURCES`] per kind; polities >= [`MAX_POLITIES`]
+    /// are dropped), bin them into the `90x45` tile grid, and bake the sparse top-4
+    /// source field in a single full-screen pass.
     pub fn set_sources(&mut self, gl: &glow::Context, land: &[FieldSource], sea: &[FieldSource]) {
-        let mut data = vec![0.0f32; SRC_TEX_W as usize * 2 * 4];
-        let mut fill = |list: &[FieldSource], base: usize| -> usize {
-            let mut n = 0;
+        let mut src_data = vec![0.0f32; (SRC_TEX_W * SRC_TEX_H * 4) as usize];
+        let tile_count = TILES_X * TILES_Y;
+        let mut land_bins: Vec<Vec<u16>> = vec![Vec::new(); tile_count];
+        let mut sea_bins: Vec<Vec<u16>> = vec![Vec::new(); tile_count];
+
+        let mut bin_list = |list: &[FieldSource], row_base: usize, bins: &mut [Vec<u16>]| -> usize {
+            let mut n = 0usize;
             for s in list
                 .iter()
                 .filter(|s| (s.polity as usize) < MAX_POLITIES && s.strength > 0.0 && s.radius_rad > 0.0)
                 .take(MAX_SOURCES)
             {
                 let p = crate::continuum::latlon_to_unit(s.lat_rad, s.lon_rad);
-                let i0 = (base + n) * 4;
-                data[i0..i0 + 4].copy_from_slice(&[p.x, p.y, p.z, s.radius_rad]);
-                let i1 = (SRC_TEX_W as usize + base + n) * 4;
-                data[i1..i1 + 4].copy_from_slice(&[s.strength, s.polity as f32, 0.0, 0.0]);
+                let i0 = (row_base * MAX_SOURCES + n) * 4;
+                src_data[i0..i0 + 4].copy_from_slice(&[p.x, p.y, p.z, s.radius_rad]);
+                let i1 = ((row_base + 1) * MAX_SOURCES + n) * 4;
+                src_data[i1..i1 + 4].copy_from_slice(&[s.strength, s.polity as f32, 0.0, 0.0]);
+
+                // Compute overlapping 16x16 tiles for the 3-sigma support.
+                let lat = p.y.clamp(-1.0, 1.0).asin();
+                let lon = p.x.atan2(p.z);
+                let cu = (lon + PI) / TAU;
+                let cv = (FRAC_PI_2 - lat) / PI;
+                let reach = 3.0 * s.radius_rad;
+                let ev = reach / PI;
+                let lat_hi = (lat.abs() + reach).min(FRAC_PI_2);
+                let eu = reach / (TAU * lat_hi.cos().max(1e-3));
+
+                let ty0 = (((cv - ev) * TILES_Y as f32).floor() as i32).clamp(0, TILES_Y as i32 - 1);
+                let ty1 = (((cv + ev) * TILES_Y as f32).floor() as i32).clamp(0, TILES_Y as i32 - 1);
+                if lat_hi > 1.45 || eu >= 0.49 {
+                    for ty in ty0..=ty1 {
+                        let row = ty as usize * TILES_X;
+                        for tx in 0..TILES_X {
+                            bins[row + tx].push(n as u16);
+                        }
+                    }
+                } else {
+                    let tx0 = ((cu - eu) * TILES_X as f32).floor() as i32;
+                    let tx1 = ((cu + eu) * TILES_X as f32).floor() as i32;
+                    let span = (tx1 - tx0 + 1).min(TILES_X as i32);
+                    for ty in ty0..=ty1 {
+                        let row = ty as usize * TILES_X;
+                        for dt in 0..span {
+                            let tx = (tx0 + dt).rem_euclid(TILES_X as i32) as usize;
+                            bins[row + tx].push(n as u16);
+                        }
+                    }
+                }
                 n += 1;
             }
             n
         };
-        self.land_src_count = fill(land, 0);
-        self.sea_src_count = fill(sea, SEA_SRC_BASE as usize);
+
+        self.land_src_count = bin_list(land, 0, &mut land_bins);
+        self.sea_src_count = bin_list(sea, 2, &mut sea_bins);
+
+        let mut tile_header = vec![0u32; tile_count * 4];
+        let mut tile_list: Vec<u16> = Vec::new();
+        for t in 0..tile_count {
+            let l_start = tile_list.len();
+            let l_take = land_bins[t].len().min(TILE_LIST_CAP.saturating_sub(tile_list.len()));
+            tile_list.extend_from_slice(&land_bins[t][..l_take]);
+            let s_start = tile_list.len();
+            let s_take = sea_bins[t].len().min(TILE_LIST_CAP.saturating_sub(tile_list.len()));
+            tile_list.extend_from_slice(&sea_bins[t][..s_take]);
+            tile_header[t * 4] = l_start as u32;
+            tile_header[t * 4 + 1] = l_take as u32;
+            tile_header[t * 4 + 2] = s_start as u32;
+            tile_header[t * 4 + 3] = s_take as u32;
+        }
+        let used_rows = tile_list.len().div_ceil(TILE_LIST_W).max(1).min(TILE_LIST_H);
+        tile_list.resize(used_rows * TILE_LIST_W, 0);
 
         unsafe {
             let saved = SavedGlState::capture(gl);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.src_data_tex));
             gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
@@ -821,35 +1168,56 @@ impl GpuFieldSim {
                 0,
                 0,
                 SRC_TEX_W,
-                2,
+                SRC_TEX_H,
                 glow::RGBA,
                 glow::FLOAT,
-                glow::PixelUnpackData::Slice(bytemuck::cast_slice(&data)),
+                glow::PixelUnpackData::Slice(bytemuck::cast_slice(&src_data)),
             );
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.tile_header_tex));
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                TILES_X as i32,
+                TILES_Y as i32,
+                glow::RGBA_INTEGER,
+                glow::UNSIGNED_INT,
+                glow::PixelUnpackData::Slice(bytemuck::cast_slice(&tile_header)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.tile_list_tex));
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                TILE_LIST_W as i32,
+                used_rows as i32,
+                glow::RED_INTEGER,
+                glow::UNSIGNED_SHORT,
+                glow::PixelUnpackData::Slice(bytemuck::cast_slice(&tile_list)),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
 
             gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
-            self.src_field.clear(gl);
-            gl.enable(glow::BLEND);
-            gl.blend_equation(glow::FUNC_ADD);
-            gl.blend_func(glow::ONE, glow::ONE);
-            gl.use_program(Some(self.splat_program));
-            gl.bind_vertex_array(Some(self.vao));
-            bind_tex(gl, 0, Some(self.src_data_tex));
-            for (kind, base, count) in [
-                (0, 0, self.land_src_count),
-                (1, SEA_SRC_BASE, self.sea_src_count),
-            ] {
-                if count == 0 {
-                    continue;
+
+            if self.land_src_count == 0 && self.sea_src_count == 0 {
+                self.src_field.clear(gl);
+            } else {
+                self.src_field.bind_draw(gl);
+                gl.use_program(Some(self.src_bake_program));
+                gl.bind_vertex_array(Some(self.vao));
+                bind_tex(gl, 0, Some(self.src_data_tex));
+                bind_tex(gl, 1, Some(self.tile_header_tex));
+                bind_tex(gl, 2, Some(self.tile_list_tex));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                for u in 0..3 {
+                    bind_tex(gl, u, None);
                 }
-                set_i32(gl, self.splat_program, "u_kind", kind);
-                set_i32(gl, self.splat_program, "u_base", base);
-                // 3 instances per source: copies shifted by -1, 0, +1 in u for wrap.
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (count * 3) as i32);
             }
-            bind_tex(gl, 0, None);
             saved.restore(gl);
         }
     }
@@ -886,6 +1254,13 @@ impl GpuFieldSim {
         if substeps == 0 {
             return;
         }
+        let mut polity_params = [0.0f32; MAX_POLITIES * 4];
+        for i in 0..MAX_POLITIES {
+            polity_params[i * 4] = params.polity_land_diff[i];
+            polity_params[i * 4 + 1] = params.polity_land_decay[i];
+            polity_params[i * 4 + 2] = params.polity_sea_scale[i];
+            polity_params[i * 4 + 3] = params.polity_sea_decay[i];
+        }
         unsafe {
             let saved = SavedGlState::capture(gl);
             gl.disable(glow::SCISSOR_TEST);
@@ -897,23 +1272,18 @@ impl GpuFieldSim {
             gl.use_program(Some(p));
             gl.bind_vertex_array(Some(self.vao));
             set_f32(gl, p, "u_dt", params.dt);
-            set_vec4(gl, p, "u_land_diffA", params.polity_land_diff[0..4].try_into().unwrap());
-            set_vec4(gl, p, "u_land_diffB", params.polity_land_diff[4..8].try_into().unwrap());
+            if let Some(loc) = gl.get_uniform_location(p, "u_polity_params") {
+                gl.uniform_4_f32_slice(Some(&loc), &polity_params);
+            }
             set_f32(gl, p, "u_barrier", params.mountain_barrier_m.max(1.0));
             set_f32(gl, p, "u_river_boost", params.river_boost);
             set_f32(gl, p, "u_river_advect", params.river_advect);
             set_f32(gl, p, "u_coastal_spill", params.coastal_spill);
             set_f32(gl, p, "u_shelf_decay", params.shelf_land_decay);
-            set_vec4(gl, p, "u_land_decayA", params.polity_land_decay[0..4].try_into().unwrap());
-            set_vec4(gl, p, "u_land_decayB", params.polity_land_decay[4..8].try_into().unwrap());
             set_f32(gl, p, "u_compete", params.compete);
             set_f32(gl, p, "u_sea_coast_diff", params.sea_coastal_diff);
             set_f32(gl, p, "u_sea_ocean_diff", params.sea_ocean_diff);
             set_f32(gl, p, "u_sea_ice_diff", params.sea_ice_diff);
-            set_vec4(gl, p, "u_sea_scaleA", params.polity_sea_scale[0..4].try_into().unwrap());
-            set_vec4(gl, p, "u_sea_scaleB", params.polity_sea_scale[4..8].try_into().unwrap());
-            set_vec4(gl, p, "u_sea_decayA", params.polity_sea_decay[0..4].try_into().unwrap());
-            set_vec4(gl, p, "u_sea_decayB", params.polity_sea_decay[4..8].try_into().unwrap());
             set_f32(gl, p, "u_sea_compete", params.sea_compete);
             set_f32(gl, p, "u_src_target", params.source_target.min(FIELD_MAX));
             set_i32(gl, p, "u_suez_open", params.suez_open as i32);
@@ -944,12 +1314,8 @@ impl GpuFieldSim {
         }
     }
 
-    /// Restore both ping-pong states from a saved [`FieldSnapshot`] (typically
-    /// the 240x120 readback stored in a `.field` sidecar): the snapshot is
-    /// uploaded into temporary `GL_LINEAR` textures and drawn, bilinearly
-    /// upsampled and masked to land / navigable water, into both 1440x720
-    /// fp32 targets. Follow with a short [`GpuFieldSim::seed_burst`] settle so
-    /// the terrain-shaped edges re-sharpen (the snapshot is max-pooled).
+    /// Restore both ping-pong states from a saved [`FieldSnapshot`] via manual
+    /// sparse 2x2 bilinear upsampling masked to land / navigable water.
     pub fn seed_from_snapshot(&mut self, gl: &glow::Context, snap: &FieldSnapshot) -> Result<(), String> {
         let n = snap.width * snap.height;
         if n == 0 || snap.land.len() != n || snap.sea.len() != n {
@@ -964,16 +1330,22 @@ impl GpuFieldSim {
         let planes = snap.attachment_bytes();
         unsafe {
             let saved = SavedGlState::capture(gl);
+            let specs = [
+                (glow::RGBA8UI, glow::RGBA_INTEGER),
+                (glow::RGBA8, glow::RGBA),
+                (glow::RGBA8UI, glow::RGBA_INTEGER),
+                (glow::RGBA8, glow::RGBA),
+            ];
             let mut tex = Vec::with_capacity(4);
-            for plane in &planes {
+            for (plane, &(internal, format)) in planes.iter().zip(&specs) {
                 match create_texture(
                     gl,
                     snap.width,
                     snap.height,
-                    glow::RGBA8,
-                    glow::RGBA,
+                    internal,
+                    format,
                     glow::UNSIGNED_BYTE,
-                    glow::LINEAR,
+                    glow::NEAREST,
                     Some(plane),
                 ) {
                     Ok(t) => tex.push(t),
@@ -1024,7 +1396,6 @@ impl GpuFieldSim {
     }
 
     /// Downsample the current fields to 240x120 and read them back to `out`.
-    /// Synchronous (`glReadPixels` stalls on the GPU queue): call at a few Hz.
     pub fn readback_snapshot(&mut self, gl: &glow::Context, out: &mut FieldSnapshot) {
         unsafe {
             let saved = SavedGlState::capture(gl);
@@ -1049,11 +1420,22 @@ impl GpuFieldSim {
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
             out.width = SNAP_W;
             out.height = SNAP_H;
-            out.land.resize(SNAP_W * SNAP_H, [0.0; MAX_POLITIES]);
-            out.sea.resize(SNAP_W * SNAP_H, [0.0; MAX_POLITIES]);
+            out.land.resize(SNAP_W * SNAP_H, FieldCell::EMPTY);
+            out.sea.resize(SNAP_W * SNAP_H, FieldCell::EMPTY);
             let scale = FIELD_MAX / 255.0;
-            for (att, &attachment) in DRAW_BUFFERS.iter().enumerate() {
-                gl.read_buffer(attachment);
+
+            for (kind, (id_att, val_att)) in [(0usize, (DRAW_BUFFERS[0], DRAW_BUFFERS[1])), (1, (DRAW_BUFFERS[2], DRAW_BUFFERS[3]))] {
+                gl.read_buffer(id_att);
+                gl.read_pixels(
+                    0,
+                    0,
+                    SNAP_W as i32,
+                    SNAP_H as i32,
+                    glow::RGBA_INTEGER,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut self.readback_ids_buf),
+                );
+                gl.read_buffer(val_att);
                 gl.read_pixels(
                     0,
                     0,
@@ -1061,14 +1443,26 @@ impl GpuFieldSim {
                     SNAP_H as i32,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelPackData::Slice(&mut self.readback_buf),
+                    glow::PixelPackData::Slice(&mut self.readback_vals_buf),
                 );
-                let dst = if att < 2 { &mut out.land } else { &mut out.sea };
-                let off = (att % 2) * 4;
-                for (px, rgba) in dst.iter_mut().zip(self.readback_buf.chunks_exact(4)) {
-                    for c in 0..4 {
-                        px[off + c] = rgba[c] as f32 * scale;
+                let dst = if kind == 0 { &mut out.land } else { &mut out.sea };
+                for ((px, ids), vals) in dst
+                    .iter_mut()
+                    .zip(self.readback_ids_buf.chunks_exact(4))
+                    .zip(self.readback_vals_buf.chunks_exact(4))
+                {
+                    let mut c = FieldCell::EMPTY;
+                    for k in 0..TOP_K {
+                        let id = ids[k];
+                        let v = vals[k] as f32 * scale;
+                        if (id as usize) < MAX_POLITIES && v > 0.0 {
+                            c.ids[k] = id;
+                            c.vals[k] = v;
+                        } else {
+                            break;
+                        }
                     }
+                    *px = c;
                 }
             }
             out.sim_days = self.sim_days;
@@ -1076,20 +1470,28 @@ impl GpuFieldSim {
         }
     }
 
-    /// Exact fp32 `(land, sea)` field values of raster pixel `(x, y)` (row 0 =
-    /// north). Four 1-texel reads: cheap, but they sync the GPU queue, so call
-    /// at a few Hz (debug inspector), not per substep.
-    pub fn read_pixel(&self, gl: &glow::Context, x: usize, y: usize) -> ([f32; MAX_POLITIES], [f32; MAX_POLITIES]) {
+    /// Exact fp32 top-4 `(land, sea)` field values of raster pixel `(x, y)` (row 0 = north).
+    pub fn read_pixel(&self, gl: &glow::Context, x: usize, y: usize) -> (FieldCell, FieldCell) {
         let (x, y) = (x.min(SIM_W - 1) as i32, y.min(SIM_H - 1) as i32);
-        let mut land = [0.0; MAX_POLITIES];
-        let mut sea = [0.0; MAX_POLITIES];
-        let mut px = [0.0f32; 4];
+        let mut out = [FieldCell::EMPTY; 2];
         unsafe {
             let saved = SavedGlState::capture(gl);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fields[self.cur].fbo));
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            for (att, &attachment) in DRAW_BUFFERS.iter().enumerate() {
-                gl.read_buffer(attachment);
+            for (kind, (id_att, val_att)) in [(0usize, (DRAW_BUFFERS[0], DRAW_BUFFERS[1])), (1, (DRAW_BUFFERS[2], DRAW_BUFFERS[3]))] {
+                let mut ids = [EMPTY_POLITY; 4];
+                let mut vals = [0.0f32; 4];
+                gl.read_buffer(id_att);
+                gl.read_pixels(
+                    x,
+                    y,
+                    1,
+                    1,
+                    glow::RGBA_INTEGER,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut ids),
+                );
+                gl.read_buffer(val_att);
                 gl.read_pixels(
                     x,
                     y,
@@ -1097,15 +1499,13 @@ impl GpuFieldSim {
                     1,
                     glow::RGBA,
                     glow::FLOAT,
-                    glow::PixelPackData::Slice(bytemuck::cast_slice_mut(&mut px)),
+                    glow::PixelPackData::Slice(bytemuck::cast_slice_mut(&mut vals)),
                 );
-                let dst = if att < 2 { &mut land } else { &mut sea };
-                let off = (att % 2) * 4;
-                dst[off..off + 4].copy_from_slice(&px);
+                out[kind] = FieldCell::from_raw(ids, vals);
             }
             saved.restore(gl);
         }
-        (land, sea)
+        (out[0], out[1])
     }
 
     /// Read the current fields back at full 1440x720 resolution (slow: for
@@ -1115,17 +1515,28 @@ impl GpuFieldSim {
         let mut out = FieldSnapshot {
             width: SIM_W,
             height: SIM_H,
-            land: vec![[0.0; MAX_POLITIES]; n],
-            sea: vec![[0.0; MAX_POLITIES]; n],
+            land: vec![FieldCell::EMPTY; n],
+            sea: vec![FieldCell::EMPTY; n],
             sim_days: self.sim_days,
         };
-        let mut buf = vec![0.0f32; n * 4];
+        let mut id_buf = vec![0u8; n * 4];
+        let mut val_buf = vec![0.0f32; n * 4];
         unsafe {
             let saved = SavedGlState::capture(gl);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fields[self.cur].fbo));
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            for (att, &attachment) in DRAW_BUFFERS.iter().enumerate() {
-                gl.read_buffer(attachment);
+            for (kind, (id_att, val_att)) in [(0usize, (DRAW_BUFFERS[0], DRAW_BUFFERS[1])), (1, (DRAW_BUFFERS[2], DRAW_BUFFERS[3]))] {
+                gl.read_buffer(id_att);
+                gl.read_pixels(
+                    0,
+                    0,
+                    SIM_W as i32,
+                    SIM_H as i32,
+                    glow::RGBA_INTEGER,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(&mut id_buf),
+                );
+                gl.read_buffer(val_att);
                 gl.read_pixels(
                     0,
                     0,
@@ -1133,12 +1544,18 @@ impl GpuFieldSim {
                     SIM_H as i32,
                     glow::RGBA,
                     glow::FLOAT,
-                    glow::PixelPackData::Slice(bytemuck::cast_slice_mut(&mut buf)),
+                    glow::PixelPackData::Slice(bytemuck::cast_slice_mut(&mut val_buf)),
                 );
-                let dst = if att < 2 { &mut out.land } else { &mut out.sea };
-                let off = (att % 2) * 4;
-                for (px, rgba) in dst.iter_mut().zip(buf.chunks_exact(4)) {
-                    px[off..off + 4].copy_from_slice(rgba);
+                let dst = if kind == 0 { &mut out.land } else { &mut out.sea };
+                for ((px, ids), vals) in dst
+                    .iter_mut()
+                    .zip(id_buf.chunks_exact(4))
+                    .zip(val_buf.chunks_exact(4))
+                {
+                    *px = FieldCell::from_raw(
+                        [ids[0], ids[1], ids[2], ids[3]],
+                        [vals[0], vals[1], vals[2], vals[3]],
+                    );
                 }
             }
             saved.restore(gl);
@@ -1159,135 +1576,149 @@ void main() {
 }
 "#;
 
-/// Instanced source splat: one quad per (source, u-shift) covering the 3-sigma
-/// footprint in uv space; FB row 0 == v 0 == north.
-const SPLAT_VERT_SHADER: &str = r#"#version 330 core
-uniform sampler2D u_src;   // (2*MAX_SOURCES)x2: row0 (dir.xyz, radius), row1 (strength, polity, 0, 0)
-uniform int u_base;
+/// Single-pass tile-binned Gaussian source baker into sparse top-4 MRT.
+const SRC_BAKE_FRAG_SHADER: &str = r#"#version 330 core
+uniform sampler2D u_src_data;      // MAX_SOURCES x 4: rows 0..1 land, rows 2..3 sea
+uniform usampler2D u_tile_header;  // 90 x 45 RGBA32UI: (land_start, land_count, sea_start, sea_count)
+uniform usampler2D u_tile_list;    // 1024 x 64 R16UI: flat source indices
 
-flat out vec4 v_src;
-flat out vec4 v_meta;
-out vec2 v_uv;
+layout(location = 0) out uvec4 o_land_ids;
+layout(location = 1) out vec4  o_land_vals;
+layout(location = 2) out uvec4 o_sea_ids;
+layout(location = 3) out vec4  o_sea_vals;
 
 const float PI = 3.14159265358979;
 const float TAU = 6.28318530717959;
+const uint EMPTY_ID = 255u;
+const int TILE_LIST_W = 1024;
+const int ACC_MAX = 8;
 
-void main() {
-    int si = gl_InstanceID / 3;
-    int shift = gl_InstanceID - si * 3 - 1;
-    vec4 s = texelFetch(u_src, ivec2(u_base + si, 0), 0);
-    vec4 m = texelFetch(u_src, ivec2(u_base + si, 1), 0);
-    v_src = s;
-    v_meta = m;
-
-    vec3 d = normalize(s.xyz);
-    float lat = asin(clamp(d.y, -1.0, 1.0));
-    float lon = atan(d.x, d.z);
-    float cu = (lon + PI) / TAU;
-    float cv = (0.5 * PI - lat) / PI;
-    float reach = 3.0 * s.w;                 // exp(-9) ~ 1e-4 at the quad edge
-    float ev = reach / PI;
-    float lat_hi = min(abs(lat) + reach, 0.5 * PI);
-    float eu = reach / (TAU * max(cos(lat_hi), 1e-3));
-
-    vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1)) * 2.0 - 1.0;
-    vec2 uv;
-    if (lat_hi > 1.45 || eu > 0.49) {
-        // Polar cap / huge source: one full-longitude band, drawn once.
-        if (shift != 0) {
-            gl_Position = vec4(-4.0, -4.0, 0.0, 1.0);
-            v_uv = vec2(0.0);
-            return;
-        }
-        uv = vec2(corner.x * 0.5 + 0.5, cv + corner.y * ev);
-    } else {
-        uv = vec2(cu + float(shift) + corner.x * eu, cv + corner.y * ev);
+void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
+    if (v <= 1e-5 || id >= EMPTY_ID) return;
+    if (v > vals.x) {
+        ids = uvec4(id, ids.xyz);
+        vals = vec4(v, vals.xyz);
+    } else if (v > vals.y) {
+        ids = uvec4(ids.x, id, ids.yz);
+        vals = vec4(vals.x, v, vals.yz);
+    } else if (v > vals.z) {
+        ids = uvec4(ids.xy, id, ids.z);
+        vals = vec4(vals.xy, v, vals.z);
+    } else if (v > vals.w) {
+        ids.w = id;
+        vals.w = v;
     }
-    v_uv = uv;
-    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
 }
-"#;
 
-const SPLAT_FRAG_SHADER: &str = r#"#version 330 core
-flat in vec4 v_src;
-flat in vec4 v_meta;
-in vec2 v_uv;
-uniform int u_kind;   // 0 land, 1 sea
+void eval_kind(vec3 p, uint start, uint count, int row_base, out uvec4 out_ids, out vec4 out_vals) {
+    out_ids = uvec4(EMPTY_ID);
+    out_vals = vec4(0.0);
+    if (count == 0u) return;
 
-layout(location = 0) out vec4 o_l03;
-layout(location = 1) out vec4 o_l47;
-layout(location = 2) out vec4 o_s03;
-layout(location = 3) out vec4 o_s47;
+    uint aid[ACC_MAX];
+    float aval[ACC_MAX];
+    int an = 0;
 
-const float PI = 3.14159265358979;
-const float TAU = 6.28318530717959;
+    for (uint i = 0u; i < count; ++i) {
+        uint idx_pos = start + i;
+        int lx = int(idx_pos & 1023u);
+        int ly = int(idx_pos >> 10u);
+        int si = int(texelFetch(u_tile_list, ivec2(lx, ly), 0).r);
+        vec4 s = texelFetch(u_src_data, ivec2(si, row_base), 0);
+        vec4 m = texelFetch(u_src_data, ivec2(si, row_base + 1), 0);
+        vec3 dd = p - normalize(s.xyz);
+        float r = max(s.w, 1e-5);
+        float g = exp(-dot(dd, dd) / (r * r)) * m.x;
+        if (g < 1e-5) continue;
+
+        uint pol = uint(m.y + 0.5);
+        int found = -1;
+        for (int k = 0; k < an; ++k) {
+            if (aid[k] == pol) { found = k; break; }
+        }
+        if (found >= 0) {
+            aval[found] += g;
+        } else if (an < ACC_MAX) {
+            aid[an] = pol;
+            aval[an] = g;
+            an += 1;
+        } else {
+            int min_k = 0;
+            for (int k = 1; k < ACC_MAX; ++k) {
+                if (aval[k] < aval[min_k]) min_k = k;
+            }
+            if (g > aval[min_k]) {
+                aid[min_k] = pol;
+                aval[min_k] = g;
+            }
+        }
+    }
+    for (int k = 0; k < an; ++k) {
+        top4_insert(out_ids, out_vals, aid[k], aval[k]);
+    }
+}
 
 void main() {
-    float lat = 0.5 * PI - v_uv.y * PI;
-    float lon = v_uv.x * TAU - PI;            // unwrapped u is fine: sin/cos are periodic
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    uvec4 hdr = texelFetch(u_tile_header, c >> 4, 0);
+    if (hdr.y == 0u && hdr.w == 0u) {
+        o_land_ids = uvec4(EMPTY_ID);
+        o_land_vals = vec4(0.0);
+        o_sea_ids = uvec4(EMPTY_ID);
+        o_sea_vals = vec4(0.0);
+        return;
+    }
+    vec2 uv = gl_FragCoord.xy / vec2(1440.0, 720.0);
+    float lat = 0.5 * PI - uv.y * PI;
+    float lon = uv.x * TAU - PI;
     vec3 p = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
-    vec3 dd = p - normalize(v_src.xyz);       // chord: exact, no polar/antimeridian distortion
-    float r = max(v_src.w, 1e-5);
-    float g = exp(-dot(dd, dd) / (r * r)) * v_meta.x;
-    if (g < 1e-5) discard;
 
-    int pol = int(v_meta.y + 0.5);
-    vec4 a = vec4(0.0);
-    vec4 b = vec4(0.0);
-    if (pol < 4) a[pol] = g; else b[pol - 4] = g;
-    vec4 z = vec4(0.0);
-    if (u_kind == 0) { o_l03 = a; o_l47 = b; o_s03 = z; o_s47 = z; }
-    else             { o_l03 = z; o_l47 = z; o_s03 = a; o_s47 = b; }
+    eval_kind(p, hdr.x, hdr.y, 0, o_land_ids, o_land_vals);
+    eval_kind(p, hdr.z, hdr.w, 2, o_sea_ids, o_sea_vals);
 }
 "#;
 
-/// The influence PDE. One invocation per 0.25 deg pixel.
+/// Sparse top-4 influence PDE. One invocation per 0.25 deg pixel.
 const SIM_FRAG_SHADER: &str = r#"#version 330 core
-uniform sampler2D u_terrain;   // R elev/6000, G arability, B land_cond, A ruggedness
-uniform sampler2D u_meta;      // R water_class, G river_rank, BA flow (+127)/255 (NEAREST)
-uniform sampler2D u_land03;
-uniform sampler2D u_land47;
-uniform sampler2D u_sea03;
-uniform sampler2D u_sea47;
-uniform sampler2D u_srcL03;
-uniform sampler2D u_srcL47;
-uniform sampler2D u_srcS03;
-uniform sampler2D u_srcS47;
-uniform sampler2D u_infra;     // R road/rail conductance weight (0..1)
+uniform sampler2D u_terrain;        // R elev/6000, G arability, B land_cond, A ruggedness
+uniform sampler2D u_meta;           // R water_class, G river_rank, BA flow (+127)/255 (NEAREST)
+uniform usampler2D u_land_ids;
+uniform sampler2D u_land_vals;
+uniform usampler2D u_sea_ids;
+uniform sampler2D u_sea_vals;
+uniform usampler2D u_src_land_ids;
+uniform sampler2D u_src_land_vals;
+uniform usampler2D u_src_sea_ids;
+uniform sampler2D u_src_sea_vals;
+uniform sampler2D u_infra;          // R road/rail conductance weight (0..1)
 
 uniform float u_dt;
-uniform vec4 u_land_diffA;
-uniform vec4 u_land_diffB;
+// Per-polity (land_diff, land_decay, sea_scale, sea_decay) for up to 64 polities.
+uniform vec4 u_polity_params[64];
 uniform float u_barrier;
 uniform float u_river_boost;
 uniform float u_river_advect;
 uniform float u_coastal_spill;
 uniform float u_shelf_decay;
-uniform vec4 u_land_decayA;
-uniform vec4 u_land_decayB;
 uniform float u_compete;
 uniform float u_sea_coast_diff;
 uniform float u_sea_ocean_diff;
 uniform float u_sea_ice_diff;
-uniform vec4 u_sea_scaleA;
-uniform vec4 u_sea_scaleB;
-uniform vec4 u_sea_decayA;
-uniform vec4 u_sea_decayB;
 uniform float u_sea_compete;
 uniform float u_src_target;
 uniform int u_suez_open;
 uniform int u_panama_open;
 
-layout(location = 0) out vec4 o_land03;
-layout(location = 1) out vec4 o_land47;
-layout(location = 2) out vec4 o_sea03;
-layout(location = 3) out vec4 o_sea47;
+layout(location = 0) out uvec4 o_land_ids;
+layout(location = 1) out vec4  o_land_vals;
+layout(location = 2) out uvec4 o_sea_ids;
+layout(location = 3) out vec4  o_sea_vals;
 
 const float PI = 3.14159265358979;
 const float FIELD_MAX = 1.5;
+const uint EMPTY_ID = 255u;
+const int CAND_MAX = 8;
 
-// Effective classes (era-resolved): 0 land (incl. closed canal), 1 lake,
-// 2 shelf/strait, 3 open ocean, 4 sea ice, 5 open canal.
 struct Px {
     int cls;
     float elev;
@@ -1297,6 +1728,15 @@ struct Px {
     vec2 flow;
     float road;
 };
+
+int fetch_cls(ivec2 c) {
+    int wc = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
+    if (wc == 5 || wc == 6) {
+        bool open_ = (wc == 5) ? (u_suez_open != 0) : (u_panama_open != 0);
+        return open_ ? 5 : 0;
+    }
+    return wc;
+}
 
 Px fetch_px(ivec2 c) {
     vec4 t = texelFetch(u_terrain, c, 0);
@@ -1315,7 +1755,6 @@ Px fetch_px(ivec2 c) {
         if (open_) {
             p.cls = 5;
         } else {
-            // A closed canal is an isthmus: ordinary passable lowland.
             p.cls = 0;
             p.cond = 0.55;
             p.arab = 0.25;
@@ -1326,31 +1765,23 @@ Px fetch_px(ivec2 c) {
 }
 
 bool land_like(int cls) { return cls == 0; }
-// 1 on desert / tundra, 0 on farmland.
 float barren(float arab) { return 1.0 - smoothstep(0.02, 0.35, arab); }
 bool shelf_like(int cls) { return cls == 2 || cls == 5; }
 
-// Land-influence conductance from centre c to neighbour n (offset `off` in px,
-// +x east, +y south).
 float land_k(Px c, Px n, vec2 off) {
     if (land_like(c.cls) && land_like(n.cls)) {
         float step_m = abs(n.elev - c.elev);
         float k = min(c.cond, n.cond) * exp(-max(step_m - 140.0, 0.0) / u_barrier);
-        // Only real arteries (rank >~ 0.45) act as highways; gorges still slow them.
         float rc = smoothstep(0.42, 0.95, c.rank);
         float rn = smoothstep(0.42, 0.95, n.rank);
-        // A river oasis leaks little authority into the barren land beside it
-        // (the Nile is a corridor, not a lamp in the Sahara).
         k *= 1.0 - 0.7 * abs(rc - rn) * barren(min(c.arab, n.arab));
         float rw = min(rc, rn);
         if (rw > 0.0) {
             float gorge = exp(-max(step_m - 140.0, 0.0) / (2.0 * u_barrier));
             k += u_river_boost * rw * gorge;
-            // Upstream neighbour whose current points at us pours in faster.
             float along = dot(normalize(-off), n.flow);
             k += u_river_advect * smoothstep(0.42, 0.95, n.rank) * max(along, 0.0) * gorge;
         }
-        // Built stone highways and railways carve high-conductance corridors across plains and passes.
         float road_w = min(c.road, n.road);
         if (road_w > 0.05) {
             float pass = exp(-max(step_m - 140.0, 0.0) / (u_barrier * (1.0 + 1.8 * road_w)));
@@ -1365,181 +1796,447 @@ float land_k(Px c, Px n, vec2 off) {
         float nc = land_like(n.cls) ? n.cond : 1.0;
         return u_coastal_spill * min(cc, nc);
     }
-    return 0.0;   // ocean, lakes, ice: hard wall for land influence
+    return 0.0;
 }
 
 float sea_d(int cls) {
     if (cls == 2 || cls == 5) return u_sea_coast_diff;
     if (cls == 3) return u_sea_ocean_diff;
     if (cls == 4) return u_sea_ice_diff;
-    if (cls == 1) return 0.6 * u_sea_coast_diff;   // lakes: local flotillas
+    if (cls == 1) return 0.6 * u_sea_coast_diff;
     return 0.0;
+}
+
+void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
+    if (v <= 1e-6 || id >= EMPTY_ID) return;
+    if (v > vals.x) {
+        ids = uvec4(id, ids.xyz);
+        vals = vec4(v, vals.xyz);
+    } else if (v > vals.y) {
+        ids = uvec4(ids.x, id, ids.yz);
+        vals = vec4(vals.x, v, vals.yz);
+    } else if (v > vals.z) {
+        ids = uvec4(ids.xy, id, ids.z);
+        vals = vec4(vals.xy, v, vals.z);
+    } else if (v > vals.w) {
+        ids.w = id;
+        vals.w = v;
+    }
+}
+
+int find_or_add(
+    inout uint cid[CAND_MAX],
+    inout float ccur[CAND_MAX],
+    inout float cnb[CAND_MAX],
+    inout float csrc[CAND_MAX],
+    inout int cn,
+    uint id,
+    float score
+) {
+    for (int k = 0; k < cn; ++k) {
+        if (cid[k] == id) return k;
+    }
+    if (cn < CAND_MAX) {
+        int idx = cn;
+        cid[idx] = id;
+        ccur[idx] = 0.0;
+        cnb[idx] = 0.0;
+        csrc[idx] = 0.0;
+        cn += 1;
+        return idx;
+    }
+    int min_k = 0;
+    float min_s = ccur[0] + cnb[0] + csrc[0];
+    for (int k = 1; k < CAND_MAX; ++k) {
+        float s = ccur[k] + cnb[k] + csrc[k];
+        if (s < min_s) { min_s = s; min_k = k; }
+    }
+    if (score > min_s) {
+        cid[min_k] = id;
+        ccur[min_k] = 0.0;
+        cnb[min_k] = 0.0;
+        csrc[min_k] = 0.0;
+        return min_k;
+    }
+    return -1;
+}
+
+ivec2 nb_off(int i) {
+    if (i == 0) return ivec2( 1,  0);
+    if (i == 1) return ivec2(-1,  0);
+    if (i == 2) return ivec2( 0,  1);
+    if (i == 3) return ivec2( 0, -1);
+    if (i == 4) return ivec2( 1,  1);
+    if (i == 5) return ivec2(-1,  1);
+    if (i == 6) return ivec2( 1, -1);
+    return ivec2(-1, -1);
 }
 
 void main() {
     ivec2 size = textureSize(u_meta, 0);
     ivec2 c = ivec2(gl_FragCoord.xy);
-    Px C = fetch_px(c);
+    int cls_c = fetch_cls(c);
 
-    vec4 LA = texelFetch(u_land03, c, 0);
-    vec4 LB = texelFetch(u_land47, c, 0);
-    vec4 SA = texelFetch(u_sea03, c, 0);
-    vec4 SB = texelFetch(u_sea47, c, 0);
+    bool is_land = land_like(cls_c);
+    bool is_shelf = shelf_like(cls_c);
+    bool do_land = is_land || is_shelf;
+    float sea_c = sea_d(cls_c);
+    bool do_sea = sea_c > 0.0;
 
-    // Spherical metric: E-W pixel spacing shrinks with cos(lat).
     float lat = 0.5 * PI - (float(c.y) + 0.5) / float(size.y) * PI;
     float cl = max(cos(lat), 0.35);
     float w_ew = 1.0 / (cl * cl);
     float w_ns = 1.0;
-    float w_dg = 1.41421356 / (cl * cl + 1.0);   // 0.7071 at the equator
+    float w_dg = 1.41421356 / (cl * cl + 1.0);
 
-    float sea_c = sea_d(C.cls);
+    // Shared candidate buffers (reused sequentially by land then sea to keep register pressure low).
+    uint  cid[CAND_MAX];
+    float ccur[CAND_MAX];
+    float cnb[CAND_MAX];
+    float csrc[CAND_MAX];
 
-    // Weighted neighbour sums (sum_j k_j * L_j) and total conductance.
-    vec4 nbLA = vec4(0.0), nbLB = vec4(0.0), nbSA = vec4(0.0), nbSB = vec4(0.0);
-    float sum_l = 0.0, sum_s = 0.0;
-
-    for (int i = 0; i < 8; ++i) {
-        ivec2 o;
-        float wg;
-        if (i == 0)      { o = ivec2( 1,  0); wg = w_ew; }
-        else if (i == 1) { o = ivec2(-1,  0); wg = w_ew; }
-        else if (i == 2) { o = ivec2( 0,  1); wg = w_ns; }
-        else if (i == 3) { o = ivec2( 0, -1); wg = w_ns; }
-        else if (i == 4) { o = ivec2( 1,  1); wg = w_dg; }
-        else if (i == 5) { o = ivec2(-1,  1); wg = w_dg; }
-        else if (i == 6) { o = ivec2( 1, -1); wg = w_dg; }
-        else             { o = ivec2(-1, -1); wg = w_dg; }
-
-        int ny = c.y + o.y;
-        if (ny < 0 || ny >= size.y) continue;           // pole: no-flux
-        ivec2 q = ivec2((c.x + o.x + size.x) % size.x, ny);
-        Px N = fetch_px(q);
-
-        float kl = wg * land_k(C, N, vec2(o));
-        if (kl > 0.0) {
-            nbLA += kl * texelFetch(u_land03, q, 0);
-            nbLB += kl * texelFetch(u_land47, q, 0);
-            sum_l += kl;
+    // ---- Land sparse top-4 update ----
+    uvec4 out_l_ids = uvec4(EMPTY_ID);
+    vec4  out_l_vals = vec4(0.0);
+    if (do_land) {
+        vec4 cur_vals = texelFetch(u_land_vals, c, 0);
+        vec4 s_vals = is_land ? texelFetch(u_src_land_vals, c, 0) : vec4(0.0);
+        bool active_l = (cur_vals.x > 0.0) || (s_vals.x > 0.0);
+        if (!active_l) {
+            for (int i = 0; i < 8; ++i) {
+                ivec2 o = nb_off(i);
+                int ny = c.y + o.y;
+                if (ny < 0 || ny >= size.y) continue;
+                ivec2 q = ivec2((c.x + o.x + size.x) % size.x, ny);
+                if (texelFetch(u_land_vals, q, 0).x > 0.0) { active_l = true; break; }
+            }
         }
-        float ks = (sea_c > 0.0) ? wg * sqrt(sea_c * sea_d(N.cls)) : 0.0;
-        if (ks > 0.0) {
-            nbSA += ks * texelFetch(u_sea03, q, 0);
-            nbSB += ks * texelFetch(u_sea47, q, 0);
-            sum_s += ks;
+        if (active_l) {
+            Px C = fetch_px(c);
+            int cn = 0;
+            if (cur_vals.x > 0.0) {
+                uvec4 cur_ids = texelFetch(u_land_ids, c, 0);
+                for (int s = 0; s < 4; ++s) {
+                    float v = cur_vals[s];
+                    uint id = cur_ids[s];
+                    if (v <= 0.0 || id >= EMPTY_ID) break;
+                    int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, v);
+                    if (idx >= 0) ccur[idx] += v;
+                }
+            }
+            if (s_vals.x > 0.0) {
+                uvec4 s_ids = texelFetch(u_src_land_ids, c, 0);
+                for (int s = 0; s < 4; ++s) {
+                    float v = s_vals[s];
+                    uint id = s_ids[s];
+                    if (v <= 0.0 || id >= EMPTY_ID) break;
+                    int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, v);
+                    if (idx >= 0) csrc[idx] += v;
+                }
+            }
+
+            float sum_l = 0.0;
+            for (int i = 0; i < 8; ++i) {
+                ivec2 o = nb_off(i);
+                int ny = c.y + o.y;
+                if (ny < 0 || ny >= size.y) continue;
+                ivec2 q = ivec2((c.x + o.x + size.x) % size.x, ny);
+                float wg = (i < 2) ? w_ew : ((i < 4) ? w_ns : w_dg);
+                Px N = fetch_px(q);
+                float kl = wg * land_k(C, N, vec2(o));
+                if (kl <= 0.0) continue;
+                sum_l += kl;
+                vec4 nv = texelFetch(u_land_vals, q, 0);
+                if (nv.x <= 0.0) continue;
+                uvec4 ni = texelFetch(u_land_ids, q, 0);
+                for (int s = 0; s < 4; ++s) {
+                    float v = nv[s];
+                    uint id = ni[s];
+                    if (v <= 0.0 || id >= EMPTY_ID) break;
+                    float contrib = kl * v;
+                    int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, contrib);
+                    if (idx >= 0) cnb[idx] += contrib;
+                }
+            }
+
+            if (cn > 0) {
+                float total = 0.0;
+                for (int k = 0; k < cn; ++k) total += ccur[k];
+                float decay_fac = 1.0;
+                if (is_land) {
+                    decay_fac = (0.45 + 2.4 * barren(C.arab)) * (1.45 - 0.6 * C.cond);
+                    decay_fac *= 1.0 - 0.6 * smoothstep(0.42, 0.95, C.rank);
+                    decay_fac *= 1.0 - 0.35 * C.road;
+                }
+                for (int k = 0; k < cn; ++k) {
+                    uint id = cid[k];
+                    vec4 pp = u_polity_params[min(id, 63u)];
+                    float diff = pp.x;
+                    float dec = is_land ? (pp.y * decay_fac) : u_shelf_decay;
+                    float cur = ccur[k];
+                    float src = csrc[k];
+                    float den = 1.0 + u_dt * (diff * sum_l + src + dec + u_compete * (total - cur));
+                    float next_v = clamp((cur + u_dt * (diff * cnb[k] + src * u_src_target)) / den, 0.0, FIELD_MAX);
+                    top4_insert(out_l_ids, out_l_vals, id, next_v);
+                }
+            }
         }
     }
 
-    // ---- Land: diffusion + sources + decay + rivals, one semi-implicit update. ----
-    bool is_land = land_like(C.cls);
-    bool is_shelf = shelf_like(C.cls);
-    if (is_land || is_shelf) {
-        vec4 srcA = vec4(0.0), srcB = vec4(0.0);
-        vec4 decA, decB;
-        if (is_land) {
-            srcA = texelFetch(u_srcL03, c, 0);
-            srcB = texelFetch(u_srcL47, c, 0);
-            // Barren, rough ground cannot sustain authority; fertile plains,
-            // great rivers and built highways/railways can.
-            float decay_fac = (0.45 + 2.4 * barren(C.arab)) * (1.45 - 0.6 * C.cond);
-            decay_fac *= 1.0 - 0.6 * smoothstep(0.42, 0.95, C.rank);
-            decay_fac *= 1.0 - 0.35 * C.road;
-            decA = u_land_decayA * decay_fac;
-            decB = u_land_decayB * decay_fac;
-        } else {
-            decA = vec4(u_shelf_decay);   // fades within 1-3 px offshore
-            decB = vec4(u_shelf_decay);
+    // ---- Sea control sparse top-4 update ----
+    uvec4 out_s_ids = uvec4(EMPTY_ID);
+    vec4  out_s_vals = vec4(0.0);
+    if (do_sea) {
+        vec4 cur_vals = texelFetch(u_sea_vals, c, 0);
+        vec4 s_vals = texelFetch(u_src_sea_vals, c, 0);
+        bool active_s = (cur_vals.x > 0.0) || (s_vals.x > 0.0);
+        if (!active_s) {
+            for (int i = 0; i < 8; ++i) {
+                ivec2 o = nb_off(i);
+                int ny = c.y + o.y;
+                if (ny < 0 || ny >= size.y) continue;
+                ivec2 q = ivec2((c.x + o.x + size.x) % size.x, ny);
+                if (texelFetch(u_sea_vals, q, 0).x > 0.0) { active_s = true; break; }
+            }
         }
-        vec4 dlA = u_land_diffA * sum_l;
-        vec4 dlB = u_land_diffB * sum_l;
-        float total = dot(LA, vec4(1.0)) + dot(LB, vec4(1.0));
-        vec4 denA = 1.0 + u_dt * (dlA + srcA + decA + u_compete * (vec4(total) - LA));
-        vec4 denB = 1.0 + u_dt * (dlB + srcB + decB + u_compete * (vec4(total) - LB));
-        LA = (LA + u_dt * (u_land_diffA * nbLA + srcA * u_src_target)) / denA;
-        LB = (LB + u_dt * (u_land_diffB * nbLB + srcB * u_src_target)) / denB;
-        LA = clamp(LA, 0.0, FIELD_MAX);
-        LB = clamp(LB, 0.0, FIELD_MAX);
-    } else {
-        LA = vec4(0.0);
-        LB = vec4(0.0);
+        if (active_s) {
+            int cn = 0;
+            if (cur_vals.x > 0.0) {
+                uvec4 cur_ids = texelFetch(u_sea_ids, c, 0);
+                for (int s = 0; s < 4; ++s) {
+                    float v = cur_vals[s];
+                    uint id = cur_ids[s];
+                    if (v <= 0.0 || id >= EMPTY_ID) break;
+                    int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, v);
+                    if (idx >= 0) ccur[idx] += v;
+                }
+            }
+            if (s_vals.x > 0.0) {
+                uvec4 s_ids = texelFetch(u_src_sea_ids, c, 0);
+                for (int s = 0; s < 4; ++s) {
+                    float v = s_vals[s];
+                    uint id = s_ids[s];
+                    if (v <= 0.0 || id >= EMPTY_ID) break;
+                    int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, v);
+                    if (idx >= 0) csrc[idx] += v;
+                }
+            }
+
+            float sum_s = 0.0;
+            for (int i = 0; i < 8; ++i) {
+                ivec2 o = nb_off(i);
+                int ny = c.y + o.y;
+                if (ny < 0 || ny >= size.y) continue;
+                ivec2 q = ivec2((c.x + o.x + size.x) % size.x, ny);
+                float wg = (i < 2) ? w_ew : ((i < 4) ? w_ns : w_dg);
+                float ks = wg * sqrt(sea_c * sea_d(fetch_cls(q)));
+                if (ks <= 0.0) continue;
+                sum_s += ks;
+                vec4 nv = texelFetch(u_sea_vals, q, 0);
+                if (nv.x <= 0.0) continue;
+                uvec4 ni = texelFetch(u_sea_ids, q, 0);
+                for (int s = 0; s < 4; ++s) {
+                    float v = nv[s];
+                    uint id = ni[s];
+                    if (v <= 0.0 || id >= EMPTY_ID) break;
+                    float contrib = ks * v;
+                    int idx = find_or_add(cid, ccur, cnb, csrc, cn, id, contrib);
+                    if (idx >= 0) cnb[idx] += contrib;
+                }
+            }
+
+            if (cn > 0) {
+                float total = 0.0;
+                for (int k = 0; k < cn; ++k) total += ccur[k];
+                float sea_fac = (cls_c == 3 ? 1.25 : 1.0);
+                for (int k = 0; k < cn; ++k) {
+                    uint id = cid[k];
+                    vec4 pp = u_polity_params[min(id, 63u)];
+                    float scale = pp.z;
+                    float dec = pp.w * sea_fac;
+                    float cur = ccur[k];
+                    float src = csrc[k];
+                    float den = 1.0 + u_dt * (scale * sum_s + src + dec + u_sea_compete * (total - cur));
+                    float next_v = clamp((cur + u_dt * (scale * cnb[k] + src * u_src_target)) / den, 0.0, FIELD_MAX);
+                    top4_insert(out_s_ids, out_s_vals, id, next_v);
+                }
+            }
+        }
     }
 
-    // ---- Sea control on navigable water. ----
-    if (sea_c > 0.0) {
-        vec4 srcA = texelFetch(u_srcS03, c, 0);
-        vec4 srcB = texelFetch(u_srcS47, c, 0);
-        float sea_fac = (C.cls == 3 ? 1.25 : 1.0);
-        vec4 decA = u_sea_decayA * sea_fac;
-        vec4 decB = u_sea_decayB * sea_fac;
-        vec4 dsA = u_sea_scaleA * sum_s;
-        vec4 dsB = u_sea_scaleB * sum_s;
-        float total = dot(SA, vec4(1.0)) + dot(SB, vec4(1.0));
-        vec4 denA = 1.0 + u_dt * (dsA + srcA + decA + u_sea_compete * (vec4(total) - SA));
-        vec4 denB = 1.0 + u_dt * (dsB + srcB + decB + u_sea_compete * (vec4(total) - SB));
-        SA = clamp((SA + u_dt * (u_sea_scaleA * nbSA + srcA * u_src_target)) / denA, 0.0, FIELD_MAX);
-        SB = clamp((SB + u_dt * (u_sea_scaleB * nbSB + srcB * u_src_target)) / denB, 0.0, FIELD_MAX);
-    } else {
-        SA = vec4(0.0);
-        SB = vec4(0.0);
-    }
-
-    o_land03 = LA;
-    o_land47 = LB;
-    o_sea03 = SA;
-    o_sea47 = SB;
+    o_land_ids = out_l_ids;
+    o_land_vals = out_l_vals;
+    o_sea_ids = out_s_ids;
+    o_sea_vals = out_s_vals;
 }
 "#;
 
-/// 6x6 block -> 1 px. Nine bilinear taps at texel-pair midpoints cover the
-/// block exactly; we keep the per-channel max so coasts and thin corridors
-/// survive the downsample. Output is `value / FIELD_MAX` in RGBA8.
+/// 6x6 block -> 1 px sparse max-pool keyed by `polity_id`. Output values are
+/// `value / FIELD_MAX` in RGBA8 alongside `RGBA8UI` IDs.
 const DOWNSAMPLE_FRAG_SHADER: &str = r#"#version 330 core
-uniform sampler2D u_f0;
-uniform sampler2D u_f1;
-uniform sampler2D u_f2;
-uniform sampler2D u_f3;
+uniform usampler2D u_land_ids;
+uniform sampler2D u_land_vals;
+uniform usampler2D u_sea_ids;
+uniform sampler2D u_sea_vals;
 uniform float u_inv_max;
 
-layout(location = 0) out vec4 o0;
-layout(location = 1) out vec4 o1;
-layout(location = 2) out vec4 o2;
-layout(location = 3) out vec4 o3;
+layout(location = 0) out uvec4 o_land_ids;
+layout(location = 1) out vec4  o_land_vals;
+layout(location = 2) out uvec4 o_sea_ids;
+layout(location = 3) out vec4  o_sea_vals;
 
-void main() {
-    vec2 src = vec2(textureSize(u_f0, 0));
-    vec2 base = floor(gl_FragCoord.xy) * 6.0;
-    vec4 m0 = vec4(0.0), m1 = vec4(0.0), m2 = vec4(0.0), m3 = vec4(0.0);
-    for (int j = 0; j < 3; ++j) {
-        for (int i = 0; i < 3; ++i) {
-            vec2 uv = (base + vec2(1.0 + 2.0 * float(i), 1.0 + 2.0 * float(j))) / src;
-            m0 = max(m0, texture(u_f0, uv));
-            m1 = max(m1, texture(u_f1, uv));
-            m2 = max(m2, texture(u_f2, uv));
-            m3 = max(m3, texture(u_f3, uv));
+const uint EMPTY_ID = 255u;
+const int POOL_MAX = 12;
+
+void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
+    if (v <= 1e-5 || id >= EMPTY_ID) return;
+    if (v > vals.x) {
+        ids = uvec4(id, ids.xyz);
+        vals = vec4(v, vals.xyz);
+    } else if (v > vals.y) {
+        ids = uvec4(ids.x, id, ids.yz);
+        vals = vec4(vals.x, v, vals.yz);
+    } else if (v > vals.z) {
+        ids = uvec4(ids.xy, id, ids.z);
+        vals = vec4(vals.xy, v, vals.z);
+    } else if (v > vals.w) {
+        ids.w = id;
+        vals.w = v;
+    }
+}
+
+void max_pool(ivec2 base, usampler2D id_tex, sampler2D val_tex, out uvec4 out_ids, out vec4 out_vals) {
+    uint pid[POOL_MAX];
+    float pval[POOL_MAX];
+    int pn = 0;
+
+    for (int j = 0; j < 6; ++j) {
+        for (int i = 0; i < 6; ++i) {
+            ivec2 q = base + ivec2(i, j);
+            vec4 vs = texelFetch(val_tex, q, 0);
+            if (vs.x <= 0.0) continue;
+            uvec4 is_ = texelFetch(id_tex, q, 0);
+            for (int s = 0; s < 4; ++s) {
+                float v = vs[s];
+                uint id = is_[s];
+                if (v <= 0.0 || id >= EMPTY_ID) break;
+                int found = -1;
+                for (int k = 0; k < pn; ++k) {
+                    if (pid[k] == id) { found = k; break; }
+                }
+                if (found >= 0) {
+                    pval[found] = max(pval[found], v);
+                } else if (pn < POOL_MAX) {
+                    pid[pn] = id;
+                    pval[pn] = v;
+                    pn += 1;
+                } else {
+                    int min_k = 0;
+                    for (int k = 1; k < POOL_MAX; ++k) {
+                        if (pval[k] < pval[min_k]) min_k = k;
+                    }
+                    if (v > pval[min_k]) {
+                        pid[min_k] = id;
+                        pval[min_k] = v;
+                    }
+                }
+            }
         }
     }
-    o0 = clamp(m0 * u_inv_max, 0.0, 1.0);
-    o1 = clamp(m1 * u_inv_max, 0.0, 1.0);
-    o2 = clamp(m2 * u_inv_max, 0.0, 1.0);
-    o3 = clamp(m3 * u_inv_max, 0.0, 1.0);
+
+    out_ids = uvec4(EMPTY_ID);
+    out_vals = vec4(0.0);
+    for (int k = 0; k < pn; ++k) {
+        top4_insert(out_ids, out_vals, pid[k], pval[k]);
+    }
+    out_vals = clamp(out_vals * u_inv_max, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 base = ivec2(floor(gl_FragCoord.xy)) * 6;
+    max_pool(base, u_land_ids, u_land_vals, o_land_ids, o_land_vals);
+    max_pool(base, u_sea_ids, u_sea_vals, o_sea_ids, o_sea_vals);
 }
 "#;
 
-/// Bilinear upsample of a saved snapshot into the full-resolution fields,
-/// masked so land influence never starts on open water and sea control never
-/// starts on land (the PDE would zero those on its first pass anyway).
+/// Manual sparse 2x2 bilinear upsample of a saved snapshot into the full-res
+/// fields, masked to land / navigable water.
 const SEED_FRAG_SHADER: &str = r#"#version 330 core
-uniform sampler2D u_s0;
-uniform sampler2D u_s1;
-uniform sampler2D u_s2;
-uniform sampler2D u_s3;
+uniform usampler2D u_s_land_ids;
+uniform sampler2D u_s_land_vals;
+uniform usampler2D u_s_sea_ids;
+uniform sampler2D u_s_sea_vals;
 uniform sampler2D u_meta;
 uniform float u_max;
 
-layout(location = 0) out vec4 o0;
-layout(location = 1) out vec4 o1;
-layout(location = 2) out vec4 o2;
-layout(location = 3) out vec4 o3;
+layout(location = 0) out uvec4 o_land_ids;
+layout(location = 1) out vec4  o_land_vals;
+layout(location = 2) out uvec4 o_sea_ids;
+layout(location = 3) out vec4  o_sea_vals;
+
+const uint EMPTY_ID = 255u;
+const int ACC_MAX = 12;
+
+void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
+    if (v <= 1e-5 || id >= EMPTY_ID) return;
+    if (v > vals.x) {
+        ids = uvec4(id, ids.xyz);
+        vals = vec4(v, vals.xyz);
+    } else if (v > vals.y) {
+        ids = uvec4(ids.x, id, ids.yz);
+        vals = vec4(vals.x, v, vals.yz);
+    } else if (v > vals.z) {
+        ids = uvec4(ids.xy, id, ids.z);
+        vals = vec4(vals.xy, v, vals.z);
+    } else if (v > vals.w) {
+        ids.w = id;
+        vals.w = v;
+    }
+}
+
+void upsample(vec2 uv, float mask, usampler2D id_tex, sampler2D val_tex, out uvec4 out_ids, out vec4 out_vals) {
+    out_ids = uvec4(EMPTY_ID);
+    out_vals = vec4(0.0);
+    if (mask <= 0.0) return;
+
+    ivec2 sz = textureSize(id_tex, 0);
+    vec2 f = uv * vec2(sz) - 0.5;
+    vec2 fl = floor(f);
+    vec2 t = f - fl;
+    ivec2 i0 = ivec2(fl);
+
+    uint aid[ACC_MAX];
+    float aval[ACC_MAX];
+    int an = 0;
+
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 q = ivec2(((i0.x + o.x) % sz.x + sz.x) % sz.x, clamp(i0.y + o.y, 0, sz.y - 1));
+        float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+        vec4 vs = texelFetch(val_tex, q, 0);
+        if (vs.x <= 0.0 || w <= 0.0) continue;
+        uvec4 is_ = texelFetch(id_tex, q, 0);
+        for (int s = 0; s < 4; ++s) {
+            float v = vs[s] * u_max * mask * w;
+            uint id = is_[s];
+            if (v <= 0.0 || id >= EMPTY_ID) break;
+            int found = -1;
+            for (int j = 0; j < an; ++j) {
+                if (aid[j] == id) { found = j; break; }
+            }
+            if (found >= 0) {
+                aval[found] += v;
+            } else if (an < ACC_MAX) {
+                aid[an] = id;
+                aval[an] = v;
+                an += 1;
+            }
+        }
+    }
+    for (int j = 0; j < an; ++j) {
+        top4_insert(out_ids, out_vals, aid[j], aval[j]);
+    }
+}
 
 void main() {
     ivec2 c = ivec2(gl_FragCoord.xy);
@@ -1547,10 +2244,8 @@ void main() {
     int wc = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
     float land_ok = (wc == 1 || wc == 3 || wc == 4) ? 0.0 : 1.0;
     float sea_ok = (wc == 0) ? 0.0 : 1.0;
-    o0 = texture(u_s0, uv) * u_max * land_ok;
-    o1 = texture(u_s1, uv) * u_max * land_ok;
-    o2 = texture(u_s2, uv) * u_max * sea_ok;
-    o3 = texture(u_s3, uv) * u_max * sea_ok;
+    upsample(uv, land_ok, u_s_land_ids, u_s_land_vals, o_land_ids, o_land_vals);
+    upsample(uv, sea_ok, u_s_sea_ids, u_s_sea_vals, o_sea_ids, o_sea_vals);
 }
 "#;
 
@@ -1563,38 +2258,56 @@ mod tests {
         let mut s = FieldSnapshot::new();
         s.sim_days = 123.25;
         for (i, px) in s.land.iter_mut().enumerate() {
-            px[i % MAX_POLITIES] = (i % 97) as f32 / 96.0 * FIELD_MAX;
+            px.set(i % MAX_POLITIES, (i % 97) as f32 / 96.0 * FIELD_MAX);
+            px.set((i + 17) % MAX_POLITIES, (i % 41) as f32 / 40.0 * 0.6);
         }
         for (i, px) in s.sea.iter_mut().enumerate() {
-            px[(i + 3) % MAX_POLITIES] = (i % 53) as f32 / 52.0;
+            px.set((i + 3) % MAX_POLITIES, (i % 53) as f32 / 52.0);
         }
         let bytes = s.to_bytes();
         assert_eq!(&bytes[..8], FIELD_SNAPSHOT_MAGIC);
-        assert_eq!(bytes.len(), 24 + SNAP_W * SNAP_H * MAX_POLITIES * 2);
+        assert_eq!(bytes.len(), 24 + SNAP_W * SNAP_H * 8 * 2);
         assert!(bytes.len() < 470_000);
         let r = FieldSnapshot::from_bytes(&bytes).unwrap();
         assert_eq!((r.width, r.height, r.sim_days), (SNAP_W, SNAP_H, 123.25));
         let tol = FIELD_MAX / 255.0 * 0.51;
         for (a, b) in s.land.iter().zip(&r.land).chain(s.sea.iter().zip(&r.sea)) {
-            for k in 0..MAX_POLITIES {
-                assert!((a[k] - b[k]).abs() <= tol, "{} vs {}", a[k], b[k]);
+            for (pid, va) in a.iter() {
+                let vb = b.get(pid);
+                assert!((va - vb).abs() <= tol, "pid {pid}: {va} vs {vb}");
             }
         }
+        // Legacy NFRS0001 dense 8-polity format still decodes cleanly.
+        let mut legacy = Vec::with_capacity(24 + SNAP_W * SNAP_H * 8 * 2);
+        legacy.extend_from_slice(FIELD_SNAPSHOT_MAGIC_V1);
+        legacy.extend_from_slice(&(SNAP_W as u32).to_le_bytes());
+        legacy.extend_from_slice(&(SNAP_H as u32).to_le_bytes());
+        legacy.extend_from_slice(&42.5f64.to_le_bytes());
+        let mut body = vec![0u8; SNAP_W * SNAP_H * 8 * 2];
+        body[5 * 8 + 6] = 255;
+        body[SNAP_W * SNAP_H * 8 + 7 * 8 + 2] = 128;
+        legacy.extend_from_slice(&body);
+        let dec = FieldSnapshot::from_bytes(&legacy).unwrap();
+        assert_eq!(dec.sim_days, 42.5);
+        assert!((dec.land[5][6] - FIELD_MAX).abs() < 0.01);
+        assert!((dec.sea[7][2] - FIELD_MAX * 0.5).abs() < 0.01);
+
         // Corruption is rejected, not mis-read.
         assert!(FieldSnapshot::from_bytes(&bytes[..bytes.len() - 1]).is_err());
         assert!(FieldSnapshot::from_bytes(b"NFRC0001xxxxxxxxxxxxxxxx").is_err());
     }
 
     #[test]
-    fn seed_attachment_planes_pack_polities() {
+    fn seed_attachment_planes_pack_sparse_polities() {
         let mut s = FieldSnapshot::new();
-        s.land[5][6] = FIELD_MAX;
-        s.sea[7][1] = FIELD_MAX * 0.5;
+        s.land[5].set(42, FIELD_MAX);
+        s.sea[7].set(61, FIELD_MAX * 0.5);
         let planes = s.attachment_bytes();
         assert!(planes.iter().all(|p| p.len() == SNAP_W * SNAP_H * 4));
-        assert_eq!(planes[1][5 * 4 + 2], 255); // land polity 6 -> attachment 1, channel 2
-        assert_eq!(planes[2][7 * 4 + 1], 128); // sea polity 1 -> attachment 2, channel 1
-        assert_eq!(planes[0].iter().map(|&b| b as u32).sum::<u32>(), 0);
+        assert_eq!(planes[0][5 * 4], 42);
+        assert_eq!(planes[1][5 * 4], 255);
+        assert_eq!(planes[2][7 * 4], 61);
+        assert_eq!(planes[3][7 * 4], 128);
     }
 
     #[test]
@@ -1615,22 +2328,22 @@ mod tests {
     #[test]
     fn snapshot_sampling_and_dominance() {
         let mut s = FieldSnapshot::new();
-        // Uniform polity 2 everywhere, polity 5 weaker.
+        // Uniform polity 52 everywhere, polity 5 weaker.
         for px in s.land.iter_mut() {
-            px[2] = 0.9;
-            px[5] = 0.5;
+            px.set(52, 0.9);
+            px.set(5, 0.5);
         }
         let v = s.sample_land(0.3, -2.0);
-        assert!((v[2] - 0.9).abs() < 1e-6 && (v[5] - 0.5).abs() < 1e-6);
+        assert!((v[52] - 0.9).abs() < 1e-6 && (v[5] - 0.5).abs() < 1e-6);
         let (w, wv, ru) = s.dominant_land(0.3, -2.0).unwrap();
-        assert_eq!(w, 2);
+        assert_eq!(w, 52);
         assert!((wv - 0.9).abs() < 1e-6 && (ru - 0.5).abs() < 1e-6);
         assert!(s.dominant_sea(0.3, -2.0).is_none());
 
         // Bilinear interpolation wraps across the antimeridian.
         let mut s = FieldSnapshot::new();
         let y = SNAP_H / 2;
-        s.sea[y * SNAP_W + SNAP_W - 1][0] = 1.0;
+        s.sea[y * SNAP_W + SNAP_W - 1].set(0, 1.0);
         let (lat, _) = crate::continuum::uv_to_latlon(0.5, (y as f32 + 0.5) / SNAP_H as f32);
         let east_edge = s.sample_sea(lat, std::f32::consts::PI - 1e-4)[0];
         let west_edge = s.sample_sea(lat, -std::f32::consts::PI + 1e-4)[0];
@@ -1640,8 +2353,9 @@ mod tests {
 
     #[test]
     fn dominant_handles_ties_and_absence() {
-        assert!(FieldSnapshot::dominant(&[0.0; 8]).is_none());
-        let (w, a, b) = FieldSnapshot::dominant(&[0.1, 0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 0.2]).unwrap();
+        assert!(FieldSnapshot::dominant(&FieldCell::EMPTY).is_none());
+        let cell = FieldCell::from_dense(&[0.1, 0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 0.2]);
+        let (w, a, b) = FieldSnapshot::dominant(&cell).unwrap();
         assert_eq!(w, 1);
         assert_eq!((a, b), (0.3, 0.3));
     }

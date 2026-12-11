@@ -199,9 +199,10 @@ impl CpuField {
                 heap.push(Node(d0, c));
             }
         }
+        let max_d = len * 6.0;
         let ns_km = 180.0 / SNAP_H as f32 * 111.2;
         while let Some(Node(d, i)) = heap.pop() {
-            if d > dist[i] {
+            if d > dist[i] || d > max_d {
                 continue;
             }
             let (x, y) = ((i % SNAP_W) as i32, (i / SNAP_W) as i32);
@@ -277,12 +278,22 @@ impl CpuField {
             let st: f32 = sea.iter().filter(|v| !v.is_empty()).map(|v| v[i]).sum();
             for p in 0..n {
                 if let Some(&v) = land[p].get(i) {
-                    // Fertile, conductive land sustains authority; barren rock does not.
-                    let terrain = 0.55 + 0.45 * cell.land_cond;
-                    snap.land[i][p] = (v * terrain / (1.0 + COMPETE * (lt - v))).clamp(0.0, FIELD_MAX);
+                    if v > 1e-4 {
+                        // Fertile, conductive land sustains authority; barren rock does not.
+                        let terrain = 0.55 + 0.45 * cell.land_cond;
+                        let val = (v * terrain / (1.0 + COMPETE * (lt - v))).clamp(0.0, FIELD_MAX);
+                        if val > 1e-4 {
+                            snap.land[i].set(p, val);
+                        }
+                    }
                 }
                 if let Some(&v) = sea[p].get(i) {
-                    snap.sea[i][p] = (v / (1.0 + COMPETE * (st - v))).clamp(0.0, FIELD_MAX);
+                    if v > 1e-4 {
+                        let val = (v / (1.0 + COMPETE * (st - v))).clamp(0.0, FIELD_MAX);
+                        if val > 1e-4 {
+                            snap.sea[i].set(p, val);
+                        }
+                    }
                 }
             }
         }
@@ -345,9 +356,13 @@ fn main() {
 
     let mut c = Campaign::new(&world, args.era, &args.theater);
     if c.awaiting_capital {
-        // Custom Start: found the "player" capital at Kiev so rivals seed around it.
-        c.found_custom_capital(&world, 50.45_f32.to_radians(), 30.52_f32.to_radians())
-            .expect("custom capital");
+        // Custom Start / Global 64: found the anchor capital so rivals seed around it or globally.
+        let (la, lo) = if args.theater == "Global 64" {
+            (48.86_f32.to_radians(), 2.35_f32.to_radians())
+        } else {
+            (50.45_f32.to_radians(), 30.52_f32.to_radians())
+        };
+        c.found_custom_capital(&world, la, lo).expect("custom capital");
     }
     if !args.with_player {
         for p in &mut c.polities {

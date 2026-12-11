@@ -20,7 +20,7 @@ use natural_frontiers::continuum::{
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
-use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
+use natural_frontiers::gpu_sim::{FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
 use natural_frontiers::settings::{
     Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
@@ -229,8 +229,8 @@ struct PendingReport {
 /// Exact GPU field values at one raster pixel (debug inspector).
 struct DebugProbe {
     px: (usize, usize),
-    land: [f32; MAX_POLITIES],
-    sea: [f32; MAX_POLITIES],
+    land: FieldCell,
+    sea: FieldCell,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3680,7 +3680,7 @@ impl App {
                                 ui.label(RichText::new(format!("FIELDS ({src})")).small().color(TEXT_DIM));
                                 let mut any = false;
                                 for (kind, vals) in [("land", land), ("sea ", sea)] {
-                                    for (pid, &v) in vals.iter().enumerate() {
+                                    for (pid, v) in vals.iter() {
                                         if v > 0.0005 {
                                             any = true;
                                             let col = c.polities.get(pid).map_or(TEXT_DIM, |p| c32(lighten(p.color, 0.35), 1.0));
@@ -4744,10 +4744,35 @@ impl App {
                                         ui.label(RichText::new(h).small().strong().color(BRASS));
                                     }
                                     ui.end_row();
-                                    for i in 0..c.polities.len() {
-                                        if i == me || !c.polities[i].alive {
-                                            continue;
-                                        }
+                                    let my_cap = c
+                                        .cities
+                                        .iter()
+                                        .find(|ci| ci.owner == me && ci.is_capital)
+                                        .or_else(|| c.cities.iter().find(|ci| ci.owner == me))
+                                        .map(|ci| (ci.lat, ci.lon));
+                                    let mut foreign: Vec<usize> = (0..c.polities.len())
+                                        .filter(|&i| i != me && c.polities[i].alive)
+                                        .collect();
+                                    foreign.sort_by(|&a, &b| {
+                                        let tier = |pid: usize| match c.dip_state(me, pid) {
+                                            DipState::War => 0u8,
+                                            DipState::Alliance => 1u8,
+                                            DipState::Peace => 2u8,
+                                        };
+                                        let dist = |pid: usize| -> f32 {
+                                            let Some((mla, mlo)) = my_cap else { return 0.0 };
+                                            c.cities
+                                                .iter()
+                                                .find(|ci| ci.owner == pid && ci.is_capital)
+                                                .or_else(|| c.cities.iter().find(|ci| ci.owner == pid))
+                                                .map_or(f32::INFINITY, |ci| great_circle_km(mla, mlo, ci.lat, ci.lon))
+                                        };
+                                        tier(a)
+                                            .cmp(&tier(b))
+                                            .then_with(|| c.border_friction(me, b).total_cmp(&c.border_friction(me, a)))
+                                            .then_with(|| dist(a).total_cmp(&dist(b)))
+                                    });
+                                    for i in foreign {
                                         let p = &c.polities[i];
                                         let col = c32(lighten(p.color, 0.25), 1.0);
                                         if ui
@@ -8022,7 +8047,9 @@ impl App {
                                             FontId::proportional(13.0 * ui_s),
                                             if active { TEXT_HEAD } else { TEXT_BODY },
                                         );
-                                        let badge = if scen.is_custom {
+                                        let badge = if scen.id == "Global 64" {
+                                            "64 Powers · Free".to_string()
+                                        } else if scen.is_custom {
                                             "Free Placement".to_string()
                                         } else {
                                             format!("{} Powers", scen.nations.len())

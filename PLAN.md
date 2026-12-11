@@ -115,6 +115,12 @@ Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian g
 
 ---
 
+## Wish List
+- **Higher-resolution map display:** Push visual map detail beyond the current `4096×2048` (`visual_4k.bin`) globe atlas and `512×256` mesh so close-in theater views stay sharp.
+- **Agent harness for AI players:** Expose a structured observation/action loop (respecting military fog of war) so LLM agents can play Natural Frontiers directly against the built-in AI, humans, or each other.
+
+---
+
 ## Known Quirks & Open Notes
 - Nile corridor reads softer than Mississippi/Danube/Ganges due to smoothed desert-edge arability in `bake_continuum.py`.
 - AI early amphibious raids hit undefended coastal ports aggressively (less churn after Phase 1, but still worth watching).

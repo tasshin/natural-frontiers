@@ -12,9 +12,10 @@ use glam::Vec3;
 use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, Threat, ThreatKind};
 use natural_frontiers::campaign::{
     destination, fmt_men, scenarios, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
-    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST,
-    FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST,
-    SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM,
+    CITY_BUILD_DAYS, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM,
+    PORT_BUILD_DAYS, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K,
+    THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -1632,6 +1633,8 @@ impl App {
                 self.campaign.roads_dirty = false;
                 gpu.sim.set_infra(gl, &self.campaign.road_grid);
                 self.ribbons_dirty = true;
+            } else if self.campaign.has_growing_roads() {
+                self.ribbons_dirty = true;
             }
             self.since_sources += real_dt;
             if self.sources_dirty || self.since_sources >= SOURCE_PERIOD {
@@ -1700,42 +1703,91 @@ impl App {
     }
 
     /// Overland road & railway ribbons for the globe renderer, scaled crisply by overland cargo.
+    /// Unfinished corridors render their laid prefix at full tier style and their remaining
+    /// planned route ahead of the growing railhead as a faint surveyed trace (or underlying Road).
     fn road_ribbons(&self) -> Vec<RibbonPath> {
         let mut out = Vec::new();
+        let tier_style = |tier: RoadTier, vol: f32, h: f32| match tier {
+            RoadTier::Road => (
+                [
+                    0.78 + 0.18 * vol,
+                    0.66 + 0.18 * vol,
+                    0.44 + 0.12 * vol,
+                    0.86 + 0.12 * vol,
+                ],
+                0.05 + 0.40 * h,
+                0.64 + 0.68 * vol,
+            ),
+            RoadTier::Rail => (
+                [
+                    0.78 + 0.18 * vol,
+                    0.80 + 0.17 * vol,
+                    0.82 + 0.16 * vol,
+                    0.92 + 0.08 * vol,
+                ],
+                0.55 + 0.45 * h,
+                0.86 + 0.74 * vol,
+            ),
+        };
         for r in &self.campaign.roads {
-            let pts: Vec<Vec3> = r.waypoints.iter().map(|&(la, lo)| latlon_to_unit(la, lo)).collect();
-            if pts.len() < 2 {
+            if r.waypoints.len() < 2 {
                 continue;
             }
             let vol = road_volume(r.cargo_value);
             let h = r.throughput.clamp(0.0, 1.0);
-            let (col, thr, w) = match r.tier {
-                RoadTier::Road => {
-                    let c = [
-                        0.78 + 0.18 * vol,
-                        0.66 + 0.18 * vol,
-                        0.44 + 0.12 * vol,
-                        0.86 + 0.12 * vol,
-                    ];
-                    (c, 0.05 + 0.40 * h, 0.64 + 0.68 * vol)
+            if r.is_complete() {
+                let pts: Vec<Vec3> = r.waypoints.iter().map(|&(la, lo)| latlon_to_unit(la, lo)).collect();
+                let (col, thr, w) = tier_style(r.tier, vol, h);
+                out.push(RibbonPath {
+                    points: pts,
+                    color: col,
+                    throughput: thr,
+                    at_sea: false,
+                    width_scale: w,
+                });
+            } else {
+                let (built, planned) = r.split_at_frac(r.built_frac);
+                if built.len() >= 2 {
+                    let pts: Vec<Vec3> = built.iter().map(|&(la, lo)| latlon_to_unit(la, lo)).collect();
+                    let (col, thr, w) = tier_style(r.tier, vol, h);
+                    out.push(RibbonPath {
+                        points: pts,
+                        color: col,
+                        throughput: thr,
+                        at_sea: false,
+                        width_scale: w,
+                    });
                 }
-                RoadTier::Rail => {
-                    let c = [
-                        0.78 + 0.18 * vol,
-                        0.80 + 0.17 * vol,
-                        0.82 + 0.16 * vol,
-                        0.92 + 0.08 * vol,
-                    ];
-                    (c, 0.55 + 0.45 * h, 0.86 + 0.74 * vol)
+                if planned.len() >= 2 {
+                    let pts: Vec<Vec3> = planned.iter().map(|&(la, lo)| latlon_to_unit(la, lo)).collect();
+                    if let Some(base) = r.base_tier {
+                        let (mut col, thr, w) = tier_style(base, vol, h);
+                        if r.build_stalled {
+                            col = [0.85, 0.45, 0.36, 0.72];
+                        }
+                        out.push(RibbonPath {
+                            points: pts,
+                            color: col,
+                            throughput: thr,
+                            at_sea: false,
+                            width_scale: w,
+                        });
+                    } else {
+                        let col = if r.build_stalled {
+                            [0.86, 0.36, 0.30, 0.32]
+                        } else {
+                            [0.88, 0.74, 0.42, 0.34]
+                        };
+                        out.push(RibbonPath {
+                            points: pts,
+                            color: col,
+                            throughput: 0.15,
+                            at_sea: false,
+                            width_scale: 0.46,
+                        });
+                    }
                 }
-            };
-            out.push(RibbonPath {
-                points: pts,
-                color: col,
-                throughput: thr,
-                at_sea: false,
-                width_scale: w,
-            });
+            }
         }
         out
     }
@@ -2427,12 +2479,12 @@ impl App {
             Tool::FoundCity => self
                 .campaign
                 .found_city(&self.world, &self.snapshot, me, lat, lon)
-                .map(|_| "City founded".to_string()),
+                .map(|_| format!("Founding city ({CITY_BUILD_DAYS:.0} d)")),
             Tool::BuildPort => {
                 let (la, lo) = self.world.nearest_land_near(lat, lon, era, 1).unwrap_or((lat, lon));
                 self.campaign
                     .build_port(&self.world, &self.snapshot, me, la, lo)
-                    .map(|_| "Port opened".to_string())
+                    .map(|_| format!("Building port ({PORT_BUILD_DAYS:.0} d)"))
             }
             Tool::RaiseArmy => self.campaign.try_raise_army(&self.world, &self.snapshot, me, lat, lon).map(|id| {
                 self.selection = Selection::Army(id);
@@ -5690,8 +5742,11 @@ impl App {
         let mut open_diplomacy = false;
         let mut declare_war_on: Option<usize> = None;
         let mut build_city_b: Option<(u32, CityBuilding)> = None;
+        let mut cancel_city_b: Option<u32> = None;
         let mut build_port_b: Option<(u32, PortBuilding)> = None;
+        let mut cancel_port_b: Option<u32> = None;
         let mut build_road_link: Option<(SiteRef, SiteRef, RoadTier)> = None;
+        let mut cancel_road_id: Option<u32> = None;
         let tint = |owner: usize| c32(lighten(c.polities[owner].color, 0.3), 1.0);
         match self.selection.clone() {
             Selection::Army(id) => {
@@ -6047,68 +6102,149 @@ impl App {
                     );
                 }
                 if ci.owner == me {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("CITY UPGRADES").small().strong().color(BRASS));
-                    ui.horizontal_wrapped(|ui| {
-                        for b in CityBuilding::ALL {
-                            if ci.has_building(b) {
-                                continue;
-                            }
-                            let res = c.can_build_city_upgrade(me, ci.id, b);
-                            let ok = res.is_ok();
-                            let lbl = format!("{} ({:.0}g)", b.label(), b.cost());
-                            let btn = ui.add_enabled(
-                                ok,
-                                egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
-                            );
-                            let tip = format!("{}  •  Upkeep -{:.2}/d", b.summary(), b.upkeep());
-                            match res {
-                                Ok(_) => {
-                                    if btn.on_hover_text(tip).clicked() {
-                                        build_city_b = Some((ci.id, b));
-                                    }
-                                }
-                                Err(why) => {
-                                    btn.on_disabled_hover_text(format!("{why}\n{tip}"));
-                                }
-                            }
-                        }
-                    });
-                    if let Some(tier) = c.polity_effects(me).max_road_tier {
-                        let from = SiteRef::City(ci.id);
-                        let cands = c.road_candidates_from(&self.world, me, from, tier);
-                        if !cands.is_empty() {
+                    if ci.is_under_construction() {
+                        ui.add_space(4.0);
+                        let pct = ci.build_progress();
+                        let paused_lbl = if ci.siege > 0.0 { " — PAUSED (under siege)" } else { "" };
+                        ui.label(
+                            RichText::new(format!(
+                                "FOUNDING SETTLEMENT — {:.0}% ({:.0} d left){paused_lbl}",
+                                pct * 100.0,
+                                ci.build_remaining.ceil()
+                            ))
+                            .small()
+                            .strong()
+                            .color(if ci.siege > 0.0 { BAD } else { WARN }),
+                        );
+                        ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
+                    } else {
+                        if let Some(proj) = &ci.building_in_progress {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
-                            ui.horizontal_wrapped(|ui| {
-                                for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
-                                    let afford = c.polities[me].treasury >= cost;
-                                    let verb = if is_upg { "Upgrade >" } else { ">" };
-                                    let lbl = if est_tr >= 0.02 {
-                                        format!("{verb} {name} (~{cost:.0}g, +{est_tr:.2}/d)")
-                                    } else {
-                                        format!("{verb} {name} (~{cost:.0}g)")
-                                    };
-                                    let btn = ui.add_enabled(
-                                        afford,
-                                        egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
-                                    );
-                                    let spd_note = match tier {
-                                        RoadTier::Road => "2x march for all realms",
-                                        RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
-                                    };
-                                    let tip = format!(
-                                        "{} to {name} (~{km:.0} km)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
-                                        tier.label(),
-                                        tier.upkeep()
-                                    );
-                                    if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
-                                        build_road_link = Some((from, to, tier));
-                                    }
+                            let pct = proj.progress();
+                            let paused_lbl = if ci.siege > 0.0 { " (paused)" } else { "" };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Building {} — {:.0}% ({:.0} d){paused_lbl}",
+                                        proj.item.label(),
+                                        pct * 100.0,
+                                        proj.remaining_days.ceil()
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(if ci.siege > 0.0 { BAD } else { WARN }),
+                                );
+                                if ci.siege <= 0.0 && ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
+                                    cancel_city_b = Some(ci.id);
                                 }
                             });
+                            ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("CITY UPGRADES").small().strong().color(BRASS));
+                        ui.horizontal_wrapped(|ui| {
+                            for b in CityBuilding::ALL {
+                                if ci.has_building(b) || ci.is_building(b) {
+                                    continue;
+                                }
+                                let res = c.can_build_city_upgrade(me, ci.id, b);
+                                let ok = res.is_ok();
+                                let lbl = format!("{} ({:.0}g, {:.0}d)", b.label(), b.cost(), b.build_days());
+                                let btn = ui.add_enabled(
+                                    ok,
+                                    egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
+                                );
+                                let tip = format!("{}  •  Build {:.0} d  •  Upkeep -{:.2}/d", b.summary(), b.build_days(), b.upkeep());
+                                match res {
+                                    Ok(_) => {
+                                        if btn.on_hover_text(tip).clicked() {
+                                            build_city_b = Some((ci.id, b));
+                                        }
+                                    }
+                                    Err(why) => {
+                                        btn.on_disabled_hover_text(format!("{why}\n{tip}"));
+                                    }
+                                }
+                            }
+                        });
+                        let from = SiteRef::City(ci.id);
+                        let active_roads: Vec<_> = c
+                            .roads
+                            .iter()
+                            .filter(|r| !r.is_complete() && r.owner == me && (r.from == from || r.to == from))
+                            .collect();
+                        if !active_roads.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("CORRIDORS UNDER CONSTRUCTION").small().strong().color(BRASS));
+                            for r in active_roads {
+                                let other = if r.from == from { r.to } else { r.from };
+                                let oname = c.site_info(other).map_or_else(|| "?".into(), |x| x.3);
+                                let verb = if r.is_upgrading() { "Upgrading" } else { "Laying" };
+                                let stall = if r.build_stalled { " [STALLED]" } else { "" };
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{verb} {} -> {oname}: {:.0}% ({:.0} d){stall}",
+                                            r.tier.label(),
+                                            r.built_frac * 100.0,
+                                            r.remaining_days().ceil()
+                                        ))
+                                        .small()
+                                        .color(if r.build_stalled { BAD } else { WARN }),
+                                    );
+                                    if ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
+                                        cancel_road_id = Some(r.id);
+                                    }
+                                });
+                                ui.add(egui::ProgressBar::new(r.built_frac).desired_height(5.0).fill(if r.build_stalled { BAD } else { BRASS }));
+                            }
+                        }
+                        if let Some(tier) = c.polity_effects(me).max_road_tier {
+                            let cands = c.road_candidates_from(&self.world, me, from, tier);
+                            if !cands.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
+                                        let afford = c.polities[me].treasury >= cost;
+                                        let verb = if is_upg { "Upgrade >" } else { ">" };
+                                        let est_days = if is_upg { tier.upgrade_days(km) } else { tier.build_days(km * 1.12) };
+                                        let lbl = if est_tr >= 0.02 {
+                                            format!("{verb} {name} (~{cost:.0}g, ~{est_days:.0}d, +{est_tr:.2}/d)")
+                                        } else {
+                                            format!("{verb} {name} (~{cost:.0}g, ~{est_days:.0}d)")
+                                        };
+                                        let btn = ui.add_enabled(
+                                            afford,
+                                            egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
+                                        );
+                                        let spd_note = match tier {
+                                            RoadTier::Road => "2x march for all realms",
+                                            RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
+                                        };
+                                        let tip = format!(
+                                            "{} to {name} (~{km:.0} km, ~{est_days:.0} d)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
+                                            tier.label(),
+                                            tier.upkeep()
+                                        );
+                                        if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
+                                            build_road_link = Some((from, to, tier));
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
+                } else if ci.is_under_construction() && c.is_visible_to_player(ci.lat, ci.lon) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Under construction ({:.0}%, {:.0} d left)",
+                            ci.build_progress() * 100.0,
+                            ci.build_remaining.ceil()
+                        ))
+                        .small()
+                        .color(WARN),
+                    );
                 }
                 if ci.owner != me {
                     let st = c.dip_state(me, ci.owner);
@@ -6216,68 +6352,161 @@ impl App {
                     );
                 }
                 if p.owner == me {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("PORT UPGRADES").small().strong().color(BRASS));
-                    ui.horizontal_wrapped(|ui| {
-                        for b in PortBuilding::ALL {
-                            if p.has_building(b) {
-                                continue;
-                            }
-                            let res = c.can_build_port_upgrade(me, p.id, b);
-                            let ok = res.is_ok();
-                            let lbl = format!("{} ({:.0}g)", b.label(), b.cost());
-                            let btn = ui.add_enabled(
-                                ok,
-                                egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
-                            );
-                            let tip = format!("{}  •  Upkeep -{:.2}/d", b.summary(), b.upkeep());
-                            match res {
-                                Ok(_) => {
-                                    if btn.on_hover_text(tip).clicked() {
-                                        build_port_b = Some((p.id, b));
-                                    }
-                                }
-                                Err(why) => {
-                                    btn.on_disabled_hover_text(format!("{why}\n{tip}"));
-                                }
-                            }
-                        }
-                    });
-                    if let Some(tier) = c.polity_effects(me).max_road_tier {
-                        let from = SiteRef::Port(p.id);
-                        let cands = c.road_candidates_from(&self.world, me, from, tier);
-                        if !cands.is_empty() {
+                    if p.is_under_construction() {
+                        ui.add_space(4.0);
+                        let pct = p.build_progress();
+                        let paused_lbl = if p.siege > 0.0 {
+                            " — PAUSED (under siege)"
+                        } else if p.shipyard_halted() {
+                            " — PAUSED (blockaded)"
+                        } else {
+                            ""
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "CONSTRUCTING PORT — {:.0}% ({:.0} d left){paused_lbl}",
+                                pct * 100.0,
+                                p.build_remaining.ceil()
+                            ))
+                            .small()
+                            .strong()
+                            .color(if !paused_lbl.is_empty() { BAD } else { WARN }),
+                        );
+                        ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
+                    } else {
+                        if let Some(proj) = &p.building_in_progress {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
-                            ui.horizontal_wrapped(|ui| {
-                                for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
-                                    let afford = c.polities[me].treasury >= cost;
-                                    let verb = if is_upg { "Upgrade >" } else { ">" };
-                                    let lbl = if est_tr >= 0.02 {
-                                        format!("{verb} {name} (~{cost:.0}g, +{est_tr:.2}/d)")
-                                    } else {
-                                        format!("{verb} {name} (~{cost:.0}g)")
-                                    };
-                                    let btn = ui.add_enabled(
-                                        afford,
-                                        egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
-                                    );
-                                    let spd_note = match tier {
-                                        RoadTier::Road => "2x march for all realms",
-                                        RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
-                                    };
-                                    let tip = format!(
-                                        "{} to {name} (~{km:.0} km)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
-                                        tier.label(),
-                                        tier.upkeep()
-                                    );
-                                    if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
-                                        build_road_link = Some((from, to, tier));
-                                    }
+                            let pct = proj.progress();
+                            let paused_lbl = if p.siege > 0.0 {
+                                " (siege)"
+                            } else if p.shipyard_halted() {
+                                " (blockaded)"
+                            } else {
+                                ""
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Building {} — {:.0}% ({:.0} d){paused_lbl}",
+                                        proj.item.label(),
+                                        pct * 100.0,
+                                        proj.remaining_days.ceil()
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(if !paused_lbl.is_empty() { BAD } else { WARN }),
+                                );
+                                if p.siege <= 0.0 && ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
+                                    cancel_port_b = Some(p.id);
                                 }
                             });
+                            ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("PORT UPGRADES").small().strong().color(BRASS));
+                        ui.horizontal_wrapped(|ui| {
+                            for b in PortBuilding::ALL {
+                                if p.has_building(b) || p.is_building(b) {
+                                    continue;
+                                }
+                                let res = c.can_build_port_upgrade(me, p.id, b);
+                                let ok = res.is_ok();
+                                let lbl = format!("{} ({:.0}g, {:.0}d)", b.label(), b.cost(), b.build_days());
+                                let btn = ui.add_enabled(
+                                    ok,
+                                    egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
+                                );
+                                let tip = format!("{}  •  Build {:.0} d  •  Upkeep -{:.2}/d", b.summary(), b.build_days(), b.upkeep());
+                                match res {
+                                    Ok(_) => {
+                                        if btn.on_hover_text(tip).clicked() {
+                                            build_port_b = Some((p.id, b));
+                                        }
+                                    }
+                                    Err(why) => {
+                                        btn.on_disabled_hover_text(format!("{why}\n{tip}"));
+                                    }
+                                }
+                            }
+                        });
+                        let from = SiteRef::Port(p.id);
+                        let active_roads: Vec<_> = c
+                            .roads
+                            .iter()
+                            .filter(|r| !r.is_complete() && r.owner == me && (r.from == from || r.to == from))
+                            .collect();
+                        if !active_roads.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("CORRIDORS UNDER CONSTRUCTION").small().strong().color(BRASS));
+                            for r in active_roads {
+                                let other = if r.from == from { r.to } else { r.from };
+                                let oname = c.site_info(other).map_or_else(|| "?".into(), |x| x.3);
+                                let verb = if r.is_upgrading() { "Upgrading" } else { "Laying" };
+                                let stall = if r.build_stalled { " [STALLED]" } else { "" };
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{verb} {} -> {oname}: {:.0}% ({:.0} d){stall}",
+                                            r.tier.label(),
+                                            r.built_frac * 100.0,
+                                            r.remaining_days().ceil()
+                                        ))
+                                        .small()
+                                        .color(if r.build_stalled { BAD } else { WARN }),
+                                    );
+                                    if ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
+                                        cancel_road_id = Some(r.id);
+                                    }
+                                });
+                                ui.add(egui::ProgressBar::new(r.built_frac).desired_height(5.0).fill(if r.build_stalled { BAD } else { BRASS }));
+                            }
+                        }
+                        if let Some(tier) = c.polity_effects(me).max_road_tier {
+                            let cands = c.road_candidates_from(&self.world, me, from, tier);
+                            if !cands.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
+                                        let afford = c.polities[me].treasury >= cost;
+                                        let verb = if is_upg { "Upgrade >" } else { ">" };
+                                        let est_days = if is_upg { tier.upgrade_days(km) } else { tier.build_days(km * 1.12) };
+                                        let lbl = if est_tr >= 0.02 {
+                                            format!("{verb} {name} (~{cost:.0}g, ~{est_days:.0}d, +{est_tr:.2}/d)")
+                                        } else {
+                                            format!("{verb} {name} (~{cost:.0}g, ~{est_days:.0}d)")
+                                        };
+                                        let btn = ui.add_enabled(
+                                            afford,
+                                            egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
+                                        );
+                                        let spd_note = match tier {
+                                            RoadTier::Road => "2x march for all realms",
+                                            RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
+                                        };
+                                        let tip = format!(
+                                            "{} to {name} (~{km:.0} km, ~{est_days:.0} d)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
+                                            tier.label(),
+                                            tier.upkeep()
+                                        );
+                                        if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
+                                            build_road_link = Some((from, to, tier));
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
+                } else if p.is_under_construction() && c.is_visible_to_player(p.land_lat, p.land_lon) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Under construction ({:.0}%, {:.0} d left)",
+                            p.build_progress() * 100.0,
+                            p.build_remaining.ceil()
+                        ))
+                        .small()
+                        .color(WARN),
+                    );
                 }
                 if p.owner != me {
                     let st = c.dip_state(me, p.owner);
@@ -6599,6 +6828,14 @@ impl App {
                 Err(e) => self.set_toast(e, false),
             }
         }
+        if let Some(cid) = cancel_city_b {
+            let r = self.campaign.cancel_city_upgrade(me, cid);
+            self.log_action("cancel_city_upgrade", None, &r);
+            match r {
+                Ok(m) => self.set_toast(m, true),
+                Err(e) => self.set_toast(e, false),
+            }
+        }
         if let Some((pid_port, b)) = build_port_b {
             let r = self.campaign.build_port_upgrade(me, pid_port, b);
             self.log_action("build_port_upgrade", None, &r);
@@ -6610,9 +6847,28 @@ impl App {
                 Err(e) => self.set_toast(e, false),
             }
         }
+        if let Some(pid_port) = cancel_port_b {
+            let r = self.campaign.cancel_port_upgrade(me, pid_port);
+            self.log_action("cancel_port_upgrade", None, &r);
+            match r {
+                Ok(m) => self.set_toast(m, true),
+                Err(e) => self.set_toast(e, false),
+            }
+        }
         if let Some((from, to, tier)) = build_road_link {
             let r = self.campaign.build_road(&self.world, me, from, to, tier);
             self.log_action("build_road", None, &r);
+            match r {
+                Ok(m) => {
+                    self.ribbons_dirty = true;
+                    self.set_toast(m, true);
+                }
+                Err(e) => self.set_toast(e, false),
+            }
+        }
+        if let Some(rid) = cancel_road_id {
+            let r = self.campaign.cancel_road_construction(&self.world, me, rid);
+            self.log_action("cancel_road_construction", None, &r);
             match r {
                 Ok(m) => {
                     self.ribbons_dirty = true;
@@ -6852,7 +7108,14 @@ impl App {
                 });
             });
             let mut detail = format!("{}  •  {:.0} km", r.tier.label(), r.length_km);
-            if r.trunk_count > 0 {
+            if !r.is_complete() {
+                let stall = if r.build_stalled { " [STALLED]" } else { "" };
+                detail.push_str(&format!(
+                    "  •  building {:.0}% ({:.0} d){stall}",
+                    r.built_frac * 100.0,
+                    r.remaining_days().ceil()
+                ));
+            } else if r.trunk_count > 0 {
                 detail.push_str(&format!("  •  {} trunk{}", r.trunk_count, if r.trunk_count == 1 { "" } else { "s" }));
             } else {
                 detail.push_str("  •  local link");
@@ -6999,11 +7262,29 @@ impl App {
         }
 
         // Pass 2: Port and City markers (without text labels yet — labels go in Pass 5 with collision avoidance).
+        let draw_progress_arc = |center: Pos2, radius: f32, frac: f32, col: Color32, width: f32| {
+            let f = frac.clamp(0.02, 1.0);
+            let segs = ((f * 24.0).ceil() as usize).max(2);
+            let pts: Vec<Pos2> = (0..=segs)
+                .map(|k| {
+                    let ang = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * (k as f32 / segs as f32);
+                    center + egui::vec2(ang.cos() * radius, ang.sin() * radius)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, Stroke::new(width, col)));
+        };
         let mut active_sites: Vec<(Pos2, SiteAttackStatus)> = Vec::new();
         for p in &c.ports {
             let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
             let hidden = fogged(p.owner, p.land_lat, p.land_lon);
-            let (alpha, rim) = if hidden { (0.6, Color32::from_white_alpha(130)) } else { (1.0, Color32::WHITE) };
+            let building_site = p.is_under_construction();
+            let (alpha, rim) = if hidden {
+                (0.6, Color32::from_white_alpha(130))
+            } else if building_site {
+                (0.45, BRASS)
+            } else {
+                (1.0, Color32::WHITE)
+            };
             let col = c32(lighten(c.polities[p.owner].color, if hidden { 0.35 } else { 0.15 }), alpha);
             let r = 5.5;
             let pts = vec![
@@ -7018,6 +7299,14 @@ impl App {
                     painter.circle_stroke(sp, 10.5, Stroke::new(2.0, Color32::WHITE));
                 }
                 continue;
+            }
+            if building_site {
+                painter.circle_stroke(sp, 8.5, Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 196, 118, 70)));
+                draw_progress_arc(sp, 8.5, p.build_progress(), BRASS, 2.0);
+            } else if let Some(proj) = &p.building_in_progress {
+                if p.owner == me {
+                    draw_progress_arc(sp, 8.5, proj.progress(), BRASS, 1.8);
+                }
             }
             if p.blockade > 0.3 {
                 let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
@@ -7039,9 +7328,16 @@ impl App {
         for ci in &c.cities {
             let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
             let hidden = fogged(ci.owner, ci.lat, ci.lon);
-            let (alpha, rim) = if hidden { (0.6, Color32::from_white_alpha(130)) } else { (1.0, Color32::WHITE) };
+            let building_site = ci.is_under_construction();
+            let (alpha, rim) = if hidden {
+                (0.6, Color32::from_white_alpha(130))
+            } else if building_site {
+                (0.45, BRASS)
+            } else {
+                (1.0, Color32::WHITE)
+            };
             let col = c32(lighten(c.polities[ci.owner].color, if hidden { 0.3 } else { 0.1 }), alpha);
-            if !hidden {
+            if !hidden && !building_site {
                 let fl = ci.fort_level();
                 if fl >= 1 {
                     let r = if ci.is_capital { 10.5 } else { 6.2 + 1.6 * ci.size };
@@ -7062,6 +7358,18 @@ impl App {
             } else {
                 painter.circle(sp, 3.2 + 1.6 * ci.size, col, Stroke::new(1.2, rim));
             }
+            if !hidden {
+                if building_site {
+                    let r_arc = 6.2 + 1.6 * ci.size;
+                    painter.circle_stroke(sp, r_arc, Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 196, 118, 70)));
+                    draw_progress_arc(sp, r_arc, ci.build_progress(), BRASS, 2.0);
+                } else if let Some(proj) = &ci.building_in_progress {
+                    if ci.owner == me {
+                        let r_arc = if ci.is_capital { 12.0 } else { 7.8 + 1.6 * ci.size };
+                        draw_progress_arc(sp, r_arc, proj.progress(), BRASS, 1.8);
+                    }
+                }
+            }
             if self.tool == Tool::BuildRoad && self.hud.road_from == Some(SiteRef::City(ci.id)) {
                 painter.circle_stroke(sp, 13.0, Stroke::new(2.2, BRASS));
             }
@@ -7071,6 +7379,28 @@ impl App {
             }
             if self.selection == Selection::City(ci.id) {
                 painter.circle_stroke(sp, 11.5, Stroke::new(2.0, Color32::WHITE));
+            }
+        }
+
+        // Active road/railway construction heads (creeping railhead markers on the map).
+        if self.overlays.roads {
+            let pulse = 0.5 + 0.5 * (t_anim * 4.5).sin();
+            for r in c.roads.iter().filter(|r| !r.is_complete()) {
+                let Some((hla, hlo)) = r.head_pos() else { continue };
+                if fogged(r.owner, hla, hlo) {
+                    continue;
+                }
+                let Some(sp) = self.screen(hla, hlo, rect) else { continue };
+                let head_col = if r.build_stalled { BAD } else { BRASS };
+                painter.circle_filled(sp, 3.2, head_col);
+                painter.circle_stroke(
+                    sp,
+                    5.0 + 2.0 * pulse,
+                    Stroke::new(
+                        1.4,
+                        Color32::from_rgba_unmultiplied(head_col.r(), head_col.g(), head_col.b(), (130.0 + 90.0 * (1.0 - pulse)) as u8),
+                    ),
+                );
             }
         }
 
@@ -7877,14 +8207,14 @@ impl App {
                         } else {
                             format!("open basin -> {pot_tier} {:.1}", out.target_size)
                         };
-                        (format!("✔ Found Village here ({cost:.0}g) — {note}"), true)
+                        (format!("✔ Found Village here ({cost:.0}g, {CITY_BUILD_DAYS:.0} d) — {note}"), true)
                     }
                     Err(e) => (format!("✖ {e}"), false),
                 }),
                 Tool::BuildPort => {
                     let (la, lo) = w.nearest_land_near(lat, lon, self.era, 1).unwrap_or((lat, lon));
                     Some(match c.can_build_port(w, &self.snapshot, me, la, lo) {
-                        Ok((cost, _, _)) => (format!("✔ Build a Port here ({cost:.0})"), true),
+                        Ok((cost, _, _)) => (format!("✔ Build a Port here ({cost:.0}g, {PORT_BUILD_DAYS:.0} d)"), true),
                         Err(e) => (format!("✖ {e}"), false),
                     })
                 }
@@ -7938,7 +8268,7 @@ impl App {
                         }
                     };
                     let mut nearest: Option<(f32, SiteRef, String)> = None;
-                    for ci in &c.cities {
+                    for ci in c.cities.iter().filter(|ci| !ci.is_under_construction()) {
                         if eligible(ci.owner) {
                             let d = great_circle_km(lat, lon, ci.lat, ci.lon);
                             if d <= 120.0 && nearest.as_ref().map_or(true, |b| d < b.0) {
@@ -7946,7 +8276,7 @@ impl App {
                             }
                         }
                     }
-                    for pt in &c.ports {
+                    for pt in c.ports.iter().filter(|pt| !pt.is_under_construction()) {
                         if eligible(pt.owner) {
                             let d = great_circle_km(lat, lon, pt.land_lat, pt.land_lon);
                             if d <= 120.0 && nearest.as_ref().map_or(true, |b| d < b.0) {
@@ -7963,18 +8293,19 @@ impl App {
                                 .zip(c.site_info(to))
                                 .map_or(0.0, |(a, b)| great_circle_km(a.1, a.2, b.1, b.2));
                             let existing = c.roads.iter().find(|r| r.connects(from, to));
-                            let (est_cost, is_upg, est_km) = if let Some(ex) = existing {
+                            let (est_cost, is_upg, est_km, est_days) = if let Some(ex) = existing {
                                 let upg = (tier.build_cost(ex.length_km) - ex.tier.build_cost(ex.length_km) * 0.65).max(25.0).round();
-                                (upg, true, ex.length_km)
+                                (upg, true, ex.length_km, tier.upgrade_days(ex.length_km))
                             } else {
-                                (tier.build_cost(d * 1.12), false, d * 1.12)
+                                let ek = d * 1.12;
+                                (tier.build_cost(ek), false, ek, tier.build_days(ek))
                             };
                             let est_tr = c.estimate_road_trade_delta(me, from, to, tier, est_km, is_upg);
                             let ok = d <= tier.max_length_km()
                                 && c.polities[me].treasury >= est_cost
-                                && existing.map_or(true, |ex| ex.tier < tier);
+                                && existing.map_or(true, |ex| ex.is_complete() && ex.tier < tier);
                             (
-                                format!("{} to {name} (~{d:.0} km, ~{est_cost:.0}g, +{est_tr:.2}/d)", tier.label()),
+                                format!("{} to {name} (~{d:.0} km, ~{est_cost:.0}g, ~{est_days:.0} d, +{est_tr:.2}/d)", tier.label()),
                                 ok,
                             )
                         }

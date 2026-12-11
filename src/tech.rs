@@ -1,12 +1,40 @@
 //! City/Port upgrades, per-polity technology tree, organic era evolution,
 //! signaling cooldowns, optics LoS, and city-to-city roads/railways.
 
-use crate::continuum::Era;
+use crate::continuum::{great_circle_km, Era};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // City & Port Upgrades
 // ---------------------------------------------------------------------------
+
+/// An active construction project inside a City or Port.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Construction<T> {
+    pub item: T,
+    pub remaining_days: f32,
+    pub total_days: f32,
+}
+
+impl<T> Construction<T> {
+    pub fn new(item: T, total_days: f32) -> Self {
+        let d = total_days.max(1.0);
+        Self {
+            item,
+            remaining_days: d,
+            total_days: d,
+        }
+    }
+
+    /// Completion fraction in `0.0..=1.0`.
+    pub fn progress(&self) -> f32 {
+        if self.total_days <= 0.0 {
+            1.0
+        } else {
+            (1.0 - self.remaining_days / self.total_days).clamp(0.0, 1.0)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CityBuilding {
@@ -75,6 +103,18 @@ impl CityBuilding {
             Self::Bastion => 0.18,
             Self::Depot => 0.10,
             Self::Market => 0.05,
+        }
+    }
+
+    /// Sim-days required to complete this city upgrade.
+    pub fn build_days(self) -> f32 {
+        match self {
+            Self::Granary => 20.0,
+            Self::Depot => 24.0,
+            Self::Market => 25.0,
+            Self::Fortress => 30.0,
+            Self::University => 35.0,
+            Self::Bastion => 45.0,
         }
     }
 
@@ -175,6 +215,15 @@ impl PortBuilding {
             Self::Drydock => 0.10,
             Self::HarbourFort => 0.10,
             Self::CustomHouse => 0.05,
+        }
+    }
+
+    /// Sim-days required to complete this port upgrade.
+    pub fn build_days(self) -> f32 {
+        match self {
+            Self::CustomHouse => 24.0,
+            Self::Drydock => 28.0,
+            Self::HarbourFort => 30.0,
         }
     }
 
@@ -818,6 +867,24 @@ impl RoadTier {
         }
     }
 
+    /// Sim-days required to lay a fresh corridor of `length_km` from origin to destination.
+    pub fn build_days(self, length_km: f32) -> f32 {
+        let km = length_km.max(60.0);
+        match self {
+            Self::Road => (10.0 + km / 35.0).round(),
+            Self::Rail => (16.0 + km / 28.0).round(),
+        }
+    }
+
+    /// Sim-days required to upgrade an existing Stone Highway to this tier.
+    pub fn upgrade_days(self, length_km: f32) -> f32 {
+        let km = length_km.max(60.0);
+        match self {
+            Self::Road => self.build_days(km),
+            Self::Rail => (10.0 + km / 40.0).round(),
+        }
+    }
+
     /// Daily maintenance upkeep.
     pub fn upkeep(self) -> f32 {
         match self {
@@ -854,7 +921,12 @@ fn default_road_throughput() -> f32 {
     1.0
 }
 
-/// A constructed overland road or railway linking two sites.
+fn default_road_built_frac() -> f32 {
+    1.0
+}
+
+/// A constructed (or actively growing) overland road or railway linking two sites.
+/// Construction grows linearly along `waypoints` from `from` (the builder's site) toward `to`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Road {
     pub id: u32,
@@ -862,12 +934,28 @@ pub struct Road {
     pub from: SiteRef,
     pub to: SiteRef,
     pub tier: RoadTier,
-    /// Smoothed overland waypoints `(lat_rad, lon_rad)`.
+    /// Smoothed overland waypoints `(lat_rad, lon_rad)` ordered from `from` to `to`.
     pub waypoints: Vec<(f32, f32)>,
     pub length_km: f32,
     /// Overland corridor security / throughput (`0..=1`), choked by war or raiding forces.
     #[serde(default = "default_road_throughput")]
     pub throughput: f32,
+    /// Fraction (`0..=1`) of `tier` constructed from `from` toward `to` (`1.0` = finished).
+    #[serde(default = "default_road_built_frac")]
+    pub built_frac: f32,
+    /// Total sim-days for the active construction pass (`0.0` once complete).
+    #[serde(default)]
+    pub build_total_days: f32,
+    /// Previous completed tier when upgrading an existing corridor (e.g. `Some(Road)` while
+    /// laying `Rail` over a finished Stone Highway).
+    #[serde(default)]
+    pub base_tier: Option<RoadTier>,
+    /// True when the active construction front is currently paused by war, siege, or hostiles.
+    #[serde(skip)]
+    pub build_stalled: bool,
+    /// Last `built_frac` quantized into `road_grid` (avoids needless GPU re-uploads every frame).
+    #[serde(skip)]
+    pub last_raster_frac: f32,
     /// Daily overland trade cargo flowing along this corridor (gold/day, derived each snapshot).
     #[serde(skip)]
     pub cargo_value: f32,
@@ -880,6 +968,113 @@ impl Road {
     pub fn connects(&self, a: SiteRef, b: SiteRef) -> bool {
         (self.from == a && self.to == b) || (self.from == b && self.to == a)
     }
+
+    pub fn is_complete(&self) -> bool {
+        self.built_frac >= 1.0 - 1e-4
+    }
+
+    pub fn is_upgrading(&self) -> bool {
+        !self.is_complete() && self.base_tier.is_some()
+    }
+
+    /// Operational end-to-end tier for trade & basin catchment (`None` while a fresh link
+    /// has not yet reached its destination; `Some(Road)` while a finished Road upgrades to Rail).
+    pub fn completed_tier(&self) -> Option<RoadTier> {
+        if self.is_complete() {
+            Some(self.tier)
+        } else {
+            self.base_tier
+        }
+    }
+
+    /// Whether any completed Railway track currently sits on the ground along this corridor.
+    pub fn has_any_rail_segment(&self) -> bool {
+        self.tier == RoadTier::Rail && self.built_frac > 0.01
+    }
+
+    pub fn remaining_days(&self) -> f32 {
+        if self.is_complete() {
+            0.0
+        } else {
+            ((1.0 - self.built_frac).max(0.0) * self.build_total_days).max(0.0)
+        }
+    }
+
+    /// Active daily upkeep proportional to completed work on the ground.
+    pub fn active_upkeep(&self) -> f32 {
+        let f = self.built_frac.clamp(0.0, 1.0);
+        if self.is_complete() {
+            self.tier.upkeep()
+        } else if let Some(base) = self.base_tier {
+            base.upkeep() + (self.tier.upkeep() - base.upkeep()) * f
+        } else {
+            self.tier.upkeep() * f
+        }
+    }
+
+    /// Split `waypoints` at arc-length fraction `frac` (`0..=1`) into `(built_prefix, planned_suffix)`.
+    pub fn split_at_frac(&self, frac: f32) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+        split_polyline_at_frac(&self.waypoints, frac)
+    }
+
+    /// Geographic `(lat_rad, lon_rad)` of the active construction head (railhead / roadhead).
+    pub fn head_pos(&self) -> Option<(f32, f32)> {
+        if self.waypoints.is_empty() {
+            return None;
+        }
+        if self.is_complete() {
+            return self.waypoints.last().copied();
+        }
+        let (built, planned) = self.split_at_frac(self.built_frac);
+        built.last().copied().or_else(|| planned.first().copied())
+    }
+}
+
+/// Interpolate a `(lat_rad, lon_rad)` polyline at arc-length fraction `frac` (`0..=1`),
+/// returning `(prefix, suffix)` joined at the split vertex.
+pub fn split_polyline_at_frac(wps: &[(f32, f32)], frac: f32) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+    if wps.len() < 2 {
+        return (wps.to_vec(), Vec::new());
+    }
+    let f = frac.clamp(0.0, 1.0);
+    if f <= 1e-5 {
+        return (Vec::new(), wps.to_vec());
+    }
+    if f >= 1.0 - 1e-5 {
+        return (wps.to_vec(), Vec::new());
+    }
+    let segs: Vec<f32> = wps.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+    let total: f32 = segs.iter().sum();
+    if total <= 1e-4 {
+        return (wps.to_vec(), Vec::new());
+    }
+    let target = total * f;
+    let mut acc = 0.0f32;
+    let mut prefix = Vec::with_capacity(wps.len());
+    prefix.push(wps[0]);
+    for (i, &seg) in segs.iter().enumerate() {
+        let next_acc = acc + seg;
+        if next_acc >= target || i + 1 == segs.len() {
+            let t = if seg > 1e-5 { ((target - acc) / seg).clamp(0.0, 1.0) } else { 1.0 };
+            let a = wps[i];
+            let b = wps[i + 1];
+            let mut dlon = b.1 - a.1;
+            if dlon > std::f32::consts::PI {
+                dlon -= std::f32::consts::TAU;
+            } else if dlon < -std::f32::consts::PI {
+                dlon += std::f32::consts::TAU;
+            }
+            let mid = (a.0 + (b.0 - a.0) * t, a.1 + dlon * t);
+            prefix.push(mid);
+            let mut suffix = Vec::with_capacity(wps.len() - i);
+            suffix.push(mid);
+            suffix.extend_from_slice(&wps[i + 1..]);
+            return (prefix, suffix);
+        }
+        prefix.push(wps[i + 1]);
+        acc = next_acc;
+    }
+    (wps.to_vec(), Vec::new())
 }
 
 #[cfg(test)]

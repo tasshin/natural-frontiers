@@ -1996,17 +1996,24 @@ impl Hinterland {
     }
 
     /// Credit `prod` produced at `at` to `owner`'s ports within
-    /// [`PORT_HINTERLAND_KM`]. Each port's proximity weight is
-    /// `w_k = 1 / (1 + (d_k / 180 km)^2)`; the cell exports the fraction its
-    /// *nearest* port can reach (`max w_k`), split among the ports in
-    /// proportion to `w_k`. Sister ports therefore divide a shared basin, and a
-    /// second harbour only adds the coverage it is genuinely closer to.
-    fn spread(&self, owner: usize, at: Vec3, prod: f32, out: &mut [f32]) {
+    /// [`PORT_HINTERLAND_KM`], plus any direct road/rail port corridors
+    /// (`extra_links`: `(port_idx, corridor_reach)`). Each port's weight is
+    /// `max(proximity_w, corridor_reach)`; total credited wealth is capped at
+    /// `prod * max(w_k)` and split proportionally to `w_k`, so linking one city
+    /// to multiple ports divides its export pool rather than duplicating it.
+    fn spread_with_links(
+        &self,
+        owner: usize,
+        at: Vec3,
+        prod: f32,
+        extra_links: &[(usize, f32)],
+        out: &mut [f32],
+    ) {
         if prod <= 0.0 {
             return;
         }
-        let mut hits: [(usize, f32); 16] = [(0, 0.0); 16];
-        let (mut n, mut sum, mut reach) = (0usize, 0.0f32, 0.0f32);
+        let mut hits: [(usize, f32); 24] = [(0, 0.0); 24];
+        let mut n = 0usize;
         for (k, &(o, u)) in self.ports.iter().enumerate() {
             if o != owner {
                 continue;
@@ -2020,16 +2027,42 @@ impl Hinterland {
             if n < hits.len() {
                 hits[n] = (k, w);
                 n += 1;
-                sum += w;
-                reach = reach.max(w);
             }
+        }
+        for &(pi, rw) in extra_links {
+            if rw <= 0.0 || pi >= out.len() {
+                continue;
+            }
+            if let Some(slot) = hits[..n].iter_mut().find(|(k, _)| *k == pi) {
+                slot.1 = slot.1.max(rw);
+            } else if n < hits.len() {
+                hits[n] = (pi, rw);
+                n += 1;
+            }
+        }
+        let mut sum = 0.0f32;
+        let mut reach = 0.0f32;
+        for &(_, w) in &hits[..n] {
+            sum += w;
+            reach = reach.max(w);
         }
         if sum <= 0.0 {
             return;
         }
+        reach = reach.min(1.0);
         for &(k, w) in &hits[..n] {
             out[k] += prod * reach * w / sum;
         }
+    }
+
+    /// Credit `prod` produced at `at` to `owner`'s ports within
+    /// [`PORT_HINTERLAND_KM`]. Each port's proximity weight is
+    /// `w_k = 1 / (1 + (d_k / 180 km)^2)`; the cell exports the fraction its
+    /// *nearest* port can reach (`max w_k`), split among the ports in
+    /// proportion to `w_k`. Sister ports therefore divide a shared basin, and a
+    /// second harbour only adds the coverage it is genuinely closer to.
+    fn spread(&self, owner: usize, at: Vec3, prod: f32, out: &mut [f32]) {
+        self.spread_with_links(owner, at, prod, &[], out);
     }
 }
 
@@ -5206,13 +5239,21 @@ impl Campaign {
                 .min(0.50);
             let lb = land_basin.get(k).copied().unwrap_or(0.0);
             let prod = EXPORT_CITY_RATE * lb * (0.25 + 0.30 * c.size) * (bmult + road_bonus);
-            hinterland.spread(c.owner, latlon_to_unit(c.lat, c.lon), prod, &mut wealth);
-            // Direct City <-> Port road/rail corridors channel inland export wealth straight to that harbour.
+            // Direct City <-> Port road/rail corridors expand a city's export reach to linked
+            // harbours, sharing the city's export pool proportionally (never multiplying `prod`
+            // across multiple ports).
+            let mut port_links: Vec<(usize, f32)> = Vec::new();
             for r in &self.roads {
                 let port_id = if r.from == site {
-                    match r.to { SiteRef::Port(pid_p) => Some(pid_p), _ => None }
+                    match r.to {
+                        SiteRef::Port(pid_p) => Some(pid_p),
+                        _ => None,
+                    }
                 } else if r.to == site {
-                    match r.from { SiteRef::Port(pid_p) => Some(pid_p), _ => None }
+                    match r.from {
+                        SiteRef::Port(pid_p) => Some(pid_p),
+                        _ => None,
+                    }
                 } else {
                     None
                 };
@@ -5221,16 +5262,17 @@ impl Campaign {
                         if let Some(pi) = self.ports.iter().position(|p| p.id == pid_p) {
                             let po = self.ports[pi].owner;
                             if po == c.owner || friend_mat[c.owner.min(n - 1)][po.min(n - 1)] {
-                                let feed_frac = match r.tier {
-                                    RoadTier::Road => 0.25,
-                                    RoadTier::Rail => 0.50,
-                                };
-                                wealth[pi] += prod * feed_frac * r.throughput;
+                                let corridor_reach = match r.tier {
+                                    RoadTier::Road => 0.45,
+                                    RoadTier::Rail => 0.85,
+                                } * r.throughput;
+                                port_links.push((pi, corridor_reach));
                             }
                         }
                     }
                 }
             }
+            hinterland.spread_with_links(c.owner, latlon_to_unit(c.lat, c.lon), prod, &port_links, &mut wealth);
         }
         for (port, w) in self.ports.iter_mut().zip(wealth) {
             let custom_mult = if port.has_building(PortBuilding::CustomHouse) { 1.35 } else { 1.0 };
@@ -15126,5 +15168,53 @@ mod tests {
         c.ai_act(w, &snap, aus);
         let unis = c.cities.iter().filter(|x| x.owner == aus && x.has_building(CityBuilding::University)).count();
         assert_eq!(unis, 1, "AI should spend saved cash on its first University");
+    }
+
+    #[test]
+    fn rail_port_export_feed_splits_across_multiple_ports_without_duplicating() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        c.polities[0].treasury = 2000.0;
+        let paris_id = c.cities.iter().find(|x| x.name == "Paris").unwrap().id;
+        let marseille_id = c.ports.iter().find(|x| x.name == "Marseille").unwrap().id;
+        let brest_id = c.ports.iter().find(|x| x.name == "Brest").unwrap().id;
+        // Isolate France's single inland city (Paris, >420 km from both ports) to test conservation cleanly.
+        c.cities.retain(|x| x.id == paris_id);
+        c.ports.retain(|p| p.id == marseille_id || p.id == brest_id);
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+
+        let m0 = c.port(marseille_id).unwrap().export_wealth;
+        let b0 = c.port(brest_id).unwrap().export_wealth;
+
+        // 1. Rail Paris <-> Marseille: unlocks Paris's inland exports to Marseille.
+        c.build_road(w, 0, SiteRef::City(paris_id), SiteRef::Port(marseille_id), RoadTier::Rail).unwrap();
+        c.on_snapshot(&snap);
+        let m1 = c.port(marseille_id).unwrap().export_wealth;
+        let b1 = c.port(brest_id).unwrap().export_wealth;
+        let gain_one = (m1 - m0) + (b1 - b0);
+        assert!(
+            m1 > m0 + 0.15,
+            "First city-to-port rail should channel inland Paris exports to Marseille ({m0:.3} -> {m1:.3})"
+        );
+
+        // 2. Add second rail Paris <-> Brest: splits Paris's export pool across both harbours
+        // instead of duplicating `prod` into each port.
+        c.build_road(w, 0, SiteRef::City(paris_id), SiteRef::Port(brest_id), RoadTier::Rail).unwrap();
+        c.on_snapshot(&snap);
+        let m2 = c.port(marseille_id).unwrap().export_wealth;
+        let b2 = c.port(brest_id).unwrap().export_wealth;
+        let gain_two = (m2 - m0) + (b2 - b0);
+
+        assert!(
+            m2 < m1 - 0.05 && b2 > b1 + 0.05,
+            "Adding a second rail port must share Paris's exports between Marseille ({m1:.3} -> {m2:.3}) and Brest ({b1:.3} -> {b2:.3})"
+        );
+        // Combined export gain may rise modestly from the capped +0.20 hub road_bonus,
+        // but must stay far below 1.35x of the single-port gain (never ~2x duplication).
+        assert!(
+            gain_two < gain_one * 1.35,
+            "Two rail ports must split rather than duplicate inland city exports (one={gain_one:.3}, two={gain_two:.3})"
+        );
     }
 }

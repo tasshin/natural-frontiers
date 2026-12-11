@@ -243,6 +243,9 @@ struct UnitBadge {
     anchor: Pos2,
     pos: Pos2,
     fanned: bool,
+    moving: bool,
+    vel_km_per_day: f32,
+    vel_bearing: f32,
 }
 
 impl UnitBadge {
@@ -1645,9 +1648,9 @@ impl App {
         SiteAttackStatus::Calm
     }
 
-    /// Deterministically fan out clustered armies/fleets (and nudge units sitting
-    /// directly over cities/ports) so grouped badges never overlap and cities
-    /// stay visible and clickable underneath.
+    /// Deterministically fan out stacked stationary units (and co-moving stacks
+    /// of the same realm) while keeping moving units pinned to their true screen
+    /// anchors so passing other ships/armies never visually slows or drags them.
     fn layout_units(&self, rect: Rect) -> Vec<UnitBadge> {
         let me = self.player();
         let c = &self.campaign;
@@ -1656,11 +1659,47 @@ impl App {
         let units = c
             .armies
             .iter()
-            .map(|a| (PursuitTarget::Army(a.id), UnitKind::Army, a.id, a.owner, a.lat, a.lon))
-            .chain(c.fleets.iter().map(|f| (PursuitTarget::Fleet(f.id), UnitKind::Fleet, f.id, f.owner, f.lat, f.lon)))
-            .chain(c.scouts.iter().map(|s| (PursuitTarget::Scout(s.id), UnitKind::Scout, s.id, s.owner, s.lat, s.lon)));
+            .map(|a| {
+                (
+                    PursuitTarget::Army(a.id),
+                    UnitKind::Army,
+                    a.id,
+                    a.owner,
+                    a.lat,
+                    a.lon,
+                    !a.waypoints.is_empty() && a.landing_penalty_days <= 0.0,
+                    a.vel_km_per_day,
+                    a.vel_bearing,
+                )
+            })
+            .chain(c.fleets.iter().map(|f| {
+                (
+                    PursuitTarget::Fleet(f.id),
+                    UnitKind::Fleet,
+                    f.id,
+                    f.owner,
+                    f.lat,
+                    f.lon,
+                    !f.waypoints.is_empty(),
+                    f.vel_km_per_day,
+                    f.vel_bearing,
+                )
+            }))
+            .chain(c.scouts.iter().map(|s| {
+                (
+                    PursuitTarget::Scout(s.id),
+                    UnitKind::Scout,
+                    s.id,
+                    s.owner,
+                    s.lat,
+                    s.lon,
+                    !s.waypoints.is_empty(),
+                    s.vel_km_per_day,
+                    s.vel_bearing,
+                )
+            }));
         let mut badges: Vec<UnitBadge> = Vec::new();
-        for (unit, kind, id, owner, lat, lon) in units {
+        for (unit, kind, id, owner, lat, lon, moving, vel_km_per_day, vel_bearing) in units {
             if !seen(owner, lat, lon) {
                 continue;
             }
@@ -1673,10 +1712,12 @@ impl App {
                     anchor: sp,
                     pos: sp,
                     fanned: false,
+                    moving,
+                    vel_km_per_day,
+                    vel_bearing,
                 });
             }
         }
-        badges.sort_by_key(|b| (b.owner != me, b.owner, b.kind, b.id));
 
         let mut sites: Vec<Pos2> = Vec::new();
         for ci in &self.campaign.cities {
@@ -1690,111 +1731,7 @@ impl App {
             }
         }
 
-        // Single-linkage clustering in screen space so grouped units fan cleanly.
-        let n = badges.len();
-        let mut visited = vec![false; n];
-        for i in 0..n {
-            if visited[i] {
-                continue;
-            }
-            let mut cluster = vec![i];
-            visited[i] = true;
-            let mut head = 0;
-            while head < cluster.len() {
-                let u = cluster[head];
-                head += 1;
-                for j in 0..n {
-                    if !visited[j] && badges[u].anchor.distance(badges[j].anchor) < 28.0 {
-                        visited[j] = true;
-                        cluster.push(j);
-                    }
-                }
-            }
-            if cluster.len() == 1 {
-                let b = &mut badges[cluster[0]];
-                if let Some(site) = sites.iter().copied().find(|s| s.distance(b.anchor) < 15.0) {
-                    let dir = b.anchor - site;
-                    let off = if dir.length_sq() > 9.0 {
-                        dir.normalized() * 24.0
-                    } else {
-                        egui::vec2(23.0, -10.0)
-                    };
-                    b.pos = site + off;
-                    b.fanned = true;
-                }
-                continue;
-            }
-
-            cluster.sort_unstable();
-            let mut sum = Vec2::ZERO;
-            for &idx in &cluster {
-                sum += badges[idx].anchor.to_vec2();
-            }
-            let centroid = (sum / cluster.len() as f32).to_pos2();
-            let near_site = sites
-                .iter()
-                .copied()
-                .min_by(|a, b| a.distance(centroid).total_cmp(&b.distance(centroid)))
-                .filter(|s| s.distance(centroid) < 24.0);
-
-            let k = cluster.len();
-            if let Some(site) = near_site {
-                // Fan cleanly in a ring around the city/port so the site dot & siege ring stay wide open.
-                let radius = (28.0 + (k.saturating_sub(4) as f32) * 4.5).min(46.0);
-                for (slot, &idx) in cluster.iter().enumerate() {
-                    let angle = -std::f32::consts::FRAC_PI_4 + (slot as f32 / k as f32) * std::f32::consts::TAU;
-                    badges[idx].pos = site + egui::vec2(angle.cos() * radius, angle.sin() * radius);
-                    badges[idx].fanned = true;
-                }
-            } else {
-                // Tidy compact horizontal strip / 2-row grid with zero overlap.
-                let cols = k.min(3);
-                let rows = (k + cols - 1) / cols;
-                let step_x = 34.0;
-                let step_y = 27.0;
-                for (slot, &idx) in cluster.iter().enumerate() {
-                    let row = slot / cols;
-                    let col = slot % cols;
-                    let row_len = if row + 1 == rows && k % cols != 0 { k % cols } else { cols };
-                    let x = (col as f32 - (row_len as f32 - 1.0) * 0.5) * step_x;
-                    let y = (row as f32 - (rows as f32 - 1.0) * 0.5) * step_y;
-                    badges[idx].pos = centroid + egui::vec2(x, y);
-                    badges[idx].fanned = true;
-                }
-            }
-        }
-
-        // Final pairwise separation so adjacent clusters (e.g., an army at a coastal
-        // city next to fleets fighting outside its harbor) never overlap each other.
-        let min_x = 34.0_f32;
-        let min_y = 26.0_f32;
-        for _ in 0..6 {
-            let mut moved = false;
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let delta = badges[j].pos - badges[i].pos;
-                    let ox = min_x - delta.x.abs();
-                    let oy = min_y - delta.y.abs();
-                    if ox > 0.0 && oy > 0.0 {
-                        let push = if ox < oy {
-                            let s = if delta.x >= 0.0 { 1.0 } else { -1.0 };
-                            egui::vec2(s * (ox * 0.5 + 0.5), 0.0)
-                        } else {
-                            let s = if delta.y >= 0.0 { 1.0 } else { -1.0 };
-                            egui::vec2(0.0, s * (oy * 0.5 + 0.5))
-                        };
-                        badges[i].pos -= push;
-                        badges[j].pos += push;
-                        badges[i].fanned = true;
-                        badges[j].fanned = true;
-                        moved = true;
-                    }
-                }
-            }
-            if !moved {
-                break;
-            }
-        }
+        layout_unit_badges(&mut badges, &sites, me);
         badges
     }
 
@@ -7054,6 +6991,171 @@ fn summarize_unit_counts(units: &[PursuitTarget]) -> String {
     }
 }
 
+fn fan_grid_cluster(badges: &mut [UnitBadge], cluster: &[usize], centroid: Pos2) {
+    let k = cluster.len();
+    let cols = k.min(3);
+    let rows = (k + cols - 1) / cols;
+    let step_x = 34.0;
+    let step_y = 27.0;
+    for (slot, &idx) in cluster.iter().enumerate() {
+        let row = slot / cols;
+        let col = slot % cols;
+        let row_len = if row + 1 == rows && k % cols != 0 { k % cols } else { cols };
+        let x = (col as f32 - (row_len as f32 - 1.0) * 0.5) * step_x;
+        let y = (row as f32 - (rows as f32 - 1.0) * 0.5) * step_y;
+        badges[idx].pos = centroid + egui::vec2(x, y);
+        badges[idx].fanned = true;
+    }
+}
+
+fn co_moving_stack(a: &UnitBadge, b: &UnitBadge) -> bool {
+    if !a.moving || !b.moving || a.owner != b.owner || a.anchor.distance(b.anchor) >= 10.0 {
+        return false;
+    }
+    if a.vel_km_per_day < 1.0 && b.vel_km_per_day < 1.0 {
+        return true;
+    }
+    if a.vel_km_per_day < 1.0 || b.vel_km_per_day < 1.0 {
+        return false;
+    }
+    let v_min = a.vel_km_per_day.min(b.vel_km_per_day);
+    let v_max = a.vel_km_per_day.max(b.vel_km_per_day);
+    v_min >= 0.95 * v_max && (a.vel_bearing - b.vel_bearing).cos() >= 0.965
+}
+
+fn layout_unit_badges(badges: &mut [UnitBadge], sites: &[Pos2], me: usize) {
+    badges.sort_by_key(|b| (b.owner != me, b.owner, b.kind, b.id));
+    let n = badges.len();
+
+    // Pass 1: Stationary units cluster around shared spots / cities / ports and separate cleanly.
+    let mut visited = vec![false; n];
+    for i in 0..n {
+        if visited[i] || badges[i].moving {
+            continue;
+        }
+        let mut cluster = vec![i];
+        visited[i] = true;
+        let mut head = 0;
+        while head < cluster.len() {
+            let u = cluster[head];
+            head += 1;
+            for j in 0..n {
+                if !visited[j] && !badges[j].moving && badges[u].anchor.distance(badges[j].anchor) < 28.0 {
+                    visited[j] = true;
+                    cluster.push(j);
+                }
+            }
+        }
+        if cluster.len() == 1 {
+            let b = &mut badges[cluster[0]];
+            if let Some(site) = sites.iter().copied().find(|s| s.distance(b.anchor) < 15.0) {
+                let dir = b.anchor - site;
+                let off = if dir.length_sq() > 9.0 {
+                    dir.normalized() * 24.0
+                } else {
+                    egui::vec2(23.0, -10.0)
+                };
+                b.pos = site + off;
+                b.fanned = true;
+            }
+            continue;
+        }
+
+        cluster.sort_unstable();
+        let mut sum = Vec2::ZERO;
+        for &idx in &cluster {
+            sum += badges[idx].anchor.to_vec2();
+        }
+        let centroid = (sum / cluster.len() as f32).to_pos2();
+        let near_site = sites
+            .iter()
+            .copied()
+            .min_by(|a, b| a.distance(centroid).total_cmp(&b.distance(centroid)))
+            .filter(|s| s.distance(centroid) < 24.0);
+
+        let k = cluster.len();
+        if let Some(site) = near_site {
+            // Fan cleanly in a ring around the city/port so the site dot & siege ring stay wide open.
+            let radius = (28.0 + (k.saturating_sub(4) as f32) * 4.5).min(46.0);
+            for (slot, &idx) in cluster.iter().enumerate() {
+                let angle = -std::f32::consts::FRAC_PI_4 + (slot as f32 / k as f32) * std::f32::consts::TAU;
+                badges[idx].pos = site + egui::vec2(angle.cos() * radius, angle.sin() * radius);
+                badges[idx].fanned = true;
+            }
+        } else {
+            fan_grid_cluster(badges, &cluster, centroid);
+        }
+    }
+
+    // Final pairwise separation among stationary units so adjacent stationary clusters
+    // never overlap, while moving units glide past at true speed without dragging anything.
+    let min_x = 34.0_f32;
+    let min_y = 26.0_f32;
+    for _ in 0..6 {
+        let mut moved = false;
+        for i in 0..n {
+            if badges[i].moving {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if badges[j].moving {
+                    continue;
+                }
+                let delta = badges[j].pos - badges[i].pos;
+                let ox = min_x - delta.x.abs();
+                let oy = min_y - delta.y.abs();
+                if ox > 0.0 && oy > 0.0 {
+                    let push = if ox < oy {
+                        let s = if delta.x >= 0.0 { 1.0 } else { -1.0 };
+                        egui::vec2(s * (ox * 0.5 + 0.5), 0.0)
+                    } else {
+                        let s = if delta.y >= 0.0 { 1.0 } else { -1.0 };
+                        egui::vec2(0.0, s * (oy * 0.5 + 0.5))
+                    };
+                    badges[i].pos -= push;
+                    badges[j].pos += push;
+                    badges[i].fanned = true;
+                    badges[j].fanned = true;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    // Pass 2: Moving units stay at their true anchor, except tight same-owner stacks
+    // traveling together at matching speed and heading (whose centroid moves at 1x speed).
+    for i in 0..n {
+        if visited[i] || !badges[i].moving {
+            continue;
+        }
+        let mut cluster = vec![i];
+        visited[i] = true;
+        let mut head = 0;
+        while head < cluster.len() {
+            let u = cluster[head];
+            head += 1;
+            for j in 0..n {
+                if !visited[j] && co_moving_stack(&badges[u], &badges[j]) {
+                    visited[j] = true;
+                    cluster.push(j);
+                }
+            }
+        }
+        if cluster.len() >= 2 {
+            cluster.sort_unstable();
+            let mut sum = Vec2::ZERO;
+            for &idx in &cluster {
+                sum += badges[idx].anchor.to_vec2();
+            }
+            let centroid = (sum / cluster.len() as f32).to_pos2();
+            fan_grid_cluster(badges, &cluster, centroid);
+        }
+    }
+}
+
 fn load_arg() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -7113,4 +7215,99 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fleet_badge(id: u32, owner: usize, x: f32, y: f32, moving: bool, speed: f32, bearing: f32) -> UnitBadge {
+        let p = egui::pos2(x, y);
+        UnitBadge {
+            unit: PursuitTarget::Fleet(id),
+            owner,
+            kind: UnitKind::Fleet,
+            id,
+            anchor: p,
+            pos: p,
+            fanned: false,
+            moving,
+            vel_km_per_day: speed,
+            vel_bearing: bearing,
+        }
+    }
+
+    #[test]
+    fn moving_ship_passing_stationary_allied_ship_has_no_slowdown_or_drag() {
+        for step in -40..=40 {
+            let px = 200.0 + step as f32;
+            let mut badges = vec![
+                fleet_badge(1, 0, px, 200.0, true, 160.0, 0.5),
+                fleet_badge(2, 1, 200.0, 200.0, false, 0.0, 0.0),
+            ];
+            layout_unit_badges(&mut badges, &[], 0);
+            let mine = badges.iter().find(|b| b.id == 1).unwrap();
+            let ally = badges.iter().find(|b| b.id == 2).unwrap();
+            assert_eq!(mine.pos, mine.anchor, "moving player ship dragged at step {step}");
+            assert!(!mine.fanned, "moving player ship should not fan at step {step}");
+            assert_eq!(ally.pos, ally.anchor, "stationary allied ship dragged at step {step}");
+            assert!(!ally.fanned);
+        }
+    }
+
+    #[test]
+    fn moving_ship_passing_moving_allied_ship_has_no_drag() {
+        let mut badges = vec![
+            fleet_badge(1, 0, 200.0, 200.0, true, 160.0, 1.0),
+            fleet_badge(2, 1, 202.0, 200.0, true, 160.0, 1.0),
+        ];
+        layout_unit_badges(&mut badges, &[], 0);
+        for b in &badges {
+            assert_eq!(b.pos, b.anchor);
+            assert!(!b.fanned);
+        }
+    }
+
+    #[test]
+    fn co_moving_same_owner_stack_fans_without_slowdown() {
+        let mut t0 = vec![
+            fleet_badge(1, 0, 100.0, 200.0, true, 160.0, 0.0),
+            fleet_badge(2, 0, 100.0, 200.0, true, 160.0, 0.0),
+        ];
+        let mut t1 = vec![
+            fleet_badge(1, 0, 125.0, 200.0, true, 160.0, 0.0),
+            fleet_badge(2, 0, 125.0, 200.0, true, 160.0, 0.0),
+        ];
+        layout_unit_badges(&mut t0, &[], 0);
+        layout_unit_badges(&mut t1, &[], 0);
+        assert!(t0[0].pos.distance(t0[1].pos) >= 33.0, "co-moving stack should fan cleanly");
+        assert!((t1[0].pos.x - t0[0].pos.x - 25.0).abs() < 1e-4, "co-moving stack moves at 1x speed");
+        assert!((t1[1].pos.x - t0[1].pos.x - 25.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn faster_own_ship_overtaking_slower_own_ship_has_no_drag() {
+        let mut badges = vec![
+            fleet_badge(1, 0, 200.0, 200.0, true, 160.0, 0.0),
+            fleet_badge(2, 0, 204.0, 200.0, true, 125.0, 0.0),
+        ];
+        layout_unit_badges(&mut badges, &[], 0);
+        for b in &badges {
+            assert_eq!(b.pos, b.anchor);
+            assert!(!b.fanned);
+        }
+    }
+
+    #[test]
+    fn stationary_stacked_ships_and_port_still_fan_cleanly() {
+        let port = egui::pos2(200.0, 200.0);
+        let mut badges = vec![
+            fleet_badge(1, 0, 200.0, 200.0, false, 0.0, 0.0),
+            fleet_badge(2, 1, 204.0, 200.0, false, 0.0, 0.0),
+        ];
+        layout_unit_badges(&mut badges, &[port], 0);
+        assert!(badges[0].pos.distance(port) >= 24.0);
+        assert!(badges[1].pos.distance(port) >= 24.0);
+        assert!(badges[0].pos.distance(badges[1].pos) >= 26.0);
+    }
 }

@@ -13737,6 +13737,40 @@ mod tests {
     }
 
     #[test]
+    fn allied_fleets_do_not_engage_or_slow_player_fleets() {
+        let w = world();
+        let mut solo = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let mut with_ally = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let mut snap = FieldSnapshot::new();
+        snap.sea.fill([0.7; MAX_POLITIES]);
+        snap.land.fill([0.7; MAX_POLITIES]);
+
+        let start = deg(41.2, 4.2);
+        let goal = deg(38.8, 7.5);
+        for c in [&mut solo, &mut with_ally] {
+            c.set_relation_state(0, 1, DipState::Alliance, 0.0);
+            c.fleets.clear();
+            c.armies.clear();
+            c.seed_fleet(w, 0, "Escadre", start);
+            let fid = c.fleets[0].id;
+            c.order_fleet(w, fid, goal.0, goal.1).unwrap();
+        }
+        // Park an allied squadron directly across the player's track (well inside FLEET_ENGAGE_KM).
+        with_ally.seed_fleet(w, 1, "Allied Patrol", deg(40.8, 4.8));
+
+        for _ in 0..8 {
+            solo.tick(0.25, w, &snap);
+            with_ally.tick(0.25, w, &snap);
+        }
+        let f_solo = solo.fleets.iter().find(|f| f.owner == 0).unwrap();
+        let f_ally = with_ally.fleets.iter().find(|f| f.owner == 0).unwrap();
+        assert!(!f_ally.in_combat, "Allied squadron must never trigger combat drag");
+        assert!(f_ally.pursue.is_none(), "Engage posture must never latch onto an allied squadron");
+        let diff_km = great_circle_km(f_solo.lat, f_solo.lon, f_ally.lat, f_ally.lon);
+        assert!(diff_km < 1e-2, "Player fleet position drifted by {diff_km:.3} km near an allied fleet");
+    }
+
+    #[test]
     fn postures_control_engagement_latching_and_retreats() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");

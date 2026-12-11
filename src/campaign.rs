@@ -773,7 +773,7 @@ pub struct Port {
     /// (`own_trade + transit_cargo`) plus a small lifeline while any connected
     /// lane is open. Drives the port's land source and harbour sailor pool.
     pub incoming_lane_feed: f32,
-    /// 0 = open sea lanes, 1 = fully blockaded.
+    /// 0 = open harbour mouth, 1 = fully blockaded by hostile sea control.
     pub blockade: f32,
     pub siege: f32,
     pub siege_by: Option<usize>,
@@ -6220,17 +6220,14 @@ impl Campaign {
             }
         }
 
-        // Ports: land pump from the cargo actually handled; blockade from the
-        // connected legs and hostile water at the harbour mouth.
+        // Ports: land pump from the cargo actually handled; blockade from
+        // hostile water at the harbour mouth (choked lanes cut feed/trade
+        // without freezing uncontested harbours).
         for port in &mut self.ports {
-            let (mut thr_sum, mut count, mut open) = (0.0, 0, false);
-            for l in &self.lanes {
-                if l.from_port_id == port.id || l.to_port_id == port.id {
-                    thr_sum += l.throughput;
-                    count += 1;
-                    open |= l.throughput > 0.5;
-                }
-            }
+            let open = self
+                .lanes
+                .iter()
+                .any(|l| (l.from_port_id == port.id || l.to_port_id == port.id) && l.throughput > 0.5);
             let lifeline = if open { FEED_LIFELINE } else { 0.0 };
             let target = ((port.own_trade + port.transit_cargo) / FEED_PER_GOLD + lifeline).clamp(0.0, 2.0);
             port.incoming_lane_feed = (port.incoming_lane_feed + (target - port.incoming_lane_feed) * rate).clamp(0.0, 2.0);
@@ -6250,9 +6247,8 @@ impl Campaign {
                 }
             }
             let local = smoothstep(0.05, 0.40, hostile - friendly);
-            let lane_block = if count > 0 { 1.0 - thr_sum / count as f32 } else { 0.0 };
             let fort_scale = if port.has_building(PortBuilding::HarbourFort) { 0.65 } else { 1.0 };
-            port.blockade = (lane_block.max(local) * fort_scale).clamp(0.0, 1.0);
+            port.blockade = (local * fort_scale).clamp(0.0, 1.0);
         }
 
         for p in self.polities.iter_mut().take(MAX_POLITIES) {
@@ -13131,11 +13127,14 @@ mod tests {
         for &(la, lo) in &lane.waypoints {
             assert!(w.nearest_water_near(la, lo, c.era, 1).is_some());
         }
-        // Unopposed lanes run at full throughput.
+        // Unopposed lanes run at full throughput and feed Marseille's lifeline.
         let mut snap = FieldSnapshot::new();
         c.on_snapshot(&snap);
         assert!(c.lanes.iter().all(|l| l.throughput > 0.95));
-        // A British blockade squadron parked at Gibraltar strangles the French lane.
+        let open_feed = c.ports.iter().find(|p| p.name == "Marseille").unwrap().incoming_lane_feed;
+        assert!(open_feed >= FEED_LIFELINE * 0.9, "open feed {open_feed}");
+        // A British squadron parked at Gibraltar strangles the French lane and
+        // cuts Marseille's feed, without blockading Marseille's uncontested harbour.
         for (i, cell) in snap.sea.iter_mut().enumerate() {
             let (x, y) = (i % SNAP_W, i / SNAP_W);
             let (lat, lon) = crate::continuum::uv_to_latlon((x as f32 + 0.5) / SNAP_W as f32, (y as f32 + 0.5) / SNAP_H as f32);
@@ -13154,7 +13153,21 @@ mod tests {
         let choke = lane.min_security_pos.expect("choke point recorded");
         assert!(great_circle_km(choke.0, choke.1, 35.95_f32.to_radians(), (-5.6_f32).to_radians()) < 350.0);
         let m = c.ports.iter().find(|p| p.name == "Marseille").unwrap();
-        assert!(m.blockade > 0.4, "Marseille blockade {}", m.blockade);
+        assert!(m.incoming_lane_feed < 0.05, "choked Marseille feed {}", m.incoming_lane_feed);
+        assert!(m.blockade < 0.05, "distant Gibraltar choke must not blockade Marseille ({})", m.blockade);
+        let (m_wlat, m_wlon) = (m.water_lat, m.water_lon);
+        // Hostile sea control directly off Marseille's harbour mouth DOES blockade it.
+        for (i, cell) in snap.sea.iter_mut().enumerate() {
+            let (x, y) = (i % SNAP_W, i / SNAP_W);
+            let (lat, lon) = crate::continuum::uv_to_latlon((x as f32 + 0.5) / SNAP_W as f32, (y as f32 + 0.5) / SNAP_H as f32);
+            if great_circle_km(lat, lon, m_wlat, m_wlon) < 250.0 {
+                cell.set(1, 1.2);
+            }
+        }
+        c.sim_days += 1.0;
+        c.on_snapshot(&snap);
+        let m = c.ports.iter().find(|p| p.name == "Marseille").unwrap();
+        assert!(m.blockade > 0.8, "close blockade at Marseille harbour mouth ({})", m.blockade);
         let (land, _) = c.build_gpu_sources();
         assert!(!land.is_empty());
     }

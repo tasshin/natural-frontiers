@@ -793,8 +793,20 @@ impl UnitPosture {
     }
 }
 
-fn is_default_posture(p: &UnitPosture) -> bool {
-    p.is_engage()
+fn default_army_posture() -> UnitPosture {
+    UnitPosture::Hold
+}
+
+fn is_default_army_posture(p: &UnitPosture) -> bool {
+    *p == UnitPosture::Hold
+}
+
+fn default_fleet_posture() -> UnitPosture {
+    UnitPosture::Engage
+}
+
+fn is_default_fleet_posture(p: &UnitPosture) -> bool {
+    *p == UnitPosture::Engage
 }
 
 fn is_zero_f32(v: &f32) -> bool {
@@ -848,8 +860,9 @@ pub struct Army {
     /// `sim_days` when the current command was first issued (allows free revisions while paused / within grace).
     #[serde(default = "default_editable_day")]
     pub order_editable_day: f64,
-    /// Standing tactical posture (`Engage` auto-tracks hostiles in range; `Hold` stays on order/station).
-    #[serde(default, skip_serializing_if = "is_default_posture")]
+    /// Standing tactical posture (`Hold` by default so corps preserve terrain/trench defense;
+    /// `Engage` auto-tracks hostiles in range).
+    #[serde(default = "default_army_posture", skip_serializing_if = "is_default_army_posture")]
     pub posture: UnitPosture,
     /// Normalized field entrenchment (`0.0..=1.0`), multiplied by polity Warfare tech cap.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -1012,8 +1025,8 @@ pub struct Fleet {
     pub order_cooldown: f32,
     #[serde(default = "default_editable_day")]
     pub order_editable_day: f64,
-    /// Standing tactical posture (`Engage` auto-tracks hostiles in range; `Hold` stays on order/station).
-    #[serde(default, skip_serializing_if = "is_default_posture")]
+    /// Standing tactical posture (`Engage` by default to patrol/intercept; `Hold` stays on order/station).
+    #[serde(default = "default_fleet_posture", skip_serializing_if = "is_default_fleet_posture")]
     pub posture: UnitPosture,
     /// Observed movement speed (km/day) from the last tick (for fog-honest intercept math).
     #[serde(skip)]
@@ -2368,7 +2381,7 @@ impl Campaign {
             merge_repath_cd: 0.0,
             order_cooldown: 0.0,
             order_editable_day: default_editable_day(),
-            posture: UnitPosture::Engage,
+            posture: UnitPosture::Hold,
             entrenchment: 0.0,
             vel_km_per_day: 0.0,
             vel_bearing: 0.0,
@@ -6293,7 +6306,7 @@ impl Campaign {
             merge_repath_cd: 0.0,
             order_cooldown: 0.0,
             order_editable_day: default_editable_day(),
-            posture: UnitPosture::Engage,
+            posture: UnitPosture::Hold,
             entrenchment: 0.0,
             vel_km_per_day: 0.0,
             vel_bearing: 0.0,
@@ -10183,17 +10196,8 @@ impl Campaign {
                 }
             }
         }
-        // Healthy idle AI armies return to `Engage` posture once back in fighting shape.
-        for a in &mut self.armies {
-            if a.owner == pid
-                && a.posture == UnitPosture::Hold
-                && a.waypoints.is_empty()
-                && a.men_k >= 16.0
-                && !matches!(a.supply, SupplyStatus::CutOff)
-            {
-                a.posture = UnitPosture::Engage;
-            }
-        }
+        // AI armies stay in `Hold` posture by default so garrisons keep city walls and trenches;
+        // 2b/2c issue explicit pursuit orders whenever the AI decides to sally or intercept.
 
         // 2b. Coordinated multi-corps defense of EVERY under-covered threatened site.
         for t in &threats {
@@ -13781,12 +13785,12 @@ mod tests {
         c.set_unit_posture(PursuitTarget::Fleet(fr_id), UnitPosture::Hold);
         assert_eq!(c.fleet(fr_id).unwrap().pursue, None);
 
-        // 2. Army posture: Engage auto-latches enemy land army within ARMY_ENGAGE_KM, Hold ignores.
+        // 2. Army posture: armies default to Hold (keeps trenches/city defense); Engage auto-latches within ARMY_ENGAGE_KM.
         c.seed_army(w, 0, "FR Corps", deg(48.8, 3.0));
         c.seed_army(w, 2, "AUS Corps", deg(48.8, 4.1)); // ~80 km away
         let (fa, ea) = (c.armies[0].id, c.armies[1].id);
-        c.armies[0].posture = UnitPosture::Hold;
-        c.armies[1].posture = UnitPosture::Hold;
+        assert_eq!(c.armies[0].posture, UnitPosture::Hold, "Seeded armies should default to Hold");
+        assert_eq!(c.armies[1].posture, UnitPosture::Hold, "Seeded armies should default to Hold");
         c.refresh_vision();
         c.tick(0.25, w, &snap);
         assert_eq!(c.army(fa).unwrap().pursue, None, "Hold army stays put");
@@ -13876,13 +13880,16 @@ mod tests {
     fn posture_and_entrenchment_round_trip_and_legacy_defaults() {
         let w = world();
         let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
-        c.armies[0].posture = UnitPosture::Hold;
+        assert_eq!(c.armies[0].posture, UnitPosture::Hold, "Armies default to Hold");
+        assert_eq!(c.fleets[0].posture, UnitPosture::Engage, "Fleets default to Engage");
+        // Flip both away from their defaults to confirm non-default serialization round-trips.
+        c.armies[0].posture = UnitPosture::Engage;
         c.armies[0].entrenchment = 0.75;
         c.fleets[0].posture = UnitPosture::Hold;
 
         let json = serde_json::to_string(&c).unwrap();
         let back: Campaign = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.armies[0].posture, UnitPosture::Hold);
+        assert_eq!(back.armies[0].posture, UnitPosture::Engage);
         assert!((back.armies[0].entrenchment - 0.75).abs() < 1e-4);
         assert_eq!(back.fleets[0].posture, UnitPosture::Hold);
 
@@ -13892,7 +13899,7 @@ mod tests {
         v["armies"][0].as_object_mut().unwrap().remove("entrenchment");
         v["fleets"][0].as_object_mut().unwrap().remove("posture");
         let legacy: Campaign = serde_json::from_value(v).unwrap();
-        assert_eq!(legacy.armies[0].posture, UnitPosture::Engage);
+        assert_eq!(legacy.armies[0].posture, UnitPosture::Hold);
         assert_eq!(legacy.armies[0].entrenchment, 0.0);
         assert_eq!(legacy.fleets[0].posture, UnitPosture::Engage);
     }

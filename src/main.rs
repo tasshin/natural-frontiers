@@ -70,7 +70,7 @@ enum Tool {
 impl Tool {
     fn hint(self) -> &'static str {
         match self {
-            Tool::Command => "Click selects; Shift-click or Shift-drag multi-selects; double-click grabs nearby units. Right-click orders or pursues; Shift-right-click forces overland. [S] split  [M] combine  [H] hold  [T] tech.",
+            Tool::Command => "Click selects; Shift-click or Shift-drag multi-selects; double-click grabs nearby units. Right-click orders or pursues; Shift-right-click forces overland. [S] split  [M] combine  [H] halt  [P] posture  [T] tech.",
             Tool::FoundCity => "Click fertile land inside your influence (>= 16%). Spread into open basins to grow metropolises; nearby hubs overshadow villages.",
             Tool::BuildPort => "Click a coast inside your influence (>= 14%). Sister ports share one hinterland basin; spread ports across basins for trade.",
             Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
@@ -473,6 +473,124 @@ const TEXT_HEAD: Color32 = Color32::from_rgb(242, 232, 206);
 const GOOD: Color32 = Color32::from_rgb(112, 220, 148);
 const WARN: Color32 = Color32::from_rgb(248, 194, 84);
 const BAD: Color32 = Color32::from_rgb(245, 112, 98);
+const POSTURE_HOLD: Color32 = Color32::from_rgb(122, 204, 250);
+const POSTURE_ENGAGE: Color32 = Color32::from_rgb(255, 132, 74);
+
+fn posture_color(p: UnitPosture) -> Color32 {
+    match p {
+        UnitPosture::Hold => POSTURE_HOLD,
+        UnitPosture::Engage => POSTURE_ENGAGE,
+    }
+}
+
+/// Draw the standing-posture vector icon (`Hold`: blue heater shield, `Engage`: orange crossed swords).
+/// When `medallion` is true, wraps the glyph in a dark circular pip rimmed by posture color.
+fn paint_posture_icon(painter: &egui::Painter, center: Pos2, radius: f32, posture: UnitPosture, medallion: bool) {
+    let col = posture_color(posture);
+    if medallion {
+        painter.circle_filled(center, radius + 0.9, Color32::from_rgba_unmultiplied(8, 12, 18, 215));
+        painter.circle(
+            center,
+            radius,
+            Color32::from_rgba_unmultiplied(16, 22, 32, 245),
+            Stroke::new(1.25, col),
+        );
+    }
+    let s = radius * if medallion { 0.56 } else { 0.80 };
+    match posture {
+        UnitPosture::Hold => {
+            let shield = vec![
+                center + egui::vec2(-0.88 * s, -0.92 * s),
+                center + egui::vec2(0.88 * s, -0.92 * s),
+                center + egui::vec2(0.88 * s, 0.05 * s),
+                center + egui::vec2(0.0, 1.05 * s),
+                center + egui::vec2(-0.88 * s, 0.05 * s),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                shield,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 225),
+                Stroke::new((radius * 0.14).max(0.85), Color32::from_rgb(230, 246, 255)),
+            ));
+            painter.line_segment(
+                [center + egui::vec2(0.0, -0.72 * s), center + egui::vec2(0.0, 0.78 * s)],
+                Stroke::new((radius * 0.14).max(0.85), Color32::from_rgba_unmultiplied(14, 30, 48, 155)),
+            );
+        }
+        UnitPosture::Engage => {
+            let blade_w = (radius * 0.24).max(1.2);
+            let guard_w = (radius * 0.20).max(1.05);
+            let blade_col = Color32::from_rgb(255, 234, 216);
+            painter.line_segment(
+                [center + egui::vec2(-0.92 * s, 0.92 * s), center + egui::vec2(0.95 * s, -0.95 * s)],
+                Stroke::new(blade_w, blade_col),
+            );
+            painter.line_segment(
+                [center + egui::vec2(0.92 * s, 0.92 * s), center + egui::vec2(-0.95 * s, -0.95 * s)],
+                Stroke::new(blade_w, blade_col),
+            );
+            painter.line_segment(
+                [center + egui::vec2(-0.88 * s, 0.14 * s), center + egui::vec2(-0.14 * s, 0.88 * s)],
+                Stroke::new(guard_w, col),
+            );
+            painter.line_segment(
+                [center + egui::vec2(0.88 * s, 0.14 * s), center + egui::vec2(0.14 * s, 0.88 * s)],
+                Stroke::new(guard_w, col),
+            );
+        }
+    }
+}
+
+/// Compact clickable posture toggle pill with the matching map-badge vector icon.
+fn posture_toggle_button(ui: &mut egui::Ui, posture: UnitPosture, active: bool, tip: &str) -> egui::Response {
+    let col = posture_color(posture);
+    let label = posture.label();
+    let font = FontId::proportional(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, if active { Color32::WHITE } else { TEXT_BODY });
+    let icon_d = 12.0;
+    let pad_x = 6.0;
+    let gap = 4.5;
+    let size = egui::vec2(pad_x * 2.0 + icon_d + gap + galley.size().x, 19.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 52)
+        } else if hovered {
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 32, 46, 175)
+        };
+        let stroke = if active {
+            Stroke::new(1.2, col)
+        } else if hovered {
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150))
+        } else {
+            Stroke::new(1.0, EDGE_DIM)
+        };
+        let p = ui.painter();
+        p.rect(rect, egui::Rounding::same(4.0), fill, stroke);
+        let icon_center = Pos2::new(rect.left() + pad_x + icon_d * 0.5, rect.center().y);
+        paint_posture_icon(p, icon_center, 5.2, posture, false);
+        let text_pos = Pos2::new(rect.left() + pad_x + icon_d + gap, rect.center().y - galley.size().y * 0.5);
+        p.galley(text_pos, galley, if active { Color32::WHITE } else { TEXT_BODY });
+    }
+    resp.on_hover_text(tip)
+}
+
+/// Inline compact posture medallion for outliner / group roster rows.
+fn posture_pip_ui(ui: &mut egui::Ui, posture: UnitPosture) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_posture_icon(ui.painter(), rect.center(), 5.0, posture, true);
+    }
+    let tip = match posture {
+        UnitPosture::Hold => "Hold posture [P]: stays on orders or holds trenches/station without auto-chasing",
+        UnitPosture::Engage => "Engage posture [P]: auto-tracks visible wartime hostiles in range",
+    };
+    resp.on_hover_text(tip);
+}
 
 fn apply_strategy_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -1632,8 +1750,8 @@ impl App {
                 // Tidy compact horizontal strip / 2-row grid with zero overlap.
                 let cols = k.min(3);
                 let rows = (k + cols - 1) / cols;
-                let step_x = 30.0;
-                let step_y = 25.0;
+                let step_x = 34.0;
+                let step_y = 27.0;
                 for (slot, &idx) in cluster.iter().enumerate() {
                     let row = slot / cols;
                     let col = slot % cols;
@@ -1648,8 +1766,8 @@ impl App {
 
         // Final pairwise separation so adjacent clusters (e.g., an army at a coastal
         // city next to fleets fighting outside its harbor) never overlap each other.
-        let min_x = 30.0_f32;
-        let min_y = 23.0_f32;
+        let min_x = 34.0_f32;
+        let min_y = 26.0_f32;
         for _ in 0..6 {
             let mut moved = false;
             for i in 0..n {
@@ -3318,19 +3436,18 @@ impl App {
                                     ("MARCH", c32(a.supply.color(), 1.0))
                                 } else if a.entrenchment >= 0.25 {
                                     ("DUG", Color32::from_rgb(218, 188, 118))
-                                } else if a.posture == UnitPosture::Hold {
-                                    ("HOLD", WARN)
                                 } else {
                                     ("IDLE", c32(a.supply.color(), 0.85))
                                 };
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .selectable_label(active, RichText::new(truncate(&a.name, 18)).small().color(if active { Color32::WHITE } else { TEXT_BODY }))
+                                        .selectable_label(active, RichText::new(truncate(&a.name, 16)).small().color(if active { Color32::WHITE } else { TEXT_BODY }))
                                         .clicked()
                                     {
                                         focus_pick = Some((a.lat, a.lon, sel, true));
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        posture_pip_ui(ui, a.posture);
                                         ui.label(RichText::new(tag).small().strong().color(col));
                                         ui.label(RichText::new(fmt_men(a.men_k)).small().monospace().color(TEXT_HEAD));
                                     });
@@ -3353,24 +3470,19 @@ impl App {
                                 } else if f.pursue.is_some() {
                                     ("CHASE", Color32::from_rgb(255, 160, 95))
                                 } else if !f.waypoints.is_empty() {
-                                    if f.posture == UnitPosture::Hold {
-                                        ("SAIL·H", WARN)
-                                    } else {
-                                        ("SAIL", c32(f.supply.color(), 1.0))
-                                    }
-                                } else if f.posture == UnitPosture::Hold {
-                                    ("HOLD", WARN)
+                                    ("SAIL", c32(f.supply.color(), 1.0))
                                 } else {
                                     ("STN", c32(f.supply.color(), 0.85))
                                 };
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .selectable_label(active, RichText::new(truncate(&f.name, 18)).small().color(if active { Color32::WHITE } else { TEXT_BODY }))
+                                        .selectable_label(active, RichText::new(truncate(&f.name, 16)).small().color(if active { Color32::WHITE } else { TEXT_BODY }))
                                         .clicked()
                                     {
                                         focus_pick = Some((f.lat, f.lon, sel, true));
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        posture_pip_ui(ui, f.posture);
                                         ui.label(RichText::new(tag).small().strong().color(col));
                                         ui.label(RichText::new(format!("{:.0}%", f.strength)).small().monospace().color(TEXT_HEAD));
                                     });
@@ -4412,18 +4524,13 @@ impl App {
                 if a.owner == me {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Posture [P]:").small().color(TEXT_DIM));
-                        for p in [UnitPosture::Engage, UnitPosture::Hold] {
+                        for p in [UnitPosture::Hold, UnitPosture::Engage] {
                             let active = a.posture == p;
                             let tip = match p {
+                                UnitPosture::Hold => "Stays on orders or holds trenches/walls without chasing passing rivals",
                                 UnitPosture::Engage => "Auto-tracks visible wartime hostiles within engagement range",
-                                UnitPosture::Hold => "Stays on orders or holds trenches without chasing passing rivals",
                             };
-                            if ui
-                                .selectable_label(active, RichText::new(p.label()).small())
-                                .on_hover_text(tip)
-                                .clicked()
-                                && !active
-                            {
+                            if posture_toggle_button(ui, p, active, tip).clicked() && !active {
                                 action = Some(UnitAction::SetPosture(vec![PursuitTarget::Army(id)], p));
                             }
                         }
@@ -4451,7 +4558,7 @@ impl App {
                             }
                         }
                         if (!a.waypoints.is_empty() || a.pursue.is_some() || a.merge_into.is_some())
-                            && ui.button(RichText::new("Hold  [H]").small()).clicked()
+                            && ui.button(RichText::new("Halt  [H]").small()).clicked()
                         {
                             action = Some(UnitAction::HaltUnits(vec![PursuitTarget::Army(id)]));
                         }
@@ -4524,18 +4631,13 @@ impl App {
                 if f.owner == me {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Posture [P]:").small().color(TEXT_DIM));
-                        for p in [UnitPosture::Engage, UnitPosture::Hold] {
+                        for p in [UnitPosture::Hold, UnitPosture::Engage] {
                             let active = f.posture == p;
                             let tip = match p {
-                                UnitPosture::Engage => "Auto-tracks and intercepts visible wartime squadrons/convoys entering engagement range",
                                 UnitPosture::Hold => "Strictly obeys sail/station orders (retreats, blockades) without diverting to chase",
+                                UnitPosture::Engage => "Auto-tracks and intercepts visible wartime squadrons/convoys entering engagement range",
                             };
-                            if ui
-                                .selectable_label(active, RichText::new(p.label()).small())
-                                .on_hover_text(tip)
-                                .clicked()
-                                && !active
-                            {
+                            if posture_toggle_button(ui, p, active, tip).clicked() && !active {
                                 action = Some(UnitAction::SetPosture(vec![PursuitTarget::Fleet(id)], p));
                             }
                         }
@@ -5112,7 +5214,7 @@ impl App {
                         PursuitTarget::Fleet(id) => c.fleet(id).is_some_and(|f| !f.waypoints.is_empty() || f.pursue.is_some()),
                         PursuitTarget::Scout(id) => c.scout(id).is_some_and(|s| !s.waypoints.is_empty() || s.pursue.is_some()),
                     });
-                    if any_moving && ui.button(RichText::new("Hold all  [H]").small()).clicked() {
+                    if any_moving && ui.button(RichText::new("Halt all  [H]").small()).clicked() {
                         action = Some(UnitAction::HaltUnits(units.clone()));
                     }
                     let posture_units: Vec<PursuitTarget> = units
@@ -5121,24 +5223,30 @@ impl App {
                         .filter(|u| matches!(u, PursuitTarget::Army(_) | PursuitTarget::Fleet(_)))
                         .collect();
                     if !posture_units.is_empty() {
-                        let all_engage = posture_units.iter().all(|&u| c.unit_posture(u) == Some(UnitPosture::Engage));
                         let all_hold = posture_units.iter().all(|&u| c.unit_posture(u) == Some(UnitPosture::Hold));
+                        let all_engage = posture_units.iter().all(|&u| c.unit_posture(u) == Some(UnitPosture::Engage));
                         ui.label(RichText::new("Posture [P]:").small().color(TEXT_DIM));
-                        if ui
-                            .selectable_label(all_engage, RichText::new("Engage").small())
-                            .on_hover_text("Auto-track visible wartime hostiles within engagement range")
-                            .clicked()
-                            && !all_engage
-                        {
-                            action = Some(UnitAction::SetPosture(posture_units.clone(), UnitPosture::Engage));
-                        }
-                        if ui
-                            .selectable_label(all_hold, RichText::new("Hold").small())
-                            .on_hover_text("Obey orders/station without auto-chasing passing rivals")
-                            .clicked()
+                        if posture_toggle_button(
+                            ui,
+                            UnitPosture::Hold,
+                            all_hold,
+                            "Obey orders/station without auto-chasing passing rivals",
+                        )
+                        .clicked()
                             && !all_hold
                         {
-                            action = Some(UnitAction::SetPosture(posture_units, UnitPosture::Hold));
+                            action = Some(UnitAction::SetPosture(posture_units.clone(), UnitPosture::Hold));
+                        }
+                        if posture_toggle_button(
+                            ui,
+                            UnitPosture::Engage,
+                            all_engage,
+                            "Auto-track visible wartime hostiles within engagement range",
+                        )
+                        .clicked()
+                            && !all_engage
+                        {
+                            action = Some(UnitAction::SetPosture(posture_units, UnitPosture::Engage));
                         }
                     }
                 });
@@ -5193,6 +5301,9 @@ impl App {
                         ui.horizontal(|ui| {
                             if ui.selectable_label(false, RichText::new(label).small().color(Color32::WHITE)).clicked() {
                                 next_selection = Some(Selection::of_unit(u));
+                            }
+                            if let Some(posture) = c.unit_posture(u) {
+                                posture_pip_ui(ui, posture);
                             }
                             ui.label(RichText::new(sub).small().color(col));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5821,7 +5932,7 @@ impl App {
                 );
                 painter.circle_filled(b.anchor, 2.2, Color32::from_rgba_unmultiplied(245, 248, 255, 190));
             }
-            occupied.push(Rect::from_center_size(b.pos, egui::vec2(28.0, 22.0)));
+            occupied.push(Rect::from_center_size(b.pos, egui::vec2(34.0, 26.0)));
         }
 
         let box_rect = self.box_select.map(|(a, b)| Rect::from_two_pos(a, b));
@@ -5920,12 +6031,6 @@ impl App {
                             painter.add(egui::Shape::line(outer, Stroke::new(1.3, trench_col)));
                         }
                     }
-                    if a.owner == me && a.posture == UnitPosture::Hold {
-                        painter.line_segment(
-                            [sp + egui::vec2(-6.0, -12.5), sp + egui::vec2(6.0, -12.5)],
-                            Stroke::new(2.0, WARN),
-                        );
-                    }
                     if a.in_combat {
                         painter.circle_stroke(
                             sp,
@@ -5944,6 +6049,9 @@ impl App {
                         painter.circle_stroke(sp, 17.0, Stroke::new(2.2, Color32::WHITE));
                     } else if in_box {
                         painter.circle_stroke(sp, 17.0, Stroke::new(1.8, Color32::from_rgb(130, 225, 255)));
+                    }
+                    if a.owner == me {
+                        paint_posture_icon(painter, sp + egui::vec2(11.5, -9.0), 6.2, a.posture, true);
                     }
                 } else {
                     let Some(f) = c.fleet(b.id) else { continue };
@@ -5966,12 +6074,6 @@ impl App {
                         FontId::proportional(9.5),
                         Color32::WHITE,
                     );
-                    if f.owner == me && f.posture == UnitPosture::Hold {
-                        painter.line_segment(
-                            [sp + egui::vec2(-6.0, -14.0), sp + egui::vec2(6.0, -14.0)],
-                            Stroke::new(2.0, WARN),
-                        );
-                    }
                     if f.in_combat {
                         painter.circle_stroke(
                             sp,
@@ -5983,6 +6085,9 @@ impl App {
                         painter.circle_stroke(sp, 18.0, Stroke::new(2.2, Color32::WHITE));
                     } else if in_box {
                         painter.circle_stroke(sp, 18.0, Stroke::new(1.8, Color32::from_rgb(130, 225, 255)));
+                    }
+                    if f.owner == me {
+                        paint_posture_icon(painter, sp + egui::vec2(12.5, -8.5), 6.2, f.posture, true);
                     }
                 }
             }
@@ -6391,32 +6496,37 @@ impl App {
                 Selection::Army(id) => {
                     if let Some(a) = c.army(id) {
                         let col = c32(lighten(c.polities[a.owner].color, 0.35), 1.0);
-                        lines.push((
-                            format!(
-                                "{} ({})  •  {} men  •  {}",
-                                a.name,
-                                c.polity_name(a.owner),
-                                fmt_men(a.men_k),
-                                a.supply.label()
-                            ),
-                            col,
-                        ));
+                        let mut line = format!(
+                            "{} ({})  •  {} men  •  {}",
+                            a.name,
+                            c.polity_name(a.owner),
+                            fmt_men(a.men_k),
+                            a.supply.label()
+                        );
+                        if a.owner == me {
+                            line.push_str(&format!("  •  {}", a.posture.label()));
+                        }
+                        if !a.embarked && a.entrenchment >= 0.05 {
+                            line.push_str(&format!("  •  Dug {:.0}%", a.entrenchment * 100.0));
+                        }
+                        lines.push((line, col));
                     }
                 }
                 Selection::Fleet(id) => {
                     if let Some(f) = c.fleet(id) {
                         let col = c32(lighten(c.polities[f.owner].color, 0.35), 1.0);
-                        lines.push((
-                            format!(
-                                "{} ({})  •  Hull {:.0}%  •  {} sailors  •  {}",
-                                f.name,
-                                c.polity_name(f.owner),
-                                f.strength,
-                                fmt_men(f.crew_k()),
-                                f.supply.label()
-                            ),
-                            col,
-                        ));
+                        let mut line = format!(
+                            "{} ({})  •  Hull {:.0}%  •  {} sailors  •  {}",
+                            f.name,
+                            c.polity_name(f.owner),
+                            f.strength,
+                            fmt_men(f.crew_k()),
+                            f.supply.label()
+                        );
+                        if f.owner == me {
+                            line.push_str(&format!("  •  {}", f.posture.label()));
+                        }
+                        lines.push((line, col));
                     }
                 }
                 Selection::Scout(id) => {

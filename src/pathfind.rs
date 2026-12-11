@@ -19,6 +19,7 @@ use crate::continuum::{
     great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, EARTH_RADIUS_KM, WATER_COASTAL, WATER_LAND, WATER_OPEN_OCEAN,
     WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
+use crate::tech::RoadSpeedProfile;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -73,18 +74,20 @@ impl ArmyRoute {
 /// Smoothed overland route, or `None` if the goal is on another landmass or
 /// beyond the search budget.
 pub fn find_land_path(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<Vec<(f32, f32)>> {
-    find_land_path_with_roads(world, era, start, goal, None)
+    find_land_path_with_roads(world, era, start, goal, None, RoadSpeedProfile::foot_base())
 }
 
-/// Smoothed overland route, discounting travel cost along constructed roads/railways.
+/// Smoothed overland route, discounting travel cost along constructed roads/railways
+/// according to the polity's [`RoadSpeedProfile`].
 pub fn find_land_path_with_roads(
     world: &ContinuumWorld,
     era: Era,
     start: (f32, f32),
     goal: (f32, f32),
     roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
 ) -> Option<Vec<(f32, f32)>> {
-    land_route(world, era, start, goal, roads).map(|r| r.points)
+    land_route(world, era, start, goal, roads, road_profile).map(|r| r.points)
 }
 
 /// Smoothed sea route between two (near-)water points plus its length in km.
@@ -155,6 +158,7 @@ pub fn find_army_route(
         goal,
         friendly_ports,
         None,
+        RoadSpeedProfile::foot_base(),
         p.army_speed_km_per_day,
         p.fleet_speed_km_per_day * CONVOY_SPEED_FACTOR,
     )
@@ -169,6 +173,7 @@ pub fn find_army_route_with_roads(
     goal: (f32, f32),
     friendly_ports: &[(f32, f32, f32, f32)],
     roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
     army_speed_km_per_day: f32,
     convoy_speed_km_per_day: f32,
 ) -> Option<ArmyRoute> {
@@ -209,7 +214,7 @@ pub fn find_army_route_with_roads(
     });
     if let Some(s) = start_land {
         if start_comp == Some(goal_comp) {
-            if let Some(r) = land_route(world, era, s, goal_land, roads) {
+            if let Some(r) = land_route(world, era, s, goal_land, roads, road_profile) {
                 consider(
                     ArmyRoute {
                         waypoints: r.points.iter().map(|&(a, b)| (a, b, false)).collect(),
@@ -247,7 +252,7 @@ pub fn find_army_route_with_roads(
             let leg = if d < 30.0 {
                 Some(RasterRoute::trivial(s, (fp.0, fp.1)))
             } else {
-                land_route(world, era, s, (fp.0, fp.1), roads)
+                land_route(world, era, s, (fp.0, fp.1), roads, road_profile)
             };
             if let Some(leg) = leg {
                 embarks.push((Some(i), Some(leg), (fp.2, fp.3)));
@@ -289,7 +294,7 @@ pub fn find_army_route_with_roads(
                 let landing_leg = if great_circle_km(shore.0, shore.1, goal_land.0, goal_land.1) < 30.0 {
                     Some(RasterRoute::trivial(*shore, goal_land))
                 } else {
-                    land_route(world, era, *shore, goal_land, roads)
+                    land_route(world, era, *shore, goal_land, roads, road_profile)
                 };
                 let Some(landing_leg) = landing_leg else {
                     continue;
@@ -545,23 +550,31 @@ struct CostModel<'a> {
     mode: Mode,
     open_ocean_mult: f32,
     roads: Option<&'a [u8]>,
+    road_profile: RoadSpeedProfile,
 }
 
 impl<'a> CostModel<'a> {
-    fn new(world: &'a ContinuumWorld, era: Era, mode: Mode, roads: Option<&'a [u8]>) -> Self {
+    fn new(world: &'a ContinuumWorld, era: Era, mode: Mode, roads: Option<&'a [u8]>, road_profile: RoadSpeedProfile) -> Self {
         Self {
             world,
             era,
             mode,
             open_ocean_mult: if era == Era::Ancient { 2.6 } else { 1.0 },
             roads,
+            road_profile,
         }
     }
 
     /// Cheapest possible per-km multiplier (heuristic scale).
     fn min_mult(&self) -> f32 {
         match self.mode {
-            Mode::Land => if self.roads.is_some() { 0.25 } else { 0.65 },
+            Mode::Land => {
+                if self.roads.is_some() {
+                    0.65 / self.road_profile.max_mult()
+                } else {
+                    0.65
+                }
+            }
             Mode::Sea => 1.0,
         }
     }
@@ -590,12 +603,8 @@ impl<'a> CostModel<'a> {
                     _ => 0.55, // closed canal isthmus
                 };
                 let road_byte = self.roads.and_then(|g| g.get(i).copied()).unwrap_or(0);
-                let road_mult = crate::tech::road_speed_mult_from_byte(road_byte);
-                if road_byte >= 200 {
-                    cond = cond.max(0.88);
-                } else if road_byte >= 60 {
-                    cond = cond.max(0.65);
-                }
+                let (road_mult, min_cond) = self.road_profile.for_byte(road_byte);
+                cond = cond.max(min_cond);
                 let base = 1.0 / cond.max(0.06);
                 (base * (1.0 - 0.35 * self.river(i))) / road_mult
             }
@@ -615,11 +624,17 @@ impl<'a> CostModel<'a> {
         let mult = 0.5 * (self.px_mult(x0, y0) + self.px_mult(x1, y1));
         let mut c = km * mult;
         if self.mode == Mode::Land {
-            let e0 = self.world.elev_m[self.world.idx(x0, y0)].max(0.0);
-            let e1 = self.world.elev_m[self.world.idx(x1, y1)].max(0.0);
+            let i0 = self.world.idx(x0, y0);
+            let i1 = self.world.idx(x1, y1);
+            let e0 = self.world.elev_m[i0].max(0.0);
+            let e1 = self.world.elev_m[i1].max(0.0);
             let climb = e1 - e0;
             // Climbing is slow, descending steep slopes is a bit slow too.
-            c += climb.max(0.0) / 40.0 + (-climb).max(0.0) / 160.0;
+            // Graded roads/railways ease elevation grades alongside speed.
+            let rb0 = self.roads.and_then(|g| g.get(i0).copied()).unwrap_or(0);
+            let rb1 = self.roads.and_then(|g| g.get(i1).copied()).unwrap_or(0);
+            let grade_div = self.road_profile.for_byte(rb0.min(rb1)).0;
+            c += (climb.max(0.0) / 40.0 + (-climb).max(0.0) / 160.0) / grade_div;
         }
         c
     }
@@ -759,10 +774,15 @@ fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) ->
             cost += step_km * model.px_mult(x, y);
             if let (Mode::Land, Some((px, py))) = (model.mode, prev) {
                 if (px, py) != (x, y) {
-                    let e0 = world.elev_m[world.idx(px, py)].max(0.0);
-                    let e1 = world.elev_m[world.idx(x, y)].max(0.0);
+                    let i0 = world.idx(px, py);
+                    let i1 = world.idx(x, y);
+                    let e0 = world.elev_m[i0].max(0.0);
+                    let e1 = world.elev_m[i1].max(0.0);
                     let climb = e1 - e0;
-                    cost += climb.max(0.0) / 40.0 + (-climb).max(0.0) / 160.0;
+                    let rb0 = model.roads.and_then(|g| g.get(i0).copied()).unwrap_or(0);
+                    let rb1 = model.roads.and_then(|g| g.get(i1).copied()).unwrap_or(0);
+                    let grade_div = model.road_profile.for_byte(rb0.min(rb1)).0;
+                    cost += (climb.max(0.0) / 40.0 + (-climb).max(0.0) / 160.0) / grade_div;
                 }
             }
         }
@@ -845,8 +865,9 @@ fn route(
     start: (f32, f32),
     goal: (f32, f32),
     roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
 ) -> Option<RasterRoute> {
-    let model = CostModel::new(world, era, mode, roads);
+    let model = CostModel::new(world, era, mode, roads, road_profile);
     let snap = |p: (f32, f32), r: i32| -> Option<(f32, f32)> {
         match mode {
             Mode::Land => world.nearest_land_near(p.0, p.1, era, r),
@@ -907,12 +928,13 @@ fn land_route(
     start: (f32, f32),
     goal: (f32, f32),
     roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
 ) -> Option<RasterRoute> {
-    route(world, era, Mode::Land, start, goal, roads)
+    route(world, era, Mode::Land, start, goal, roads, road_profile)
 }
 
 fn sea_route(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<RasterRoute> {
-    route(world, era, Mode::Sea, start, goal, None)
+    route(world, era, Mode::Sea, start, goal, None, RoadSpeedProfile::foot_base())
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,5 +1083,45 @@ mod tests {
         let (pts, km) = find_sea_path(w, Era::Modern, a, b).expect("cross-antimeridian route");
         assert!(km < 1800.0, "{km} km (should not go the long way)");
         assert!(pts.len() >= 2);
+    }
+
+    #[test]
+    fn rail_route_discounts_only_when_rail_capable() {
+        let w = world();
+        let paris = ll(48.86, 2.35);
+        let lyon = ll(45.76, 4.83);
+        let base_pts = find_land_path(w, Era::Ancient, paris, lyon).expect("Paris -> Lyon");
+        let mut grid = vec![0u8; w.width * w.height];
+        for (la, lo) in densified(&base_pts) {
+            let (cx, cy) = w.latlon_to_px(la, lo);
+            for dy in -1i32..=1 {
+                let ny = (cy as i32 + dy).clamp(0, w.height as i32 - 1) as usize;
+                for dx in -1i32..=1 {
+                    let nx = (cx as i32 + dx).rem_euclid(w.width as i32) as usize;
+                    grid[ny * w.width + nx] = crate::tech::RoadTier::Rail.raster_value();
+                }
+            }
+        }
+        let foot = RoadSpeedProfile::foot_base();
+        let rail = RoadSpeedProfile {
+            road_mult: 2.0,
+            rail_mult: 7.5,
+            can_use_rail: true,
+        };
+        let r_none = find_army_route_with_roads(w, Era::Ancient, paris, lyon, &[], None, foot, 18.0, 60.0).unwrap();
+        let r_foot_on_rail = find_army_route_with_roads(w, Era::Ancient, paris, lyon, &[], Some(&grid), foot, 18.0, 60.0).unwrap();
+        let r_rail_on_rail = find_army_route_with_roads(w, Era::Ancient, paris, lyon, &[], Some(&grid), rail, 18.0, 60.0).unwrap();
+        assert!(
+            r_foot_on_rail.est_days < r_none.est_days * 0.60,
+            "Non-rail realm still gets road-grade speedup along graded track ({:.1}d -> {:.1}d)",
+            r_none.est_days,
+            r_foot_on_rail.est_days
+        );
+        assert!(
+            r_rail_on_rail.est_days < r_foot_on_rail.est_days * 0.35,
+            "Rail-capable realm estimates far faster transit over track ({:.1}d vs {:.1}d)",
+            r_rail_on_rail.est_days,
+            r_foot_on_rail.est_days
+        );
     }
 }

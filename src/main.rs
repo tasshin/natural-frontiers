@@ -4085,13 +4085,19 @@ impl App {
                     }
                 });
                 ui.add_space(2.0);
+                let road_spd = eff.army_speed_km_per_day * eff.road_profile.road_mult;
+                let march_str = if eff.road_profile.can_use_rail {
+                    let rail_spd = eff.army_speed_km_per_day * eff.road_profile.rail_mult;
+                    format!("{:.0} ({road_spd:.0} road / {rail_spd:.0} rail) km/d", eff.army_speed_km_per_day)
+                } else {
+                    format!("{:.0} ({road_spd:.0} road) km/d", eff.army_speed_km_per_day)
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Order Cooldown: {:.1}d (scouts {:.1}d)  •  LoS: {:.0}%  •  March: {:.0} km/d  •  Fleet: {:.0} km/d  •  Sea Reach: {:.0} km  •  Firepower: {:.0}%",
+                        "Order Cooldown: {:.1}d (scouts {:.1}d)  •  LoS: {:.0}%  •  March: {march_str}  •  Fleet: {:.0} km/d  •  Sea Reach: {:.0} km  •  Firepower: {:.0}%",
                         eff.order_cooldown_days,
                         eff.scout_order_cooldown_days,
                         eff.vision_mult * 100.0,
-                        eff.army_speed_km_per_day,
                         eff.fleet_speed_km_per_day,
                         eff.shipping_max_km,
                         eff.army_combat_mult * 100.0,
@@ -4689,7 +4695,11 @@ impl App {
                                         afford,
                                         egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
                                     );
-                                    let tip = format!("{} to {name} (~{km:.0} km)  •  Upkeep -{:.2}/d", tier.label(), tier.upkeep());
+                                    let spd_note = match tier {
+                                        RoadTier::Road => "2x march for all realms",
+                                        RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
+                                    };
+                                    let tip = format!("{} to {name} (~{km:.0} km)  •  {spd_note}  •  Upkeep -{:.2}/d", tier.label(), tier.upkeep());
                                     if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                                         build_road_link = Some((from, to, tier));
                                     }
@@ -4844,7 +4854,11 @@ impl App {
                                         afford,
                                         egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
                                     );
-                                    let tip = format!("{} to {name} (~{km:.0} km)  •  Upkeep -{:.2}/d", tier.label(), tier.upkeep());
+                                    let spd_note = match tier {
+                                        RoadTier::Road => "2x march for all realms",
+                                        RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
+                                    };
+                                    let tip = format!("{} to {name} (~{km:.0} km)  •  {spd_note}  •  Upkeep -{:.2}/d", tier.label(), tier.upkeep());
                                     if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                                         build_road_link = Some((from, to, tier));
                                     }

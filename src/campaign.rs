@@ -14,7 +14,7 @@ use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, Continuu
 use crate::gpu_sim::{FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
 use crate::pathfind::{find_army_route, find_army_route_with_roads, find_land_path, find_sea_path, land_arc_clear, sea_arc_clear};
 use crate::tech::{
-    road_speed_mult_from_byte, CityBuilding, PolityTechEffects, PortBuilding, ResearchFunding, Road, RoadTier, SiteRef, TechId, TechState,
+    CityBuilding, PolityTechEffects, PortBuilding, ResearchFunding, Road, RoadSpeedProfile, RoadTier, SiteRef, TechId, TechState,
 };
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -2907,13 +2907,25 @@ impl Campaign {
         }
     }
 
-    /// Road/rail movement multiplier at `(lat, lon)` (`1.0`, `1.55`, or `2.40`).
-    pub fn road_speed_at(&self, world: &ContinuumWorld, lat: f32, lon: f32) -> f32 {
+    /// Whether any constructed Railway currently exists on the map.
+    pub fn has_any_rail(&self) -> bool {
+        self.roads.iter().any(|r| r.tier == RoadTier::Rail)
+    }
+
+    /// Polity's [`RoadSpeedProfile`] masked against map rail presence so A* heuristics stay tight.
+    pub fn road_profile_for_map(&self, pid: usize) -> RoadSpeedProfile {
+        self.polity_effects(pid).road_profile.for_map(self.has_any_rail())
+    }
+
+    /// Road/rail movement multiplier at `(lat, lon)` for polity `pid`.
+    /// Stone Highways boost every realm symmetrically; Railways require `TechId::Railways`
+    /// to operate trains (other realms walk the graded rail bed at Stone Highway speed).
+    pub fn road_speed_at_for(&self, world: &ContinuumWorld, pid: usize, lat: f32, lon: f32) -> f32 {
         if self.road_grid.len() != SIM_W * SIM_H {
             return 1.0;
         }
         let (x, y) = world.latlon_to_px(lat, lon);
-        road_speed_mult_from_byte(self.road_grid[y * SIM_W + x])
+        self.polity_effects(pid).road_profile.for_byte(self.road_grid[y * SIM_W + x]).0
     }
 
     // ---- Signaling / Order Cooldown Helpers -------------------------------
@@ -6288,6 +6300,7 @@ impl Campaign {
         let ports = if overland_only { Vec::new() } else { self.friendly_ports(owner) };
         let eff = self.polity_effects(owner);
         let road_opt = (!self.roads.is_empty()).then_some(self.road_grid.as_slice());
+        let road_profile = self.road_profile_for_map(owner);
         let route = find_army_route_with_roads(
             world,
             self.era,
@@ -6295,6 +6308,7 @@ impl Campaign {
             (t_lat, t_lon),
             &ports,
             road_opt,
+            road_profile,
             eff.army_speed_km_per_day,
             eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR,
         )
@@ -6460,6 +6474,7 @@ impl Campaign {
         let (pid, start, embarked) = (a.owner, (a.lat, a.lon), a.embarked);
         let eff = self.polity_effects(pid);
         let road_opt = (!self.roads.is_empty()).then_some(self.road_grid.as_slice());
+        let road_profile = self.road_profile_for_map(pid);
         let (t_lat, t_lon) = self.snap_army_target(target_lat, target_lon);
         let known_hostiles = self.ai_known_hostile_fleets(snap, pid);
         let safe_ports: Vec<(f32, f32, f32, f32)> = self
@@ -6477,6 +6492,7 @@ impl Campaign {
                 (t_lat, t_lon),
                 &[],
                 road_opt,
+                road_profile,
                 eff.army_speed_km_per_day,
                 eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR,
             )
@@ -6491,6 +6507,7 @@ impl Campaign {
                 (t_lat, t_lon),
                 &safe_ports,
                 road_opt,
+                road_profile,
                 eff.army_speed_km_per_day,
                 eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR,
             )
@@ -6753,7 +6770,21 @@ impl Campaign {
         if let Some((shore, w)) = embark {
             ports.push((shore.0, shore.1, w.0, w.1));
         }
-        let route = find_army_route(world, era, start, goal, &ports).ok_or("No route: unreachable overland or by sea")?;
+        let eff = self.polity_effects(owner);
+        let road_opt = (!self.roads.is_empty()).then_some(self.road_grid.as_slice());
+        let road_profile = self.road_profile_for_map(owner);
+        let route = find_army_route_with_roads(
+            world,
+            era,
+            start,
+            goal,
+            &ports,
+            road_opt,
+            road_profile,
+            eff.army_speed_km_per_day * SCOUT_SPEED_MULT * eff.scout_speed_mult,
+            eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR * SCOUT_SEA_SPEED_MULT,
+        )
+        .ok_or("No route: unreachable overland or by sea")?;
         Ok(route.waypoints)
     }
 
@@ -6788,6 +6819,7 @@ impl Campaign {
         let wps = if overland_only {
             let eff = self.polity_effects(owner);
             let road_opt = (!self.roads.is_empty()).then_some(self.road_grid.as_slice());
+            let road_profile = self.road_profile_for_map(owner);
             find_army_route_with_roads(
                 world,
                 self.era,
@@ -6795,6 +6827,7 @@ impl Campaign {
                 (target_lat, target_lon),
                 &[],
                 road_opt,
+                road_profile,
                 eff.army_speed_km_per_day * SCOUT_SPEED_MULT * eff.scout_speed_mult,
                 eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR * SCOUT_SEA_SPEED_MULT,
             )
@@ -6842,13 +6875,8 @@ impl Campaign {
                         let (x, y) = world.latlon_to_px(s.lat, s.lon);
                         g[y * SIM_W + x]
                     });
-                    let rmult = road_speed_mult_from_byte(rbyte);
-                    let mut cond = world.land_cond_at(s.lat, s.lon).max(0.05);
-                    if rbyte >= 200 {
-                        cond = cond.max(0.88);
-                    } else if rbyte >= 60 {
-                        cond = cond.max(0.65);
-                    }
+                    let (rmult, min_cond) = eff.road_profile.for_byte(rbyte);
+                    let cond = world.land_cond_at(s.lat, s.lon).max(0.05).max(min_cond);
                     eff.army_speed_km_per_day * SCOUT_SPEED_MULT * eff.scout_speed_mult * (0.35 + 0.65 * cond) * rmult
                 };
                 let dist = great_circle_km(s.lat, s.lon, tl, to);
@@ -7790,13 +7818,8 @@ impl Campaign {
                         let (x, y) = world.latlon_to_px(a.lat, a.lon);
                         g[y * SIM_W + x]
                     });
-                    let rmult = road_speed_mult_from_byte(rbyte);
-                    let mut cond = world.land_cond_at(a.lat, a.lon).max(0.05);
-                    if rbyte >= 200 {
-                        cond = cond.max(0.88);
-                    } else if rbyte >= 60 {
-                        cond = cond.max(0.65);
-                    }
+                    let (rmult, min_cond) = eff.road_profile.for_byte(rbyte);
+                    let cond = world.land_cond_at(a.lat, a.lon).max(0.05).max(min_cond);
                     let combat_mult = if a.in_combat { ARMY_COMBAT_SPEED_MULT } else { 1.0 };
                     eff.army_speed_km_per_day * (0.35 + 0.65 * cond) * a.supply.speed_mult() * rmult * combat_mult
                 };
@@ -9078,13 +9101,15 @@ impl Campaign {
             }
         }
 
-        // 3. City-to-city Roads / Railways when rich & unlocked.
+        // 3. City-to-city Roads / Railways when fiscally able & unlocked.
         let eff = self.polity_effects(pid);
         if let Some(tier) = eff.max_road_tier {
-            if self.polities[pid].treasury > 140.0 && self.polities[pid].net_income > 0.50 {
+            if (self.polities[pid].treasury > 110.0 && self.polities[pid].net_income > 0.25)
+                || self.polities[pid].treasury > 155.0
+            {
                 let owned_roads = self.roads.iter().filter(|r| r.owner == pid && r.tier >= tier).count();
                 if owned_roads < my_city_ids.len().max(2) + 2 {
-                    for &(cid, _, _) in my_city_ids.iter().take(4) {
+                    for &(cid, _, _) in my_city_ids.iter().take(6) {
                         let from = SiteRef::City(cid);
                         let cands = self.road_candidates_from(world, pid, from, tier);
                         if let Some((to, _, _, _, _)) = cands.into_iter().next() {
@@ -12812,18 +12837,22 @@ mod tests {
 
         // Unlock ImperialRoads and build Stone Highway Paris <-> Lyon.
         c.polities[0].tech.unlocked.push(TechId::ImperialRoads);
-        let base_speed = c.road_speed_at(w, paris.lat, paris.lon);
+        let base_speed = c.road_speed_at_for(w, 0, paris.lat, paris.lon);
         assert_eq!(base_speed, 1.0);
         c.build_road(w, 0, from, to, RoadTier::Road).unwrap();
         assert_eq!(c.roads.len(), 1);
-        assert!(c.road_speed_at(w, paris.lat, paris.lon) > 1.5);
+        // Stone Highways boost both the builder and an Ancient rival symmetrically.
+        assert!((c.road_speed_at_for(w, 0, paris.lat, paris.lon) - 2.0).abs() < 1e-4);
+        assert!((c.road_speed_at_for(w, 3, paris.lat, paris.lon) - 2.0).abs() < 1e-4);
 
         // Upgrade Road -> Railway once Railways unlocked.
         c.polities[0].tech.unlocked.push(TechId::Railways);
         c.build_road(w, 0, from, to, RoadTier::Rail).unwrap();
         assert_eq!(c.roads.len(), 1);
         assert_eq!(c.roads[0].tier, RoadTier::Rail);
-        assert!(c.road_speed_at(w, paris.lat, paris.lon) > 2.3);
+        assert!((c.road_speed_at_for(w, 0, paris.lat, paris.lon) - 7.5).abs() < 1e-4);
+        // Rival without Railways tech cannot operate trains: gets Stone Highway speed on the rail bed.
+        assert!((c.road_speed_at_for(w, 3, paris.lat, paris.lon) - 2.0).abs() < 1e-4);
 
         // Save/load roundtrip preserves roads, buildings, and tech state and rebuilds road_grid.
         let json = serde_json::to_string(&c).unwrap();
@@ -12831,8 +12860,88 @@ mod tests {
         loaded.restore_after_load(w);
         assert_eq!(loaded.roads.len(), 1);
         assert_eq!(loaded.roads[0].tier, RoadTier::Rail);
-        assert!(loaded.road_speed_at(w, paris.lat, paris.lon) > 2.3);
+        assert!((loaded.road_speed_at_for(w, 0, paris.lat, paris.lon) - 7.5).abs() < 1e-4);
+        assert!((loaded.road_speed_at_for(w, 3, paris.lat, paris.lon) - 2.0).abs() < 1e-4);
         assert!(loaded.polities[0].tech.has(TechId::Railways));
+    }
+
+    #[test]
+    fn march_speed_requires_roads_is_symmetric_and_gates_rail_operation() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Ancient, "Europe & Med");
+        c.polities[0].treasury = 800.0;
+        c.polities[2].treasury = 800.0;
+        let mut snap = FieldSnapshot::new();
+        snap.land.fill([0.8; MAX_POLITIES]);
+
+        // Polity 0 = Ancient, Polity 2 = ImperialRoads, Polity 3 = Railways (all foot armies).
+        c.polities[2].tech.unlocked.push(TechId::ImperialRoads);
+        c.polities[3].tech.unlocked.extend_from_slice(&[TechId::ImperialRoads, TechId::Railways]);
+
+        let paris = c.cities.iter().find(|x| x.name == "Paris").unwrap().clone();
+        let lyon = c.cities.iter().find(|x| x.name == "Lyon").unwrap().clone();
+
+        // 1. Off-road: all three polities march at the exact same speed over unimproved terrain.
+        c.armies.clear();
+        c.seed_army(w, 0, "Ancient Corps", (paris.lat, paris.lon));
+        c.seed_army(w, 2, "RoadTech Corps", (paris.lat, paris.lon));
+        c.seed_army(w, 3, "RailTech Corps", (paris.lat, paris.lon));
+        let (a0, a2, a3) = (c.armies[0].id, c.armies[1].id, c.armies[2].id);
+        for aid in [a0, a2, a3] {
+            c.order_army_overland(w, aid, lyon.lat, lyon.lon).unwrap();
+        }
+        c.move_units(w, &snap, 3.0);
+        let d0_off = great_circle_km(paris.lat, paris.lon, c.army(a0).unwrap().lat, c.army(a0).unwrap().lon);
+        let d2_off = great_circle_km(paris.lat, paris.lon, c.army(a2).unwrap().lat, c.army(a2).unwrap().lon);
+        let d3_off = great_circle_km(paris.lat, paris.lon, c.army(a3).unwrap().lat, c.army(a3).unwrap().lon);
+        assert!(d0_off > 30.0, "off-road march moves meaningfully ({d0_off:.1} km)");
+        assert!((d0_off - d2_off).abs() < 0.1, "ImperialRoads grants no off-road boost ({d0_off:.2} vs {d2_off:.2})");
+        assert!((d0_off - d3_off).abs() < 0.1, "Railways grants no off-road boost ({d0_off:.2} vs {d3_off:.2})");
+
+        // 2. Build a Stone Highway Paris <-> Lyon: Ancient and RoadTech both gain the symmetric boost.
+        c.polities[0].tech.unlocked.push(TechId::ImperialRoads);
+        c.build_road(w, 0, SiteRef::City(paris.id), SiteRef::City(lyon.id), RoadTier::Road).unwrap();
+        // Reset polity 0 back to Ancient to verify an unupgraded realm still gets full road symmetry.
+        c.polities[0].tech.unlocked.clear();
+
+        c.armies.clear();
+        c.seed_army(w, 0, "Ancient On Road", (paris.lat, paris.lon));
+        c.seed_army(w, 2, "RoadTech On Road", (paris.lat, paris.lon));
+        let (r0, r2) = (c.armies[0].id, c.armies[1].id);
+        for aid in [r0, r2] {
+            c.order_army_overland(w, aid, lyon.lat, lyon.lon).unwrap();
+        }
+        c.move_units(w, &snap, 3.0);
+        let d0_road = great_circle_km(paris.lat, paris.lon, c.army(r0).unwrap().lat, c.army(r0).unwrap().lon);
+        let d2_road = great_circle_km(paris.lat, paris.lon, c.army(r2).unwrap().lat, c.army(r2).unwrap().lon);
+        assert!(d0_road > d0_off * 1.75, "Stone Highway speeds up Ancient army ({d0_off:.1} -> {d0_road:.1} km)");
+        assert!((d0_road - d2_road).abs() < 0.1, "Stone Highway is symmetric ({d0_road:.2} vs {d2_road:.2})");
+
+        // 3. Upgrade Paris <-> Lyon to a Railway: RailTech operates trains, non-RailTech stays at road speed.
+        c.polities[0].tech.unlocked.extend_from_slice(&[TechId::ImperialRoads, TechId::Railways]);
+        c.build_road(w, 0, SiteRef::City(paris.id), SiteRef::City(lyon.id), RoadTier::Rail).unwrap();
+        c.polities[0].tech.unlocked.clear();
+
+        c.armies.clear();
+        c.seed_army(w, 0, "Ancient On Rail", (paris.lat, paris.lon));
+        c.seed_army(w, 2, "RoadTech On Rail", (paris.lat, paris.lon));
+        c.seed_army(w, 3, "RailTech On Rail", (paris.lat, paris.lon));
+        let (t0, t2, t3) = (c.armies[0].id, c.armies[1].id, c.armies[2].id);
+        for aid in [t0, t2, t3] {
+            c.order_army_overland(w, aid, lyon.lat, lyon.lon).unwrap();
+        }
+        c.move_units(w, &snap, 2.0);
+        let d0_rail = great_circle_km(paris.lat, paris.lon, c.army(t0).unwrap().lat, c.army(t0).unwrap().lon);
+        let d2_rail = great_circle_km(paris.lat, paris.lon, c.army(t2).unwrap().lat, c.army(t2).unwrap().lon);
+        let d3_rail = great_circle_km(paris.lat, paris.lon, c.army(t3).unwrap().lat, c.army(t3).unwrap().lon);
+        assert!(
+            (d0_rail - d2_rail).abs() < 0.1,
+            "Realms without Railways move identically on rail track ({d0_rail:.2} vs {d2_rail:.2})"
+        );
+        assert!(
+            d3_rail > d2_rail * 3.0,
+            "Railways-capable realm runs trains far faster than non-Rail realm ({d3_rail:.1} vs {d2_rail:.1} km)"
+        );
     }
 
     #[test]

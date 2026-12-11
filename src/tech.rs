@@ -379,9 +379,9 @@ impl TechId {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::ImperialRoads => "Unlocks Stone Roads; +35% army march speed & deeper land reach",
-            Self::Railways => "Unlocks Railways; +140% march speed & Rail-era authority reach",
-            Self::Motorization => "+110% march speed, deep supply corridors, low authority decay",
+            Self::ImperialRoads => "Unlocks Stone Highways (2x march on roads for all realms) & land reach",
+            Self::Railways => "Build & run Railways (7.5x march on track; tech needed to operate)",
+            Self::Motorization => "2x off-road, 126 km/d on roads, 216 km/d on rail; low authority decay",
             Self::Semaphore => "Order cooldown 10d -> 5d (scouts 4d -> 2d); +15% authority spread",
             Self::Telegraph => "Order cooldown 5d -> 2d; +25% spread; Universities +1 RP/d",
             Self::Radio => "Order cooldown 2d -> 0.5d (scouts instant); +30% fleet/land C2",
@@ -545,22 +545,27 @@ impl TechState {
         let mut e = PolityTechEffects::ancient_base();
 
         // Logistics & Roads
+        // ImperialRoads and Railways unlock infrastructure without speeding up off-road foot marches:
+        // Stone Highways boost any army symmetrically, while Railways require the Railways tech to operate.
         if self.has(TechId::ImperialRoads) {
-            e.army_speed_km_per_day = 25.0;
             e.land_diff_rate *= 1.25;
             e.land_decay *= 0.85;
             e.max_road_tier = Some(RoadTier::Road);
         }
         if self.has(TechId::Railways) {
-            e.army_speed_km_per_day = 60.0; // Base off-rail; rails multiply by 2.4x -> 144 km/d!
             e.land_diff_rate *= 1.50;
             e.land_decay *= 0.85;
             e.max_road_tier = Some(RoadTier::Rail);
+            e.road_profile.rail_mult = RoadTier::Rail.speed_mult();
+            e.road_profile.can_use_rail = true;
         }
         if self.has(TechId::Motorization) {
-            e.army_speed_km_per_day = 135.0; // Rails push to ~300+ km/d!
+            e.army_speed_km_per_day = 36.0; // Motorized cross-country; 126 km/d on roads, 216 km/d on rail.
             e.land_diff_rate *= 1.40;
             e.land_decay *= 0.82;
+            e.road_profile.road_mult = 3.5;
+            e.road_profile.rail_mult = 6.0;
+            e.road_profile.can_use_rail = true;
         }
 
         // Signaling & Command
@@ -674,6 +679,7 @@ pub struct PolityTechEffects {
     pub entrench_pierce: f32,
     pub university_rp: f32,
     pub max_road_tier: Option<RoadTier>,
+    pub road_profile: RoadSpeedProfile,
 }
 
 impl PolityTechEffects {
@@ -703,6 +709,67 @@ impl PolityTechEffects {
             entrench_pierce: 0.0,
             university_rp: 2.5,
             max_road_tier: None,
+            road_profile: RoadSpeedProfile::foot_base(),
+        }
+    }
+}
+
+/// How a polity's land forces utilize constructed Stone Highways and Railways.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoadSpeedProfile {
+    /// Speed multiplier on Stone Highways (and on Railways walked on foot without rail tech).
+    pub road_mult: f32,
+    /// Speed multiplier when operating trains on Railways (`can_use_rail == true`).
+    pub rail_mult: f32,
+    /// Whether this polity can operate rail traffic (requires [`TechId::Railways`]).
+    pub can_use_rail: bool,
+}
+
+impl RoadSpeedProfile {
+    /// Base profile for polities without `Railways` or `Motorization`:
+    /// Stone Highways work symmetrically for everyone; Railways can only be walked as roads.
+    pub fn foot_base() -> Self {
+        let rm = RoadTier::Road.speed_mult();
+        Self {
+            road_mult: rm,
+            rail_mult: rm,
+            can_use_rail: false,
+        }
+    }
+
+    /// Decode a `road_grid` byte (`0..255`) into `(speed_mult, min_land_cond)` for this polity.
+    #[inline]
+    pub fn for_byte(self, v: u8) -> (f32, f32) {
+        if v >= 200 {
+            if self.can_use_rail {
+                (self.rail_mult, 0.88)
+            } else {
+                (self.road_mult, 0.65)
+            }
+        } else if v >= 60 {
+            (self.road_mult, 0.65)
+        } else {
+            (1.0, 0.0)
+        }
+    }
+
+    /// Highest possible speed multiplier on any cell (for admissible A* heuristics).
+    #[inline]
+    pub fn max_mult(self) -> f32 {
+        let rail = if self.can_use_rail { self.rail_mult } else { self.road_mult };
+        self.road_mult.max(rail).max(1.0)
+    }
+
+    /// Mask rail capability off when no railways exist on the map, keeping A* heuristics tight.
+    #[inline]
+    pub fn for_map(self, has_any_rail: bool) -> Self {
+        if has_any_rail {
+            self
+        } else {
+            Self {
+                can_use_rail: false,
+                ..self
+            }
         }
     }
 }
@@ -713,9 +780,9 @@ impl PolityTechEffects {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RoadTier {
-    /// Stone highway (ImperialRoads): +55% march speed, +0.45 GPU infra weight.
+    /// Stone highway (ImperialRoads): 2.0x march speed for all realms, +0.45 GPU infra weight.
     Road,
-    /// Steam railway (Railways): +140% march speed, +1.0 GPU infra weight.
+    /// Steam railway (Railways): 7.5x march speed for rail-capable realms, +1.0 GPU infra weight.
     Rail,
 }
 
@@ -767,11 +834,11 @@ impl RoadTier {
         }
     }
 
-    /// Speed multiplier for armies marching on a pixel of this tier.
+    /// Base foot-army speed multiplier on a pixel of this tier.
     pub fn speed_mult(self) -> f32 {
         match self {
-            Self::Road => 1.55,
-            Self::Rail => 2.40,
+            Self::Road => 2.0,
+            Self::Rail => 7.5,
         }
     }
 }
@@ -799,18 +866,6 @@ pub struct Road {
 impl Road {
     pub fn connects(&self, a: SiteRef, b: SiteRef) -> bool {
         (self.from == a && self.to == b) || (self.from == b && self.to == a)
-    }
-}
-
-/// Decode a `road_grid` byte (`0..255`) into a land movement speed multiplier.
-#[inline]
-pub fn road_speed_mult_from_byte(v: u8) -> f32 {
-    if v >= 200 {
-        RoadTier::Rail.speed_mult()
-    } else if v >= 60 {
-        RoadTier::Road.speed_mult()
-    } else {
-        1.0
     }
 }
 
@@ -867,5 +922,43 @@ mod tests {
         assert!(e3.order_cooldown_days < e2.order_cooldown_days);
         assert!(e3.vision_mult > e2.vision_mult);
         assert!(e3.ridge_shadow_mult < 1.0);
+    }
+
+    #[test]
+    fn road_and_rail_speed_profiles_enforce_symmetry_and_rail_operation() {
+        let ancient = TechState::for_start_era(Era::Ancient).effects();
+        let mut st_road = TechState::for_start_era(Era::Ancient);
+        st_road.unlocked.push(TechId::ImperialRoads);
+        let roads = st_road.effects();
+
+        let mut st_rail = st_road.clone();
+        st_rail.unlocked.push(TechId::Railways);
+        let rail = st_rail.effects();
+
+        let mut st_mot = st_rail.clone();
+        st_mot.unlocked.push(TechId::Motorization);
+        let mot = st_mot.effects();
+
+        // Off-road foot speed stays identical across Ancient, ImperialRoads, and Railways.
+        assert_eq!(ancient.army_speed_km_per_day, 18.0);
+        assert_eq!(roads.army_speed_km_per_day, ancient.army_speed_km_per_day);
+        assert_eq!(rail.army_speed_km_per_day, ancient.army_speed_km_per_day);
+
+        // Stone highways work symmetrically for Ancient, ImperialRoads, and Railways realms.
+        let road_b = RoadTier::Road.raster_value();
+        assert_eq!(ancient.road_profile.for_byte(road_b), (2.0, 0.65));
+        assert_eq!(roads.road_profile.for_byte(road_b), (2.0, 0.65));
+        assert_eq!(rail.road_profile.for_byte(road_b), (2.0, 0.65));
+
+        // Railways require Railways tech to operate trains; others only walk the graded right-of-way.
+        let rail_b = RoadTier::Rail.raster_value();
+        assert_eq!(ancient.road_profile.for_byte(rail_b), (2.0, 0.65));
+        assert_eq!(roads.road_profile.for_byte(rail_b), (2.0, 0.65));
+        assert_eq!(rail.road_profile.for_byte(rail_b), (7.5, 0.88));
+
+        // Motorization boosts cross-country, paved highways, and modern railways.
+        assert!(mot.army_speed_km_per_day > ancient.army_speed_km_per_day);
+        assert!(mot.army_speed_km_per_day * mot.road_profile.for_byte(road_b).0 > 120.0);
+        assert!(mot.army_speed_km_per_day * mot.road_profile.for_byte(rail_b).0 > 200.0);
     }
 }

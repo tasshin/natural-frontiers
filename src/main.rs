@@ -1605,33 +1605,44 @@ impl App {
         siege: f32,
         siege_by: Option<usize>,
     ) -> SiteAttackStatus {
-        let mut attackers: Vec<(usize, f32)> = self
+        let all_attackers: Vec<(usize, f32)> = self
             .campaign
             .armies
             .iter()
             .filter(|a| !a.embarked && self.campaign.are_at_war(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
             .map(|a| (a.owner, a.men_k))
             .collect();
-        let defenders = self
+        let all_defenders: Vec<usize> = self
             .campaign
             .armies
             .iter()
             .filter(|a| !a.embarked && self.campaign.is_friendly(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .map(|a| a.owner)
+            .collect();
+        let mut active_attackers: Vec<(usize, f32)> = all_attackers
+            .iter()
+            .copied()
+            .filter(|&(att_owner, _)| !all_defenders.iter().any(|&def_owner| self.campaign.are_at_war(att_owner, def_owner)))
+            .collect();
+        let blocking_defenders = all_defenders
+            .iter()
+            .filter(|&&def_owner| all_attackers.iter().any(|&(att_owner, _)| self.campaign.are_at_war(att_owner, def_owner)))
             .count();
 
-        if !attackers.is_empty() && defenders > 0 {
-            attackers.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if !all_attackers.is_empty() && active_attackers.is_empty() && blocking_defenders > 0 {
+            let mut sorted = all_attackers;
+            sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
             return SiteAttackStatus::Contested {
-                attackers: attackers.len(),
-                defenders,
-                lead_attacker: attackers[0].0,
+                attackers: sorted.len(),
+                defenders: blocking_defenders,
+                lead_attacker: sorted[0].0,
             };
         }
-        if !attackers.is_empty() || siege > 0.05 {
-            attackers.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let attacker = siege_by.or_else(|| attackers.first().map(|a| a.0)).unwrap_or(0);
+        if !active_attackers.is_empty() || siege > 0.05 {
+            active_attackers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let attacker = siege_by.or_else(|| active_attackers.first().map(|a| a.0)).unwrap_or(0);
             let field = self.snapshot.sample_land(lat, lon);
-            let rate = if attackers.is_empty() {
+            let rate = if active_attackers.is_empty() {
                 0.0
             } else if field[attacker.min(MAX_POLITIES - 1)] > field[owner.min(MAX_POLITIES - 1)] {
                 3.0
@@ -1640,7 +1651,7 @@ impl App {
             };
             return SiteAttackStatus::UnderSiege {
                 attacker,
-                attackers: attackers.len(),
+                attackers: active_attackers.len(),
                 progress: siege,
                 rate,
             };

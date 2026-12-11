@@ -8776,12 +8776,16 @@ impl Campaign {
         let mut pulses = Vec::new();
 
         let effects: Vec<PolityTechEffects> = (0..self.polities.len()).map(|i| self.polity_effects(i)).collect();
-        // Army vs army (on land).
+        // Army vs army (on land): each corps splits its firepower across engaged
+        // enemies in proportion to target manpower so splitting/merging corps
+        // neither multiplies enemy DPS nor lets tiny remnants soak fire.
         let defense_parts: Vec<(f32, f32, f32)> = self
             .armies
             .iter()
             .map(|a| self.defense_at_parts(world, snap, a.owner, a.lat, a.lon))
             .collect();
+        let mut army_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut army_target_men = vec![0.0f32; na];
         for i in 0..na {
             for j in (i + 1)..na {
                 let (a, b) = (&self.armies[i], &self.armies[j]);
@@ -8791,48 +8795,85 @@ impl Campaign {
                 if great_circle_km(a.lat, a.lon, b.lat, b.lon) > ARMY_ENGAGE_KM {
                     continue;
                 }
-                army_fight[i] = true;
-                army_fight[j] = true;
-                let ea = effects.get(a.owner).copied().unwrap_or_else(PolityTechEffects::ancient_base);
-                let eb = effects.get(b.owner).copied().unwrap_or_else(PolityTechEffects::ancient_base);
-                // Field entrenchment fills open ground without double-stacking wildly over city bastions,
-                // and yields to CombinedArms piercing in the Modern tier.
-                let ent_j = b.entrenchment.clamp(0.0, 1.0) * eb.entrench_cap_def * (1.0 - ea.entrench_pierce);
-                let ent_i = a.entrenchment.clamp(0.0, 1.0) * ea.entrench_cap_def * (1.0 - eb.entrench_pierce);
-                let (tj, fj, hj) = defense_parts[j];
-                let (ti, fi, hi) = defense_parts[i];
-                let def_j = (tj + fj.max(ent_j)) * hj;
-                let def_i = (ti + fi.max(ent_i)) * hi;
-                // Losses (k men / day) scale with the enemy's men, firepower tech, and supply,
-                // divided by the defender's terrain, fortress/entrenchment, and home-ground bonus.
-                army_dmg[j] += 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() / def_j * dt;
-                army_dmg[i] += 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() / def_i * dt;
-                if pulse_now {
-                    pulses.push(mid(a.lat, a.lon, b.lat, b.lon, false));
-                }
+                army_pairs.push((i, j));
+                army_target_men[i] += b.men_k.max(0.0);
+                army_target_men[j] += a.men_k.max(0.0);
             }
         }
-        // Fleet vs fleet.
+        for (i, j) in army_pairs {
+            let (a, b) = (&self.armies[i], &self.armies[j]);
+            army_fight[i] = true;
+            army_fight[j] = true;
+            let ea = effects.get(a.owner).copied().unwrap_or_else(PolityTechEffects::ancient_base);
+            let eb = effects.get(b.owner).copied().unwrap_or_else(PolityTechEffects::ancient_base);
+            // Field entrenchment fills open ground without double-stacking wildly over city bastions,
+            // and yields to CombinedArms piercing in the Modern tier.
+            let ent_j = b.entrenchment.clamp(0.0, 1.0) * eb.entrench_cap_def * (1.0 - ea.entrench_pierce);
+            let ent_i = a.entrenchment.clamp(0.0, 1.0) * ea.entrench_cap_def * (1.0 - eb.entrench_pierce);
+            let (tj, fj, hj) = defense_parts[j];
+            let (ti, fi, hi) = defense_parts[i];
+            let def_j = (tj + fj.max(ent_j)) * hj;
+            let def_i = (ti + fi.max(ent_i)) * hi;
+            let share_ij = if army_target_men[i] > 1e-4 {
+                (b.men_k.max(0.0) / army_target_men[i]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let share_ji = if army_target_men[j] > 1e-4 {
+                (a.men_k.max(0.0) / army_target_men[j]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // Losses (k men / day) scale with the enemy's men, firepower tech, and supply,
+            // divided by the defender's terrain, fortress/entrenchment, and home-ground bonus.
+            army_dmg[j] += 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * share_ij / def_j * dt;
+            army_dmg[i] += 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * share_ji / def_i * dt;
+            if pulse_now {
+                pulses.push(mid(a.lat, a.lon, b.lat, b.lon, false));
+            }
+        }
+        // Fleet vs fleet (strength-weighted firepower split across engaged squadrons).
+        let mut fleet_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut fleet_target_str = vec![0.0f32; nf];
         for i in 0..nf {
             for j in (i + 1)..nf {
                 let (a, b) = (&self.fleets[i], &self.fleets[j]);
                 if !self.are_at_war(a.owner, b.owner) || great_circle_km(a.lat, a.lon, b.lat, b.lon) > FLEET_ENGAGE_KM {
                     continue;
                 }
-                fleet_fight[i] = true;
-                fleet_fight[j] = true;
-                let fa = effects.get(a.owner).map_or(1.0, |e| e.fleet_combat_mult);
-                let fb = effects.get(b.owner).map_or(1.0, |e| e.fleet_combat_mult);
-                let sb = snap.sample_sea(b.lat, b.lon)[b.owner.min(MAX_POLITIES - 1)].min(1.0);
-                let sa = snap.sample_sea(a.lat, a.lon)[a.owner.min(MAX_POLITIES - 1)].min(1.0);
-                fleet_dmg[j] += 0.10 * a.strength * fa * a.supply.combat_mult() / (1.0 + 0.25 * sb) * dt;
-                fleet_dmg[i] += 0.10 * b.strength * fb * b.supply.combat_mult() / (1.0 + 0.25 * sa) * dt;
-                if pulse_now {
-                    pulses.push(mid(a.lat, a.lon, b.lat, b.lon, true));
-                }
+                fleet_pairs.push((i, j));
+                fleet_target_str[i] += b.strength.max(0.0);
+                fleet_target_str[j] += a.strength.max(0.0);
             }
         }
-        // Fleets intercept embarked convoys.
+        for (i, j) in fleet_pairs {
+            let (a, b) = (&self.fleets[i], &self.fleets[j]);
+            fleet_fight[i] = true;
+            fleet_fight[j] = true;
+            let fa = effects.get(a.owner).map_or(1.0, |e| e.fleet_combat_mult);
+            let fb = effects.get(b.owner).map_or(1.0, |e| e.fleet_combat_mult);
+            let sb = snap.sample_sea(b.lat, b.lon)[b.owner.min(MAX_POLITIES - 1)].min(1.0);
+            let sa = snap.sample_sea(a.lat, a.lon)[a.owner.min(MAX_POLITIES - 1)].min(1.0);
+            let share_ij = if fleet_target_str[i] > 1e-4 {
+                (b.strength.max(0.0) / fleet_target_str[i]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let share_ji = if fleet_target_str[j] > 1e-4 {
+                (a.strength.max(0.0) / fleet_target_str[j]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            fleet_dmg[j] += 0.10 * a.strength * fa * a.supply.combat_mult() * share_ij / (1.0 + 0.25 * sb) * dt;
+            fleet_dmg[i] += 0.10 * b.strength * fb * b.supply.combat_mult() * share_ji / (1.0 + 0.25 * sa) * dt;
+            if pulse_now {
+                pulses.push(mid(a.lat, a.lon, b.lat, b.lon, true));
+            }
+        }
+        // Fleets intercept embarked convoys (split fire across multiple convoys / escorts).
+        let mut convoy_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut fleet_convoy_men = vec![0.0f32; nf];
+        let mut convoy_fleet_str = vec![0.0f32; na];
         for (fi, f) in self.fleets.iter().enumerate() {
             for (ai, a) in self.armies.iter().enumerate() {
                 if !a.embarked || !self.are_at_war(a.owner, f.owner) {
@@ -8841,14 +8882,31 @@ impl Campaign {
                 if great_circle_km(a.lat, a.lon, f.lat, f.lon) > CONVOY_INTERCEPT_KM {
                     continue;
                 }
-                fleet_fight[fi] = true;
-                army_fight[ai] = true;
-                // A full squadron sinks ~35% of a standard 25k convoy per day.
-                army_dmg[ai] += 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * dt;
-                fleet_dmg[fi] += 0.08 * a.men_k * dt;
-                if pulse_now {
-                    pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
-                }
+                convoy_pairs.push((fi, ai));
+                fleet_convoy_men[fi] += a.men_k.max(0.0);
+                convoy_fleet_str[ai] += f.strength.max(0.0);
+            }
+        }
+        for (fi, ai) in convoy_pairs {
+            let f = &self.fleets[fi];
+            let a = &self.armies[ai];
+            fleet_fight[fi] = true;
+            army_fight[ai] = true;
+            let share_f = if fleet_convoy_men[fi] > 1e-4 {
+                (a.men_k.max(0.0) / fleet_convoy_men[fi]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let share_a = if convoy_fleet_str[ai] > 1e-4 {
+                (f.strength.max(0.0) / convoy_fleet_str[ai]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // A full squadron sinks ~35% of a standard 25k convoy per day.
+            army_dmg[ai] += 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * share_f * dt;
+            fleet_dmg[fi] += 0.08 * a.men_k * share_a * dt;
+            if pulse_now {
+                pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
             }
         }
 
@@ -8973,10 +9031,14 @@ impl Campaign {
                 .iter()
                 .filter(|a| !a.embarked && a.owner < n && owner < n && war_mat[owner][a.owner] && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
                 .collect();
-            let defended = armies
+            let defenders: Vec<&Army> = armies
                 .iter()
-                .any(|a| !a.embarked && a.owner < n && owner < n && friend_mat[owner][a.owner] && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM);
-            if attackers.is_empty() || defended {
+                .filter(|a| !a.embarked && a.owner < n && owner < n && friend_mat[owner][a.owner] && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+                .collect();
+            // A friendly/allied garrison only contests besiegers it is actually at war with;
+            // truced or peaceful allies cannot act as an untouchable shield blocking a siege.
+            attackers.retain(|att| !defenders.iter().any(|d| war_mat[att.owner][d.owner]));
+            if attackers.is_empty() {
                 *siege = (*siege - 2.0 * dt).max(0.0);
                 if *siege == 0.0 {
                     *siege_by = None;
@@ -9821,8 +9883,13 @@ impl Campaign {
                 });
             }
         }
-        // Help relieve nearby besieged allied cities when our own heartland is safe.
-        for ac in self.cities.iter().filter(|c| self.are_allied(pid, c.owner) && c.siege > 0.0) {
+        // Help relieve nearby besieged allied cities when our own heartland is safe
+        // and we are actually at war with the besieger (truced allies cannot fight them).
+        for ac in self.cities.iter().filter(|c| {
+            self.are_allied(pid, c.owner)
+                && c.siege > 0.0
+                && c.siege_by.is_some_and(|att| self.are_at_war(pid, att))
+        }) {
             let near_us = all_my_sites.iter().any(|&(sl, so, _)| great_circle_km(sl, so, ac.lat, ac.lon) < 550.0);
             if !near_us {
                 continue;
@@ -10420,7 +10487,12 @@ impl Campaign {
                     let guard_men: f32 = if site_seen {
                         self.armies
                             .iter()
-                            .filter(|a| self.is_friendly(owner, a.owner) && !a.embarked && great_circle_km(a.lat, a.lon, sl, so) < 220.0)
+                            .filter(|a| {
+                                self.is_friendly(owner, a.owner)
+                                    && self.are_at_war(pid, a.owner)
+                                    && !a.embarked
+                                    && great_circle_km(a.lat, a.lon, sl, so) < 220.0
+                            })
                             .map(|a| a.men_k)
                             .sum()
                     } else {
@@ -10432,6 +10504,7 @@ impl Campaign {
                                     .filter(|c| {
                                         c.kind == ContactKind::Army
                                             && self.is_friendly(owner, c.owner)
+                                            && self.are_at_war(pid, c.owner)
                                             && self.sim_days - c.last_seen_day <= 20.0
                                             && great_circle_km(c.lat, c.lon, sl, so) < 220.0
                                     })
@@ -14243,6 +14316,94 @@ mod tests {
             c.roads[0].throughput < 0.35,
             "Enemy army raiding a domestic railway should choke throughput (got {:.2})",
             c.roads[0].throughput
+        );
+    }
+
+    #[test]
+    fn truced_ally_does_not_block_siege_while_warring_ally_does() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        let ott = c.polities.iter().position(|p| p.name == "Ottomans").unwrap();
+        let target_idx = c.cities.iter().position(|x| x.owner == rus && !x.is_capital).unwrap();
+        let (tlat, tlon) = (c.cities[target_idx].lat, c.cities[target_idx].lon);
+        c.cities[target_idx].buildings.clear();
+        let snap = fake_snapshot(&c);
+
+        // Russia & Ottomans are allied; France is at war with Russia but has a truce with Ottomans.
+        c.set_relation_state(rus, ott, DipState::Alliance, 0.0);
+        c.set_relation_state(0, rus, DipState::War, 0.0);
+        c.set_relation_state(0, ott, DipState::Peace, 90.0);
+
+        c.armies.clear();
+        c.seed_army(w, 0, "French Siege Corps", (tlat, tlon));
+        c.seed_army(w, ott, "Truced Ottoman Corps", (tlat, tlon));
+
+        // Truced ally cannot act as an untouchable shield: France must progress and capture the city.
+        for _ in 0..((CAPTURE_DAYS as usize) + 3) {
+            c.resolve_captures(&snap, 1.0);
+        }
+        assert_eq!(
+            c.cities[target_idx].owner, 0,
+            "Truced ally of city owner must not block besieger from capturing the city"
+        );
+
+        // When the allied defender IS at war with the besieger, it properly contests the siege.
+        c.cities[target_idx].owner = rus;
+        c.cities[target_idx].siege = 0.0;
+        c.cities[target_idx].siege_by = None;
+        c.set_relation_state(0, ott, DipState::War, 0.0);
+        for _ in 0..((CAPTURE_DAYS as usize) + 3) {
+            c.resolve_captures(&snap, 1.0);
+        }
+        assert_eq!(c.cities[target_idx].owner, rus, "Warring ally must block enemy siege");
+        assert_eq!(c.cities[target_idx].siege, 0.0, "Siege must not accumulate while warring ally defends");
+    }
+
+    #[test]
+    fn split_corps_combat_conserves_firepower() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        c.set_relation_state(0, aus, DipState::War, 0.0);
+        c.armies.clear();
+
+        // Neutral open ground far from any city so terrain & home defense match identically.
+        let pos = (47.0f32.to_radians(), 10.5f32.to_radians());
+        c.cities.clear();
+        c.ports.clear();
+        let snap = fake_snapshot(&c);
+
+        // 1x 40k French corps vs 2x 20k Austrian corps should trade evenly.
+        c.seed_army(w, 0, "Grand Corps", pos);
+        c.seed_army(w, aus, "Left Wing", pos);
+        c.seed_army(w, aus, "Right Wing", pos);
+        c.armies[0].men_k = 40.0;
+        c.armies[1].men_k = 20.0;
+        c.armies[2].men_k = 20.0;
+        for a in &mut c.armies {
+            a.supply = SupplyStatus::Supplied(1.0);
+            a.entrenchment = 0.0;
+        }
+        c.resolve_combat(w, &snap, 1.0, false);
+
+        let fr_loss = 40.0 - c.armies[0].men_k;
+        let aus_loss = 40.0 - (c.armies[1].men_k + c.armies[2].men_k);
+        assert!(
+            (fr_loss - aus_loss).abs() < 0.05,
+            "1x40k vs 2x20k must trade evenly instead of multiplying single-corps DPS (fr_loss={fr_loss:.3}, aus_loss={aus_loss:.3})"
+        );
+
+        // No meatshield exploit: 1x 40k vs (36k + 4k) focuses 90% of fire on the 36k corps.
+        c.armies[0].men_k = 40.0;
+        c.armies[1].men_k = 36.0;
+        c.armies[2].men_k = 4.0;
+        c.resolve_combat(w, &snap, 1.0, false);
+        let big_loss = 36.0 - c.armies[1].men_k;
+        let tiny_loss = 4.0 - c.armies[2].men_k;
+        assert!(
+            (big_loss / tiny_loss - 9.0).abs() < 0.25,
+            "Proportional targeting must prevent a small remnant from soaking fire (big_loss={big_loss:.3}, tiny_loss={tiny_loss:.3})"
         );
     }
 }

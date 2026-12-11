@@ -452,11 +452,12 @@ pub fn unit_to_latlon(p: Vec3) -> (f32, f32) {
 /// `u = (lon + PI) / TAU` wrapped to `[0, 1)`, `v = (PI/2 - lat) / PI` clamped to `[0, 1]`.
 #[inline]
 pub fn latlon_to_uv(lat_rad: f32, lon_rad: f32) -> (f32, f32) {
-    let mut u = ((lon_rad + PI) / TAU).rem_euclid(1.0);
+    let raw = (lon_rad + PI) * (1.0 / TAU);
+    let mut u = raw - raw.floor();
     if u >= 1.0 {
         u = 0.0;
     }
-    let v = ((FRAC_PI_2 - lat_rad) / PI).clamp(0.0, 1.0);
+    let v = ((FRAC_PI_2 - lat_rad) * (1.0 / PI)).clamp(0.0, 1.0);
     (u, v)
 }
 
@@ -464,11 +465,16 @@ pub fn latlon_to_uv(lat_rad: f32, lon_rad: f32) -> (f32, f32) {
 #[inline]
 pub fn uv_to_latlon(u: f32, v: f32) -> (f32, f32) {
     let lat = FRAC_PI_2 - v.clamp(0.0, 1.0) * PI;
-    let lon = u.rem_euclid(1.0) * TAU - PI;
+    let mut uw = u - u.floor();
+    if uw >= 1.0 {
+        uw = 0.0;
+    }
+    let lon = uw * TAU - PI;
     (lat, lon)
 }
 
 /// Great-circle distance in km (haversine, stable for tiny and antipodal spans).
+#[inline]
 pub fn great_circle_km(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
     let dlat = (lat2 - lat1) as f64;
     let dlon = (lon2 - lon1) as f64;
@@ -501,6 +507,9 @@ pub struct ContinuumWorld {
     /// Lazily computed 8-connected component labels per era (0 = not traversable).
     land_components: [OnceLock<Vec<u32>>; 4],
     sea_components: [OnceLock<Vec<u32>>; 4],
+    /// Lazily computed per-pixel base pathfinding multipliers per era (0.0 = impassable).
+    land_base_mult: [OnceLock<Vec<f32>>; 4],
+    sea_mult: [OnceLock<Vec<f32>>; 4],
 }
 
 impl ContinuumWorld {
@@ -568,6 +577,8 @@ impl ContinuumWorld {
             places,
             land_components: Default::default(),
             sea_components: Default::default(),
+            land_base_mult: Default::default(),
+            sea_mult: Default::default(),
         })
     }
 
@@ -771,6 +782,58 @@ impl ContinuumWorld {
     pub fn sea_component(&self, x: usize, y: usize, era: Era) -> u32 {
         self.sea_components[era.index()]
             .get_or_init(|| self.label_components(|x, y| self.is_navigable_water_px(x, y, era)))[self.idx(x, y)]
+    }
+
+    /// Precomputed per-pixel base overland cost multiplier (`0.0` = impassable).
+    pub fn land_base_mult_table(&self, era: Era) -> &[f32] {
+        self.land_base_mult[era.index()].get_or_init(|| {
+            let p = era.params();
+            let n = self.width * self.height;
+            let mut out = vec![0.0f32; n];
+            for i in 0..n {
+                let wc = self.water_class[i];
+                let passable = match wc {
+                    WATER_LAND => true,
+                    WATER_SUEZ => !p.suez_open,
+                    WATER_PANAMA => !p.panama_open,
+                    _ => false,
+                };
+                if !passable {
+                    continue;
+                }
+                let cond = if wc == WATER_LAND {
+                    self.land_cond[i] as f32 * (1.0 / 255.0)
+                } else {
+                    0.55
+                };
+                let base = 1.0 / cond.max(0.06);
+                let r = self.river_rank[i] as f32 * (1.0 / 255.0);
+                let river = ((r - 0.45) * (1.0 / (0.95 - 0.45))).clamp(0.0, 1.0);
+                out[i] = base * (1.0 - 0.35 * river);
+            }
+            out
+        })
+    }
+
+    /// Precomputed per-pixel sea cost multiplier (`0.0` = impassable).
+    pub fn sea_mult_table(&self, era: Era) -> &[f32] {
+        self.sea_mult[era.index()].get_or_init(|| {
+            let p = era.params();
+            let open_ocean_mult = if era == Era::Ancient { 2.6 } else { 1.0 };
+            let n = self.width * self.height;
+            let mut out = vec![0.0f32; n];
+            for i in 0..n {
+                out[i] = match self.water_class[i] {
+                    WATER_COASTAL => 1.0,
+                    WATER_OPEN_OCEAN => open_ocean_mult,
+                    WATER_SUEZ if p.suez_open => 1.0,
+                    WATER_PANAMA if p.panama_open => 1.0,
+                    WATER_SEA_ICE if p.sea_ice_passable => 1.8,
+                    _ => 0.0,
+                };
+            }
+            out
+        })
     }
 
     fn label_components(&self, pred: impl Fn(usize, usize) -> bool) -> Vec<u32> {

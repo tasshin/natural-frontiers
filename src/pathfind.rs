@@ -16,13 +16,10 @@
 //! All public coordinates are `(lat_rad, lon_rad)`.
 
 use crate::continuum::{
-    great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, EARTH_RADIUS_KM, WATER_COASTAL, WATER_LAND, WATER_OPEN_OCEAN,
-    WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
+    great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, EARTH_RADIUS_KM, WATER_LAND,
 };
 use crate::tech::RoadSpeedProfile;
 use std::cell::RefCell;
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::f32::consts::PI;
 
 /// Node pops allowed for an overland search.
@@ -177,6 +174,38 @@ pub fn find_army_route_with_roads(
     army_speed_km_per_day: f32,
     convoy_speed_km_per_day: f32,
 ) -> Option<ArmyRoute> {
+    let (best, land_only) = find_army_route_pair(
+        world,
+        era,
+        start,
+        goal,
+        friendly_ports,
+        roads,
+        road_profile,
+        army_speed_km_per_day,
+        convoy_speed_km_per_day,
+        1.0,
+    );
+    best.or(land_only)
+}
+
+/// Like [`find_army_route_with_roads`], but computes the direct overland march
+/// at most once and returns `(best_overall, direct_land_only)`.
+/// Amphibious candidates are pruned unless they can beat
+/// `direct_land.est_days * amphib_threshold` (e.g. `0.70` for AI sea-avoidance).
+#[allow(clippy::too_many_arguments)]
+pub fn find_army_route_pair(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    friendly_ports: &[(f32, f32, f32, f32)],
+    roads: Option<&[u8]>,
+    road_profile: RoadSpeedProfile,
+    army_speed_km_per_day: f32,
+    convoy_speed_km_per_day: f32,
+    amphib_threshold: f32,
+) -> (Option<ArmyRoute>, Option<ArmyRoute>) {
     let army_speed = army_speed_km_per_day.max(1.0);
     let convoy_speed = convoy_speed_km_per_day.max(1.0);
 
@@ -184,7 +213,10 @@ pub fn find_army_route_with_roads(
     let goal_land = if world.is_land_px(raw_gx, raw_gy, era) {
         goal
     } else {
-        world.nearest_land_near(goal.0, goal.1, era, 3)?
+        match world.nearest_land_near(goal.0, goal.1, era, 3) {
+            Some(p) => p,
+            None => return (None, None),
+        }
     };
     let (gx, gy) = world.latlon_to_px(goal_land.0, goal_land.1);
     let goal_comp = world.land_component(gx, gy, era);
@@ -200,14 +232,17 @@ pub fn find_army_route_with_roads(
         world.nearest_land_near(start.0, start.1, era, 2)
     };
 
-    let mut best: Option<ArmyRoute> = None;
-    let consider = |r: ArmyRoute, best: &mut Option<ArmyRoute>| {
-        if best.as_ref().map_or(true, |b| r.est_days < b.est_days) {
-            *best = Some(r);
+    let drop_leading = |mut r: ArmyRoute| -> ArmyRoute {
+        if let Some(&(a, b, _)) = r.waypoints.first() {
+            if great_circle_km(a, b, start.0, start.1) < 1.0 && r.waypoints.len() > 1 {
+                r.waypoints.remove(0);
+            }
         }
+        r
     };
 
     // ---- 1. Direct overland march ----
+    let mut land_only: Option<ArmyRoute> = None;
     let start_comp = start_land.map(|s| {
         let (x, y) = world.latlon_to_px(s.0, s.1);
         world.land_component(x, y, era)
@@ -215,53 +250,82 @@ pub fn find_army_route_with_roads(
     if let Some(s) = start_land {
         if start_comp == Some(goal_comp) {
             if let Some(r) = land_route(world, era, s, goal_land, roads, road_profile) {
-                consider(
-                    ArmyRoute {
-                        waypoints: r.points.iter().map(|&(a, b)| (a, b, false)).collect(),
-                        land_km: r.km,
-                        sea_km: 0.0,
-                        est_days: r.cost_km / army_speed,
-                        amphibious: false,
-                        embark_port: None,
-                        landing_port: None,
-                    },
-                    &mut best,
-                );
+                land_only = Some(drop_leading(ArmyRoute {
+                    waypoints: r.points.iter().map(|&(a, b)| (a, b, false)).collect(),
+                    land_km: r.km,
+                    sea_km: 0.0,
+                    est_days: r.cost_km / army_speed,
+                    amphibious: false,
+                    embark_port: None,
+                    landing_port: None,
+                }));
             }
         }
     }
 
+    if friendly_ports.is_empty() && !start_at_sea {
+        return (None, land_only);
+    }
+
+    // Best amphibious candidate (pruned against `amphib_cap`).
+    let mut best_amphib: Option<ArmyRoute> = None;
+    let base_cap = land_only.as_ref().map_or(f32::INFINITY, |l| l.est_days * amphib_threshold);
+    let mut cap = base_cap;
+
     // ---- 2. Amphibious ----
+    let min_land_mult = if roads.is_some() {
+        0.65 / road_profile.max_mult()
+    } else {
+        0.65
+    };
+    let max_post_speed = convoy_speed.max(army_speed / min_land_mult);
+
     // Embarkation options: (port index or None when already at sea, land leg, water start).
     let mut embarks: Vec<Embark> = Vec::new();
     if start_at_sea {
         embarks.push((None, None, start));
     } else if let (Some(s), Some(sc)) = (start_land, start_comp) {
-        let mut cands: Vec<(usize, f32)> = friendly_ports
-            .iter()
-            .enumerate()
-            .filter(|(_, fp)| {
-                let (x, y) = world.latlon_to_px(fp.0, fp.1);
-                world.land_component(x, y, era) == sc
-            })
-            .map(|(i, fp)| (i, great_circle_km(s.0, s.1, fp.0, fp.1)))
-            .collect();
-        cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-        for &(i, d) in cands.iter().take(2) {
-            let fp = friendly_ports[i];
-            let leg = if d < 30.0 {
-                Some(RasterRoute::trivial(s, (fp.0, fp.1)))
-            } else {
-                land_route(world, era, s, (fp.0, fp.1), roads, road_profile)
-            };
-            if let Some(leg) = leg {
-                embarks.push((Some(i), Some(leg), (fp.2, fp.3)));
+        if EMBARK_DAYS + PORT_LANDING_DAYS < cap {
+            let mut cands: Vec<(usize, f32)> = friendly_ports
+                .iter()
+                .enumerate()
+                .filter(|(_, fp)| {
+                    let (x, y) = world.latlon_to_px(fp.0, fp.1);
+                    world.land_component(x, y, era) == sc
+                })
+                .map(|(i, fp)| (i, great_circle_km(s.0, s.1, fp.0, fp.1)))
+                .collect();
+            cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for &(i, d) in cands.iter().take(2) {
+                let min_embark_lb = d * min_land_mult / army_speed + EMBARK_DAYS + PORT_LANDING_DAYS;
+                if min_embark_lb >= cap {
+                    break;
+                }
+                let fp = friendly_ports[i];
+                let port_to_goal_lb = great_circle_km(fp.0, fp.1, goal_land.0, goal_land.1) / max_post_speed;
+                if min_embark_lb + port_to_goal_lb >= cap {
+                    continue;
+                }
+                let leg = if d < 30.0 {
+                    Some(RasterRoute::trivial(s, (fp.0, fp.1)))
+                } else {
+                    land_route(world, era, s, (fp.0, fp.1), roads, road_profile)
+                };
+                if let Some(leg) = leg {
+                    let leg_lb = leg.cost_km / army_speed + EMBARK_DAYS + PORT_LANDING_DAYS + port_to_goal_lb;
+                    if leg_lb < cap {
+                        embarks.push((Some(i), Some(leg), (fp.2, fp.3)));
+                    }
+                }
             }
         }
     }
 
     if !embarks.is_empty() {
-        // Landing options: (port index or None for a beach, water point, shore point).
+        let min_embark_days = embarks
+            .iter()
+            .map(|(_, leg, _)| leg.as_ref().map_or(0.0, |l| l.cost_km / army_speed + EMBARK_DAYS))
+            .fold(f32::INFINITY, f32::min);
         let mut landings: Vec<Landing> = Vec::new();
         let mut port_cands: Vec<(usize, f32)> = friendly_ports
             .iter()
@@ -278,20 +342,36 @@ pub fn find_army_route_with_roads(
             let fp = friendly_ports[i];
             landings.push((Some(i), (fp.2, fp.3), (fp.0, fp.1)));
         }
-        if let Some(beach) = find_beach(world, era, goal_land, goal_comp) {
-            landings.push((None, beach.0, beach.1));
+        if min_embark_days + BEACH_LANDING_DAYS < cap {
+            if let Some(beach) = find_beach(world, era, goal_land, goal_comp) {
+                landings.push((None, beach.0, beach.1));
+            }
         }
 
         for (ei, land_leg, water_start) in &embarks {
+            let embark_days = land_leg
+                .as_ref()
+                .map_or(0.0, |leg| leg.cost_km / army_speed + EMBARK_DAYS);
             for (li, water_end, shore) in &landings {
                 if ei.is_some() && ei == li {
+                    continue;
+                }
+                let land_pen = if li.is_some() { PORT_LANDING_DAYS } else { BEACH_LANDING_DAYS };
+                let sea_chord_km = great_circle_km(water_start.0, water_start.1, water_end.0, water_end.1);
+                let shore_km = great_circle_km(shore.0, shore.1, goal_land.0, goal_land.1);
+                let lb_before_sea = embark_days + land_pen + sea_chord_km / convoy_speed + shore_km * min_land_mult / army_speed;
+                if lb_before_sea >= cap {
                     continue;
                 }
                 let Some(sea) = sea_route(world, era, *water_start, *water_end) else {
                     continue;
                 };
-                let sea_km = polyline_km(&sea.points);
-                let landing_leg = if great_circle_km(shore.0, shore.1, goal_land.0, goal_land.1) < 30.0 {
+                let sea_km = sea.km;
+                let lb_after_sea = embark_days + land_pen + sea_km / convoy_speed + shore_km * min_land_mult / army_speed;
+                if lb_after_sea >= cap {
+                    continue;
+                }
+                let landing_leg = if shore_km < 30.0 {
                     Some(RasterRoute::trivial(*shore, goal_land))
                 } else {
                     land_route(world, era, *shore, goal_land, roads, road_profile)
@@ -309,9 +389,10 @@ pub fn find_army_route_with_roads(
                 }
                 wps.extend(sea.points.iter().map(|&(a, b)| (a, b, true)));
                 wps.extend(landing_leg.points.iter().map(|&(a, b)| (a, b, false)));
-                days += if li.is_some() { PORT_LANDING_DAYS } else { BEACH_LANDING_DAYS };
-                consider(
-                    ArmyRoute {
+                days += land_pen;
+                if days < cap {
+                    cap = days;
+                    best_amphib = Some(drop_leading(ArmyRoute {
                         waypoints: wps,
                         land_km,
                         sea_km,
@@ -319,21 +400,13 @@ pub fn find_army_route_with_roads(
                         amphibious: true,
                         embark_port: *ei,
                         landing_port: *li,
-                    },
-                    &mut best,
-                );
+                    }));
+                }
             }
         }
     }
 
-    let mut best = best?;
-    // Drop a leading waypoint that coincides with the start.
-    if let Some(&(a, b, _)) = best.waypoints.first() {
-        if great_circle_km(a, b, start.0, start.1) < 1.0 && best.waypoints.len() > 1 {
-            best.waypoints.remove(0);
-        }
-    }
-    Some(best)
+    (best_amphib, land_only)
 }
 
 /// Total great-circle length of a `(lat, lon)` polyline in km.
@@ -429,6 +502,8 @@ struct Metric {
     px_km: f32,
     /// East-west pixel length per row.
     ew_km: Vec<f32>,
+    /// Diagonal pixel length between row `y` and `y + 1`.
+    diag_km: Vec<f32>,
     row_cos: Vec<f32>,
     row_sin: Vec<f32>,
     col_cos: Vec<f32>,
@@ -447,6 +522,12 @@ impl Metric {
             row_cos.push(lat.cos());
             row_sin.push(lat.sin());
         }
+        let mut diag_km = Vec::with_capacity(h);
+        for y in 0..h {
+            let y1 = (y + 1).min(h - 1);
+            let ew = 0.5 * (ew_km[y] + ew_km[y1]);
+            diag_km.push((ew * ew + px_km * px_km).sqrt());
+        }
         let mut col_cos = Vec::with_capacity(w);
         let mut col_sin = Vec::with_capacity(w);
         for x in 0..w {
@@ -459,6 +540,7 @@ impl Metric {
             h,
             px_km,
             ew_km,
+            diag_km,
             row_cos,
             row_sin,
             col_cos,
@@ -475,20 +557,99 @@ impl Metric {
     /// Chord length in km (always <= great-circle distance).
     #[inline]
     fn chord_km(&self, a: [f32; 3], b: [f32; 3]) -> f32 {
-        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * EARTH_RADIUS_KM
+        let d0 = a[0] - b[0];
+        let d1 = a[1] - b[1];
+        let d2 = a[2] - b[2];
+        (d0 * d0 + d1 * d1 + d2 * d2).sqrt() * EARTH_RADIUS_KM
     }
 
     #[inline]
     fn step_km(&self, y0: usize, y1: usize, dx: i32, dy: i32) -> f32 {
-        let ew = 0.5 * (self.ew_km[y0] + self.ew_km[y1]) * dx.abs() as f32;
-        let ns = self.px_km * dy.abs() as f32;
-        (ew * ew + ns * ns).sqrt()
+        if dy == 0 {
+            self.ew_km[y0]
+        } else if dx == 0 {
+            self.px_km
+        } else {
+            self.diag_km[y0.min(y1)]
+        }
     }
 }
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+/// Cache-friendly 4-ary min-heap on finite `f` values (faster than std binary heap).
+#[derive(Default)]
+struct MinHeap4 {
+    data: Vec<HeapItem>,
+}
+
+impl MinHeap4 {
+    fn with_capacity(cap: usize) -> Self {
+        Self { data: Vec::with_capacity(cap) }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.data.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, item: HeapItem) {
+        let mut i = self.data.len();
+        self.data.push(item);
+        while i > 0 {
+            let p = (i - 1) >> 2;
+            if item.f < self.data[p].f {
+                self.data[i] = self.data[p];
+                i = p;
+            } else {
+                break;
+            }
+        }
+        self.data[i] = item;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<HeapItem> {
+        let len = self.data.len();
+        if len == 0 {
+            return None;
+        }
+        let top = self.data[0];
+        let last = self.data.pop().unwrap();
+        let n = len - 1;
+        if n > 0 {
+            let mut i = 0usize;
+            loop {
+                let c0 = (i << 2) + 1;
+                if c0 >= n {
+                    break;
+                }
+                let end = (c0 + 4).min(n);
+                let mut best = c0;
+                let mut best_f = self.data[c0].f;
+                let mut c = c0 + 1;
+                while c < end {
+                    let cf = self.data[c].f;
+                    if cf < best_f {
+                        best_f = cf;
+                        best = c;
+                    }
+                    c += 1;
+                }
+                if best_f < last.f {
+                    self.data[i] = self.data[best];
+                    i = best;
+                } else {
+                    break;
+                }
+            }
+            self.data[i] = last;
+        }
+        Some(top)
+    }
 }
 
 #[derive(Default)]
@@ -499,6 +660,7 @@ struct Scratch {
     closed: Vec<u32>,
     g: Vec<f32>,
     parent: Vec<u32>,
+    heap: MinHeap4,
 }
 
 impl Scratch {
@@ -509,12 +671,15 @@ impl Scratch {
             self.closed = vec![0; w * h];
             self.g = vec![0.0; w * h];
             self.parent = vec![0; w * h];
+            self.heap = MinHeap4::with_capacity(8192);
             self.gen = 0;
+        } else {
+            self.heap.clear();
         }
         self.gen = self.gen.wrapping_add(1);
         if self.gen == 0 {
-            self.stamp.iter_mut().for_each(|s| *s = 0);
-            self.closed.iter_mut().for_each(|s| *s = 0);
+            self.stamp.fill(0);
+            self.closed.fill(0);
             self.gen = 1;
         }
     }
@@ -525,41 +690,27 @@ struct HeapItem {
     f: f32,
     node: u32,
 }
-impl PartialEq for HeapItem {
-    fn eq(&self, o: &Self) -> bool {
-        self.f == o.f
-    }
-}
-impl Eq for HeapItem {}
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for HeapItem {
-    fn cmp(&self, o: &Self) -> Ordering {
-        // Min-heap on f.
-        o.f.total_cmp(&self.f)
-    }
-}
 
-/// Per-pixel cost model for one mode / era.
+/// Per-pixel cost model for one mode / era, backed by precomputed static tables.
 struct CostModel<'a> {
     world: &'a ContinuumWorld,
-    era: Era,
     mode: Mode,
-    open_ocean_mult: f32,
+    /// Precomputed base multiplier per pixel (`0.0` = impassable).
+    base_mult: &'a [f32],
     roads: Option<&'a [u8]>,
     road_profile: RoadSpeedProfile,
 }
 
 impl<'a> CostModel<'a> {
     fn new(world: &'a ContinuumWorld, era: Era, mode: Mode, roads: Option<&'a [u8]>, road_profile: RoadSpeedProfile) -> Self {
+        let base_mult = match mode {
+            Mode::Land => world.land_base_mult_table(era),
+            Mode::Sea => world.sea_mult_table(era),
+        };
         Self {
             world,
-            era,
             mode,
-            open_ocean_mult: if era == Era::Ancient { 2.6 } else { 1.0 },
+            base_mult,
             roads,
             road_profile,
         }
@@ -580,63 +731,34 @@ impl<'a> CostModel<'a> {
     }
 
     #[inline]
-    fn passable(&self, x: usize, y: usize) -> bool {
-        match self.mode {
-            Mode::Land => self.world.is_land_px(x, y, self.era),
-            Mode::Sea => self.world.is_navigable_water_px(x, y, self.era),
-        }
+    fn passable_idx(&self, i: usize) -> bool {
+        self.base_mult[i] > 0.0
     }
 
     #[inline]
     fn river(&self, i: usize) -> f32 {
-        let r = self.world.river_rank[i] as f32 / 255.0;
-        ((r - RIVER_MIN_RANK) / (0.95 - RIVER_MIN_RANK)).clamp(0.0, 1.0)
+        let r = self.world.river_rank[i] as f32 * (1.0 / 255.0);
+        ((r - RIVER_MIN_RANK) * (1.0 / (0.95 - RIVER_MIN_RANK))).clamp(0.0, 1.0)
     }
 
     #[inline]
-    fn px_mult(&self, x: usize, y: usize) -> f32 {
-        let i = self.world.idx(x, y);
-        match self.mode {
-            Mode::Land => {
-                let mut cond = match self.world.water_class[i] {
-                    WATER_LAND => self.world.land_cond[i] as f32 / 255.0,
-                    _ => 0.55, // closed canal isthmus
-                };
-                let road_byte = self.roads.and_then(|g| g.get(i).copied()).unwrap_or(0);
-                let (road_mult, min_cond) = self.road_profile.for_byte(road_byte);
-                cond = cond.max(min_cond);
-                let base = 1.0 / cond.max(0.06);
-                (base * (1.0 - 0.35 * self.river(i))) / road_mult
-            }
-            Mode::Sea => match self.world.water_class[i] {
-                WATER_OPEN_OCEAN => self.open_ocean_mult,
-                WATER_SEA_ICE => 1.8,
-                WATER_COASTAL | WATER_SUEZ | WATER_PANAMA => 1.0,
-                _ => 1.0,
-            },
-        }
-    }
-
-    /// Cost of moving between two adjacent pixels.
-    #[inline]
-    fn step_cost(&self, m: &Metric, (x0, y0): (usize, usize), (x1, y1): (usize, usize), (dx, dy): (i32, i32)) -> f32 {
-        let km = m.step_km(y0, y1, dx, dy);
-        let mult = 0.5 * (self.px_mult(x0, y0) + self.px_mult(x1, y1));
-        let mut c = km * mult;
+    fn px_mult_idx(&self, i: usize) -> f32 {
         if self.mode == Mode::Land {
-            let i0 = self.world.idx(x0, y0);
-            let i1 = self.world.idx(x1, y1);
-            let e0 = self.world.elev_m[i0].max(0.0);
-            let e1 = self.world.elev_m[i1].max(0.0);
-            let climb = e1 - e0;
-            // Climbing is slow, descending steep slopes is a bit slow too.
-            // Graded roads/railways ease elevation grades alongside speed.
-            let rb0 = self.roads.and_then(|g| g.get(i0).copied()).unwrap_or(0);
-            let rb1 = self.roads.and_then(|g| g.get(i1).copied()).unwrap_or(0);
-            let grade_div = self.road_profile.for_byte(rb0.min(rb1)).0;
-            c += (climb.max(0.0) / 40.0 + (-climb).max(0.0) / 160.0) / grade_div;
+            if let Some(roads) = self.roads {
+                let road_byte = roads[i];
+                if road_byte != 0 {
+                    let mut cond = match self.world.water_class[i] {
+                        WATER_LAND => self.world.land_cond[i] as f32 * (1.0 / 255.0),
+                        _ => 0.55,
+                    };
+                    let (road_mult, min_cond) = self.road_profile.for_byte(road_byte);
+                    cond = cond.max(min_cond);
+                    let base = 1.0 / cond.max(0.06);
+                    return (base * (1.0 - 0.35 * self.river(i))) / road_mult;
+                }
+            }
         }
-        c
+        self.base_mult[i]
     }
 }
 
@@ -647,6 +769,12 @@ const NEIGH: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1
 fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget: usize) -> Option<RawPath> {
     let world = model.world;
     let (w, h) = (world.width, world.height);
+    let base_mult = model.base_mult;
+    let elev_m = &world.elev_m;
+    let is_land = model.mode == Mode::Land;
+    let roads = if is_land { model.roads } else { None };
+    let road_profile = model.road_profile;
+
     SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         sc.prepare(w, h);
@@ -658,22 +786,31 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
         let si = (start.1 * w + start.0) as u32;
         let gi = (goal.1 * w + goal.0) as u32;
 
-        let mut heap = BinaryHeap::with_capacity(4096);
-        sc.stamp[si as usize] = gen;
-        sc.g[si as usize] = 0.0;
-        sc.parent[si as usize] = si;
+        let stamp = &mut sc.stamp;
+        let closed = &mut sc.closed;
+        let g_arr = &mut sc.g;
+        let parent = &mut sc.parent;
+        let heap = &mut sc.heap;
+
+        stamp[si as usize] = gen;
+        g_arr[si as usize] = 0.0;
+        parent[si as usize] = si;
         heap.push(HeapItem {
             f: m.chord_km(m.unit(start.0, start.1), goal_u) * hmul,
             node: si,
         });
         let mut pops = 0usize;
         let mut found = false;
+
+        let h_i32 = h as i32;
+        let w_m1 = w - 1;
+
         while let Some(HeapItem { node, .. }) = heap.pop() {
             let ni = node as usize;
-            if sc.closed[ni] == gen {
+            if closed[ni] == gen {
                 continue;
             }
-            sc.closed[ni] = gen;
+            closed[ni] = gen;
             if node == gi {
                 found = true;
                 break;
@@ -682,24 +819,67 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
             if pops > budget {
                 break;
             }
-            let (x, y) = (ni % w, ni / w);
-            let g0 = sc.g[ni];
+            let y = ni / w;
+            let x = ni - y * w;
+            let g0 = g_arr[ni];
+            let m0 = model.px_mult_idx(ni);
+            let e0 = if is_land { elev_m[ni].max(0.0) } else { 0.0 };
+            let rb0 = roads.map_or(0, |r| r[ni]);
+
             for &(dx, dy) in &NEIGH {
-                let ny = y as i32 + dy;
-                if ny < 0 || ny >= h as i32 {
+                let ny_i = y as i32 + dy;
+                if ny_i < 0 || ny_i >= h_i32 {
                     continue;
                 }
-                let nx = (x as i32 + dx).rem_euclid(w as i32) as usize;
-                let ny = ny as usize;
+                let nx = if dx == -1 {
+                    if x == 0 { w_m1 } else { x - 1 }
+                } else if dx == 1 {
+                    if x == w_m1 { 0 } else { x + 1 }
+                } else {
+                    x
+                };
+                let ny = ny_i as usize;
                 let nn = ny * w + nx;
-                if sc.closed[nn] == gen || !model.passable(nx, ny) {
+                if closed[nn] == gen {
                     continue;
                 }
-                let g1 = g0 + model.step_cost(m, (x, y), (nx, ny), (dx, dy));
-                if sc.stamp[nn] != gen || g1 < sc.g[nn] {
-                    sc.stamp[nn] = gen;
-                    sc.g[nn] = g1;
-                    sc.parent[nn] = node;
+                let bm1 = base_mult[nn];
+                if bm1 <= 0.0 {
+                    continue;
+                }
+                let km = m.step_km(y, ny, dx, dy);
+                let m1 = if let Some(r) = roads {
+                    if r[nn] != 0 {
+                        model.px_mult_idx(nn)
+                    } else {
+                        bm1
+                    }
+                } else {
+                    bm1
+                };
+                let mut step_c = km * 0.5 * (m0 + m1);
+                if is_land {
+                    let e1 = elev_m[nn].max(0.0);
+                    let climb = e1 - e0;
+                    if climb != 0.0 {
+                        let grade_cost = if climb > 0.0 { climb * (1.0 / 40.0) } else { (-climb) * (1.0 / 160.0) };
+                        if let Some(r) = roads {
+                            let rb = rb0.min(r[nn]);
+                            if rb != 0 {
+                                step_c += grade_cost / road_profile.for_byte(rb).0;
+                            } else {
+                                step_c += grade_cost;
+                            }
+                        } else {
+                            step_c += grade_cost;
+                        }
+                    }
+                }
+                let g1 = g0 + step_c;
+                if stamp[nn] != gen || g1 < g_arr[nn] {
+                    stamp[nn] = gen;
+                    g_arr[nn] = g1;
+                    parent[nn] = node;
                     let f = g1 + m.chord_km(m.unit(nx, ny), goal_u) * hmul;
                     heap.push(HeapItem { f, node: nn as u32 });
                 }
@@ -714,16 +894,69 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
         loop {
             let c = cur as usize;
             chain.push((c % w, c / w));
-            cost.push(sc.g[c]);
+            cost.push(g_arr[c]);
             if cur == si {
                 break;
             }
-            cur = sc.parent[c];
+            cur = parent[c];
         }
         chain.reverse();
         cost.reverse();
         Some((chain, cost))
     })
+}
+
+/// Fast `asin` approximation on `[-1, 1]` (Abramowitz & Stegun 4.4.46, max err < 2e-7 rad).
+#[inline]
+fn fast_asin(x: f32) -> f32 {
+    let ax = x.abs().min(1.0);
+    let r = (1.0 - ax).sqrt();
+    let p = 1.5707963
+        + ax * (-0.2145988
+            + ax * (0.0889790
+                + ax * (-0.0501743
+                    + ax * (0.0308919 + ax * (-0.0170881 + ax * (0.0066701 - 0.0012625 * ax))))));
+    let out = std::f32::consts::FRAC_PI_2 - r * p;
+    out.copysign(x)
+}
+
+/// Fast `atan2(y, x)` approximation (max err < 2e-6 rad, < 0.0005 px on 1440x720).
+#[inline]
+fn fast_atan2(y: f32, x: f32) -> f32 {
+    let ax = x.abs();
+    let ay = y.abs();
+    let a = ax.min(ay) / ax.max(ay).max(1e-30);
+    let s = a * a;
+    let mut r = a
+        * (0.99997726
+            + s * (-0.33262347
+                + s * (0.19354346 + s * (-0.11643287 + s * (0.05265332 - 0.01172120 * s)))));
+    if ay > ax {
+        r = std::f32::consts::FRAC_PI_2 - r;
+    }
+    if x < 0.0 {
+        r = PI - r;
+    }
+    if y < 0.0 {
+        -r
+    } else {
+        r
+    }
+}
+
+/// Fast unit-vector-to-pixel conversion (avoids libm `asinf`, `atan2f`, `fmodf`).
+#[inline]
+fn vec3_to_px(p: glam::Vec3, w: usize, h: usize) -> (usize, usize) {
+    let len_sq = p.length_squared();
+    let inv_len = if len_sq > 0.0 { len_sq.sqrt().recip() } else { 0.0 };
+    let lat = fast_asin((p.y * inv_len).clamp(-1.0, 1.0));
+    let lon = fast_atan2(p.x, p.z);
+    let raw_u = (lon + PI) * (1.0 / std::f32::consts::TAU);
+    let u = raw_u - raw_u.floor();
+    let v = ((std::f32::consts::FRAC_PI_2 - lat) * (1.0 / PI)).clamp(0.0, 1.0);
+    let x = ((u * w as f32) as usize).min(w - 1);
+    let y = ((v * h as f32) as usize).min(h - 1);
+    (x, y)
 }
 
 /// Unwrapped continuous pixel coordinates (x may leave `[0, W)` so that the
@@ -753,71 +986,145 @@ fn unwrap_chain(chain: &[(usize, usize)], w: usize) -> Vec<(f32, f32)> {
 /// terrain-weighted cost, or `None` if it crosses an impassable pixel.
 fn segment_cost(model: &CostModel, _m: &Metric, a: (f32, f32), b: (f32, f32)) -> Option<f32> {
     let world = model.world;
+    let (w, h) = (world.width, world.height);
     let (la, lo) = px_to_latlon_f(world, a.0, a.1);
     let (lb, lob) = px_to_latlon_f(world, b.0, b.1);
     let ua = latlon_to_unit(la, lo);
     let ub = latlon_to_unit(lb, lob);
     let total_km = ua.dot(ub).clamp(-1.0, 1.0).acos() * EARTH_RADIUS_KM;
-    // ~1/10 pixel sampling at mid latitudes.
-    let n = ((total_km / 2.5).ceil() as usize).max(1);
+    // Scale sample spacing with cos(max_lat) so we sample ~4x per pixel without wasting cycles.
+    let max_lat = la.abs().max(lb.abs());
+    let target_step = (6.5 * max_lat.cos().max(0.25)).max(2.5);
+    let n = ((total_km / target_step).ceil() as usize).max(1);
     let step_km = total_km / n as f32;
+    let inv_n = 1.0 / n as f32;
+    let is_land = model.mode == Mode::Land;
     let mut cost = 0.0;
-    let mut prev: Option<(usize, usize)> = None;
+    let mut prev_idx = usize::MAX;
+    let mut prev_mult = 0.0f32;
     for k in 0..=n {
-        let p = ua.lerp(ub, k as f32 / n as f32);
-        let (lat, lon) = unit_to_latlon(p);
-        let (x, y) = world.latlon_to_px(lat, lon);
-        if !model.passable(x, y) {
-            return None;
-        }
-        if k > 0 {
-            cost += step_km * model.px_mult(x, y);
-            if let (Mode::Land, Some((px, py))) = (model.mode, prev) {
-                if (px, py) != (x, y) {
-                    let i0 = world.idx(px, py);
-                    let i1 = world.idx(x, y);
-                    let e0 = world.elev_m[i0].max(0.0);
-                    let e1 = world.elev_m[i1].max(0.0);
+        let p = ua.lerp(ub, k as f32 * inv_n);
+        let (x, y) = vec3_to_px(p, w, h);
+        let idx = y * w + x;
+        if idx != prev_idx {
+            if !model.passable_idx(idx) {
+                return None;
+            }
+            let cur_mult = model.px_mult_idx(idx);
+            if k > 0 {
+                cost += step_km * cur_mult;
+                if is_land && prev_idx != usize::MAX {
+                    let e0 = world.elev_m[prev_idx].max(0.0);
+                    let e1 = world.elev_m[idx].max(0.0);
                     let climb = e1 - e0;
-                    let rb0 = model.roads.and_then(|g| g.get(i0).copied()).unwrap_or(0);
-                    let rb1 = model.roads.and_then(|g| g.get(i1).copied()).unwrap_or(0);
-                    let grade_div = model.road_profile.for_byte(rb0.min(rb1)).0;
-                    cost += (climb.max(0.0) / 40.0 + (-climb).max(0.0) / 160.0) / grade_div;
+                    if climb != 0.0 {
+                        let grade_cost = if climb > 0.0 { climb * (1.0 / 40.0) } else { (-climb) * (1.0 / 160.0) };
+                        if let Some(r) = model.roads {
+                            let rb = r[prev_idx].min(r[idx]);
+                            if rb != 0 {
+                                cost += grade_cost / model.road_profile.for_byte(rb).0;
+                            } else {
+                                cost += grade_cost;
+                            }
+                        } else {
+                            cost += grade_cost;
+                        }
+                    }
                 }
             }
+            prev_idx = idx;
+            prev_mult = cur_mult;
+        } else if k > 0 {
+            cost += step_km * prev_mult;
         }
-        prev = Some((x, y));
     }
     Some(cost)
 }
 
-/// Greedy line-of-sight string pulling that never makes the route costlier
-/// than the raw chain by more than a few percent.
+/// Fast passability-only check along a great-circle chord (for Chaikin smoothing).
+fn segment_passable(model: &CostModel, a: (f32, f32), b: (f32, f32)) -> bool {
+    let world = model.world;
+    let (w, h) = (world.width, world.height);
+    let (la, lo) = px_to_latlon_f(world, a.0, a.1);
+    let (lb, lob) = px_to_latlon_f(world, b.0, b.1);
+    let ua = latlon_to_unit(la, lo);
+    let ub = latlon_to_unit(lb, lob);
+    let total_km = ua.dot(ub).clamp(-1.0, 1.0).acos() * EARTH_RADIUS_KM;
+    let max_lat = la.abs().max(lb.abs());
+    let target_step = (6.5 * max_lat.cos().max(0.25)).max(2.5);
+    let n = ((total_km / target_step).ceil() as usize).max(1);
+    let inv_n = 1.0 / n as f32;
+    let mut prev_idx = usize::MAX;
+    for k in 0..=n {
+        let p = ua.lerp(ub, k as f32 * inv_n);
+        let (x, y) = vec3_to_px(p, w, h);
+        let idx = y * w + x;
+        if idx != prev_idx {
+            if !model.passable_idx(idx) {
+                return false;
+            }
+            prev_idx = idx;
+        }
+    }
+    true
+}
+
+/// Greedy line-of-sight string pulling using galloping + binary search so long
+/// straight legs take O(log N) visibility checks instead of O(N^2).
 fn string_pull(model: &CostModel, m: &Metric, pts: &[(f32, f32)], cum: &[f32]) -> Vec<(f32, f32)> {
-    if pts.len() <= 2 {
+    let len = pts.len();
+    if len <= 2 {
         return pts.to_vec();
     }
+    let ok = |i: usize, j: usize| -> bool {
+        let raw = cum[j] - cum[i];
+        segment_cost(model, m, pts[i], pts[j]).is_some_and(|c| c <= raw * 1.04 + 2.0)
+    };
     let mut out = vec![pts[0]];
     let mut i = 0;
-    while i < pts.len() - 1 {
+    while i < len - 1 {
         let mut best = i + 1;
-        let mut j = i + 2;
-        let mut misses = 0;
-        while j < pts.len() {
-            let raw = cum[j] - cum[i];
-            match segment_cost(model, m, pts[i], pts[j]) {
-                Some(c) if c <= raw * 1.04 + 2.0 => {
-                    best = j;
-                    misses = 0;
+        // Gallop exponentially from `best`: +1, +2, +4, +8, ...
+        let mut step = 1usize;
+        while best < len - 1 {
+            let hi = (best + step).min(len - 1);
+            if ok(i, hi) {
+                best = hi;
+                if best == len - 1 {
+                    break;
                 }
-                _ => {
-                    misses += 1;
-                    if misses > 6 {
-                        break;
+                step *= 2;
+            } else {
+                // Binary search between `best` (good) and `hi` (bad).
+                let mut lo = best;
+                let mut r = hi;
+                while lo + 1 < r {
+                    let mid = lo + (r - lo) / 2;
+                    if ok(i, mid) {
+                        lo = mid;
+                    } else {
+                        r = mid;
                     }
                 }
+                best = lo;
+                // Check a small lookahead window beyond `best` in case a tiny
+                // corner was barely clipped (mirrors the original 6-miss window).
+                let limit = (best + 6).min(len - 1);
+                let mut probe = best + 2;
+                let mut jumped = false;
+                while probe <= limit {
+                    if ok(i, probe) {
+                        best = probe;
+                        step = 1;
+                        jumped = true;
+                        break;
+                    }
+                    probe += 1;
+                }
+                if !jumped {
+                    break;
+                }
             }
-            j += 1;
         }
         out.push(pts[best]);
         i = best;
@@ -827,7 +1134,7 @@ fn string_pull(model: &CostModel, m: &Metric, pts: &[(f32, f32)], cum: &[f32]) -
 
 /// Chaikin corner cutting; a corner is only cut if the new chord stays on
 /// passable ground.
-fn chaikin(model: &CostModel, m: &Metric, pts: &[(f32, f32)], iterations: usize) -> Vec<(f32, f32)> {
+fn chaikin(model: &CostModel, _m: &Metric, pts: &[(f32, f32)], iterations: usize) -> Vec<(f32, f32)> {
     let mut cur = pts.to_vec();
     for _ in 0..iterations {
         if cur.len() < 3 {
@@ -839,7 +1146,7 @@ fn chaikin(model: &CostModel, m: &Metric, pts: &[(f32, f32)], iterations: usize)
             let (a, b, c) = (cur[k - 1], cur[k], cur[k + 1]);
             let q = (b.0 + 0.25 * (a.0 - b.0), b.1 + 0.25 * (a.1 - b.1));
             let r = (b.0 + 0.25 * (c.0 - b.0), b.1 + 0.25 * (c.1 - b.1));
-            if segment_cost(model, m, q, r).is_some() {
+            if segment_passable(model, q, r) {
                 out.push(q);
                 out.push(r);
             } else {

@@ -6,7 +6,7 @@
 use crate::continuum::{
     latlon_to_unit, latlon_to_uv, unit_to_latlon, ContinuumWorld, OverlayPolyline, VisualAtlas, MAX_POLITIES,
 };
-use crate::gpu_sim::{bind_tex, compile_program, set_f32, set_i32, GpuFieldSim};
+use crate::gpu_sim::{bind_tex, compile_program, GpuFieldSim};
 use bytemuck::{Pod, Zeroable};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3, Vec4};
@@ -108,24 +108,51 @@ impl Camera {
         Some(unit_to_latlon(orig + dir * t))
     }
 
+    /// Precomputed per-frame projection cache for fast batch screen projection.
+    #[inline]
+    pub fn projector(&self, rect: eframe::egui::Rect) -> CameraProjector {
+        let aspect = rect.width() / rect.height().max(1.0);
+        CameraProjector {
+            eye: self.eye(),
+            vp: self.view_proj(aspect),
+            rect,
+        }
+    }
+
     /// Project a 3D point into screen coordinates if it faces the camera.
     pub fn project_to_screen(&self, pos: Vec3, rect: eframe::egui::Rect) -> Option<eframe::egui::Pos2> {
-        let eye = self.eye();
-        let to_eye = (eye - pos).normalize();
+        self.projector(rect).project(pos)
+    }
+}
+
+/// Per-frame cached camera projection (avoids rebuilding `look_at * perspective`
+/// thousands of times per frame when projecting places, sites, and units).
+#[derive(Clone, Copy, Debug)]
+pub struct CameraProjector {
+    eye: Vec3,
+    vp: Mat4,
+    rect: eframe::egui::Rect,
+}
+
+impl CameraProjector {
+    #[inline]
+    pub fn project(&self, pos: Vec3) -> Option<eframe::egui::Pos2> {
+        let to_eye = (self.eye - pos).normalize();
         if pos.normalize().dot(to_eye) < 0.12 {
             return None;
         }
-        let aspect = rect.width() / rect.height().max(1.0);
-        let clip = self.view_proj(aspect) * Vec4::new(pos.x, pos.y, pos.z, 1.0);
+        let clip = self.vp * Vec4::new(pos.x, pos.y, pos.z, 1.0);
         if clip.w <= 0.0 {
             return None;
         }
-        let ndc = clip.truncate() / clip.w;
-        if !(-1.05..=1.05).contains(&ndc.x) || !(-1.05..=1.05).contains(&ndc.y) {
+        let inv_w = clip.w.recip();
+        let ndc_x = clip.x * inv_w;
+        let ndc_y = clip.y * inv_w;
+        if !(-1.05..=1.05).contains(&ndc_x) || !(-1.05..=1.05).contains(&ndc_y) {
             return None;
         }
-        let sx = rect.left() + (ndc.x * 0.5 + 0.5) * rect.width();
-        let sy = rect.top() + (0.5 - ndc.y * 0.5) * rect.height();
+        let sx = self.rect.left() + (ndc_x * 0.5 + 0.5) * self.rect.width();
+        let sy = self.rect.top() + (0.5 - ndc_y * 0.5) * self.rect.height();
         Some(eframe::egui::pos2(sx, sy))
     }
 }
@@ -422,25 +449,61 @@ impl RadiusGrid {
 // Renderer
 // ---------------------------------------------------------------------------
 
+struct GlobeUniforms {
+    u_vp: Option<glow::UniformLocation>,
+    u_eye: Option<glow::UniformLocation>,
+    u_sun: Option<glow::UniformLocation>,
+    u_polity_colors: Option<glow::UniformLocation>,
+    u_land_alpha: Option<glow::UniformLocation>,
+    u_sea_overlay_alpha: Option<glow::UniformLocation>,
+    u_time: Option<glow::UniformLocation>,
+    u_has_4k_mask: Option<glow::UniformLocation>,
+    u_relief_exag: Option<glow::UniformLocation>,
+    u_suez_open: Option<glow::UniformLocation>,
+    u_panama_open: Option<glow::UniformLocation>,
+    u_fog_enabled: Option<glow::UniformLocation>,
+}
+
+struct LineUniforms {
+    u_vp: Option<glow::UniformLocation>,
+    u_eye: Option<glow::UniformLocation>,
+    u_alpha_mul: Option<glow::UniformLocation>,
+}
+
+struct RibbonUniforms {
+    u_vp: Option<glow::UniformLocation>,
+    u_eye: Option<glow::UniformLocation>,
+    u_time: Option<glow::UniformLocation>,
+    u_mode: Option<glow::UniformLocation>,
+    u_half_width: Option<glow::UniformLocation>,
+}
+
 pub struct ContinuumGlobeRenderer {
     globe_program: glow::Program,
+    globe_uniforms: GlobeUniforms,
     globe_vao: glow::VertexArray,
     globe_vbo: glow::Buffer,
     globe_ebo: glow::Buffer,
     globe_index_count: i32,
 
     line_program: glow::Program,
+    line_uniforms: LineUniforms,
     coasts: StaticLines,
     rivers: StaticLines,
     borders: StaticLines,
 
     ribbon_program: glow::Program,
+    ribbon_uniforms: RibbonUniforms,
     lanes: DynamicRibbons,
     roads: DynamicRibbons,
     paths: DynamicRibbons,
 
     /// Player's live vision (`VISION_W x VISION_H`, R8, linear).
     vision_tex: glow::Texture,
+    /// Reusable staging buffer for zero-alloc vision uploads.
+    vision_buf: Vec<u8>,
+    /// Reusable vertex staging buffer for ribbon builds.
+    ribbon_scratch: Vec<RibbonVertex>,
     /// 4K visual atlas textures `(albedo_land_rgba RGBA8, elev R16F m/6000)`,
     /// trilinear-mipmapped; `None` falls back to the 0.25 deg sim textures.
     visual_4k: Option<(glow::Texture, glow::Texture)>,
@@ -521,6 +584,33 @@ impl ContinuumGlobeRenderer {
             ] {
                 crate::gpu_sim::set_sampler(gl, globe_program, name, unit);
             }
+            let globe_uniforms = GlobeUniforms {
+                u_vp: gl.get_uniform_location(globe_program, "u_vp"),
+                u_eye: gl.get_uniform_location(globe_program, "u_eye"),
+                u_sun: gl.get_uniform_location(globe_program, "u_sun"),
+                u_polity_colors: gl.get_uniform_location(globe_program, "u_polity_colors"),
+                u_land_alpha: gl.get_uniform_location(globe_program, "u_land_alpha"),
+                u_sea_overlay_alpha: gl.get_uniform_location(globe_program, "u_sea_overlay_alpha"),
+                u_time: gl.get_uniform_location(globe_program, "u_time"),
+                u_has_4k_mask: gl.get_uniform_location(globe_program, "u_has_4k_mask"),
+                u_relief_exag: gl.get_uniform_location(globe_program, "u_relief_exag"),
+                u_suez_open: gl.get_uniform_location(globe_program, "u_suez_open"),
+                u_panama_open: gl.get_uniform_location(globe_program, "u_panama_open"),
+                u_fog_enabled: gl.get_uniform_location(globe_program, "u_fog_enabled"),
+            };
+            let line_uniforms = LineUniforms {
+                u_vp: gl.get_uniform_location(line_program, "u_vp"),
+                u_eye: gl.get_uniform_location(line_program, "u_eye"),
+                u_alpha_mul: gl.get_uniform_location(line_program, "u_alpha_mul"),
+            };
+            let ribbon_uniforms = RibbonUniforms {
+                u_vp: gl.get_uniform_location(ribbon_program, "u_vp"),
+                u_eye: gl.get_uniform_location(ribbon_program, "u_eye"),
+                u_time: gl.get_uniform_location(ribbon_program, "u_time"),
+                u_mode: gl.get_uniform_location(ribbon_program, "u_mode"),
+                u_half_width: gl.get_uniform_location(ribbon_program, "u_half_width"),
+            };
+
             gl.use_program(None);
             let vision_tex = crate::gpu_sim::create_texture(
                 gl,
@@ -539,19 +629,24 @@ impl ContinuumGlobeRenderer {
 
             Ok(Self {
                 globe_program,
+                globe_uniforms,
                 globe_vao,
                 globe_vbo,
                 globe_ebo,
                 globe_index_count: indices.len() as i32,
                 line_program,
+                line_uniforms,
                 coasts: StaticLines::new(gl, &coast_data)?,
                 rivers: StaticLines::new(gl, &river_data)?,
                 borders: StaticLines::new(gl, &border_data)?,
                 ribbon_program,
+                ribbon_uniforms,
                 lanes: DynamicRibbons::new(gl)?,
                 roads: DynamicRibbons::new(gl)?,
                 paths: DynamicRibbons::new(gl)?,
                 vision_tex,
+                vision_buf: vec![255u8; VISION_W * VISION_H],
+                ribbon_scratch: Vec::with_capacity(4096),
                 visual_4k,
                 radius_grid,
             })
@@ -586,13 +681,15 @@ impl ContinuumGlobeRenderer {
     }
 
     /// Upload the player's live vision (`VISION_W x VISION_H` values in
-    /// 0..1, row 0 = north) for the fog-of-war mist. ~29 KB, so it is cheap
-    /// enough to refresh every frame.
-    pub fn update_vision(&self, gl: &glow::Context, vision: &[f32]) {
+    /// 0..1, row 0 = north) for the fog-of-war mist.
+    pub fn update_vision(&mut self, gl: &glow::Context, vision: &[f32]) {
         if vision.len() != VISION_W * VISION_H {
             return;
         }
-        let bytes: Vec<u8> = vision.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+        self.vision_buf.resize(VISION_W * VISION_H, 0);
+        for (dst, &v) in self.vision_buf.iter_mut().zip(vision.iter()) {
+            *dst = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.vision_tex));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -605,7 +702,7 @@ impl ContinuumGlobeRenderer {
                 VISION_H as i32,
                 glow::RED,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(&bytes),
+                glow::PixelUnpackData::Slice(&self.vision_buf),
             );
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -621,37 +718,37 @@ impl ContinuumGlobeRenderer {
     /// pulse; low throughput flickers amber/red and `width_scale` follows the
     /// cargo volume.
     pub fn update_shipping_lanes(&mut self, gl: &glow::Context, lanes: &[RibbonPath]) {
-        let mut verts = Vec::new();
+        self.ribbon_scratch.clear();
         for l in lanes {
-            build_ribbon(&mut verts, &l.points, l.color, l.throughput, l.width_scale, |_dir, s, total| {
+            build_ribbon(&mut self.ribbon_scratch, &l.points, l.color, l.throughput, l.width_scale, |_dir, s, total| {
                 // Gentle arch proportional to lane length, flat at both ends.
                 let arch = (0.018 * (total / 3000.0)).min(0.022);
                 1.004 + arch * (std::f32::consts::PI * s / total.max(1e-3)).sin()
             });
         }
-        unsafe { self.lanes.upload(gl, &verts) };
+        unsafe { self.lanes.upload(gl, &self.ribbon_scratch) };
     }
 
     /// Overland Stone Highways (`throughput < 0.5`) and Railways (`throughput >= 0.5`),
     /// hugging the displaced land surface.
     pub fn update_roads(&mut self, gl: &glow::Context, roads: &[RibbonPath]) {
-        let mut verts = Vec::new();
+        self.ribbon_scratch.clear();
         let grid = &self.radius_grid;
         for r in roads {
-            build_ribbon(&mut verts, &r.points, r.color, r.throughput, r.width_scale, |dir, _s, _t| {
+            build_ribbon(&mut self.ribbon_scratch, &r.points, r.color, r.throughput, r.width_scale, |dir, _s, _t| {
                 grid.surface_radius(dir) + 0.0022
             });
         }
-        unsafe { self.roads.upload(gl, &verts) };
+        unsafe { self.roads.upload(gl, &self.ribbon_scratch) };
     }
 
     /// Army & fleet movement paths, hugging the displaced terrain.
     pub fn update_unit_paths(&mut self, gl: &glow::Context, paths: &[RibbonPath]) {
-        let mut verts = Vec::new();
+        self.ribbon_scratch.clear();
         let grid = &self.radius_grid;
         for p in paths {
             let at_sea = p.at_sea;
-            build_ribbon(&mut verts, &p.points, p.color, p.throughput, p.width_scale, |dir, _s, _t| {
+            build_ribbon(&mut self.ribbon_scratch, &p.points, p.color, p.throughput, p.width_scale, |dir, _s, _t| {
                 if at_sea {
                     1.0035
                 } else {
@@ -659,7 +756,7 @@ impl ContinuumGlobeRenderer {
                 }
             });
         }
-        unsafe { self.paths.upload(gl, &verts) };
+        unsafe { self.paths.upload(gl, &self.ribbon_scratch) };
     }
 
     pub fn paint(&self, gl: &glow::Context, sim: &GpuFieldSim, camera: &Camera, aspect: f32, opts: &GlobePaintOptions) {
@@ -679,30 +776,23 @@ impl ContinuumGlobeRenderer {
             gl.disable(glow::BLEND);
 
             // ---- 1. Globe surface ----
-            let p = self.globe_program;
-            gl.use_program(Some(p));
-            if let Some(loc) = gl.get_uniform_location(p, "u_vp") {
-                gl.uniform_matrix_4_f32_slice(Some(&loc), false, vp.as_ref());
+            gl.use_program(Some(self.globe_program));
+            let gu = &self.globe_uniforms;
+            if let Some(loc) = &gu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
+            if let Some(loc) = &gu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
+            if let Some(loc) = &gu.u_sun { gl.uniform_3_f32(Some(loc), sun_dir.x, sun_dir.y, sun_dir.z); }
+            if let Some(loc) = &gu.u_polity_colors {
+                gl.uniform_3_f32_slice(Some(loc), bytemuck::cast_slice(&opts.polity_colors));
             }
-            if let Some(loc) = gl.get_uniform_location(p, "u_eye") {
-                gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
-            }
-            if let Some(loc) = gl.get_uniform_location(p, "u_sun") {
-                gl.uniform_3_f32(Some(&loc), sun_dir.x, sun_dir.y, sun_dir.z);
-            }
-            if let Some(loc) = gl.get_uniform_location(p, "u_polity_colors") {
-                let flat: Vec<f32> = opts.polity_colors.iter().flatten().copied().collect();
-                gl.uniform_3_f32_slice(Some(&loc), &flat);
-            }
-            set_f32(gl, p, "u_land_alpha", opts.land_alpha.clamp(0.0, 1.0));
-            set_f32(gl, p, "u_sea_overlay_alpha", opts.sea_overlay_alpha.clamp(0.0, 1.0));
-            set_f32(gl, p, "u_time", opts.time);
+            if let Some(loc) = &gu.u_land_alpha { gl.uniform_1_f32(Some(loc), opts.land_alpha.clamp(0.0, 1.0)); }
+            if let Some(loc) = &gu.u_sea_overlay_alpha { gl.uniform_1_f32(Some(loc), opts.sea_overlay_alpha.clamp(0.0, 1.0)); }
+            if let Some(loc) = &gu.u_time { gl.uniform_1_f32(Some(loc), opts.time); }
             let has_4k = self.visual_4k.is_some();
-            set_f32(gl, p, "u_has_4k_mask", if has_4k { 1.0 } else { 0.0 });
-            set_f32(gl, p, "u_relief_exag", if has_4k { RELIEF_EXAG_4K } else { RELIEF_EXAG_SIM });
-            set_i32(gl, p, "u_suez_open", opts.suez_open as i32);
-            set_i32(gl, p, "u_panama_open", opts.panama_open as i32);
-            set_f32(gl, p, "u_fog_enabled", if opts.fog_enabled { 1.0 } else { 0.0 });
+            if let Some(loc) = &gu.u_has_4k_mask { gl.uniform_1_f32(Some(loc), if has_4k { 1.0 } else { 0.0 }); }
+            if let Some(loc) = &gu.u_relief_exag { gl.uniform_1_f32(Some(loc), if has_4k { RELIEF_EXAG_4K } else { RELIEF_EXAG_SIM }); }
+            if let Some(loc) = &gu.u_suez_open { gl.uniform_1_i32(Some(loc), opts.suez_open as i32); }
+            if let Some(loc) = &gu.u_panama_open { gl.uniform_1_i32(Some(loc), opts.panama_open as i32); }
+            if let Some(loc) = &gu.u_fog_enabled { gl.uniform_1_f32(Some(loc), if opts.fog_enabled { 1.0 } else { 0.0 }); }
 
             let [l03, l47] = sim.current_land_textures();
             let [s03, s47] = sim.current_sea_textures();
@@ -728,15 +818,11 @@ impl ContinuumGlobeRenderer {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.depth_mask(false);
-            let lp = self.line_program;
-            gl.use_program(Some(lp));
-            if let Some(loc) = gl.get_uniform_location(lp, "u_vp") {
-                gl.uniform_matrix_4_f32_slice(Some(&loc), false, vp.as_ref());
-            }
-            if let Some(loc) = gl.get_uniform_location(lp, "u_eye") {
-                gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
-            }
-            set_f32(gl, lp, "u_alpha_mul", 1.0);
+            gl.use_program(Some(self.line_program));
+            let lu = &self.line_uniforms;
+            if let Some(loc) = &lu.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
+            if let Some(loc) = &lu.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
+            if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
             if opts.show_rivers {
                 self.rivers.draw(gl);
             }
@@ -745,32 +831,28 @@ impl ContinuumGlobeRenderer {
                 // vector coastline as the camera closes in.
                 let alt = camera.distance - 1.0;
                 let coast_mul = if has_4k { 0.12 + 0.88 * smoothstep(0.12, 0.60, alt) } else { 1.0 };
-                set_f32(gl, lp, "u_alpha_mul", coast_mul);
+                if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), coast_mul); }
                 self.coasts.draw(gl);
-                set_f32(gl, lp, "u_alpha_mul", 1.0);
+                if let Some(loc) = &lu.u_alpha_mul { gl.uniform_1_f32(Some(loc), 1.0); }
             }
             if opts.show_borders {
                 self.borders.draw(gl);
             }
 
             // ---- 3. Animated ribbons: shipping lanes, then unit paths ----
-            let rp = self.ribbon_program;
-            gl.use_program(Some(rp));
-            if let Some(loc) = gl.get_uniform_location(rp, "u_vp") {
-                gl.uniform_matrix_4_f32_slice(Some(&loc), false, vp.as_ref());
-            }
-            if let Some(loc) = gl.get_uniform_location(rp, "u_eye") {
-                gl.uniform_3_f32(Some(&loc), eye.x, eye.y, eye.z);
-            }
-            set_f32(gl, rp, "u_time", opts.time);
+            gl.use_program(Some(self.ribbon_program));
+            let ru = &self.ribbon_uniforms;
+            if let Some(loc) = &ru.u_vp { gl.uniform_matrix_4_f32_slice(Some(loc), false, vp.as_ref()); }
+            if let Some(loc) = &ru.u_eye { gl.uniform_3_f32(Some(loc), eye.x, eye.y, eye.z); }
+            if let Some(loc) = &ru.u_time { gl.uniform_1_f32(Some(loc), opts.time); }
             // Roughly constant on-screen width: scale with altitude.
             let alt = (camera.distance - 1.0).max(0.05);
             for (layer, mode, width) in [(&self.roads, 2, 0.0022), (&self.lanes, 0, 0.0022), (&self.paths, 1, 0.0030)] {
                 if layer.verts == 0 {
                     continue;
                 }
-                set_i32(gl, rp, "u_mode", mode);
-                set_f32(gl, rp, "u_half_width", width * alt);
+                if let Some(loc) = &ru.u_mode { gl.uniform_1_i32(Some(loc), mode); }
+                if let Some(loc) = &ru.u_half_width { gl.uniform_1_f32(Some(loc), width * alt); }
                 gl.bind_vertex_array(Some(layer.vao));
                 gl.draw_arrays(glow::TRIANGLES, 0, layer.verts);
             }
@@ -1049,7 +1131,7 @@ void sample_sparse_field(
     for (int k = 0; k < 4; ++k) {
         float ew = mix(bw[k], bw[k] * cm[k] * inv_wm, km);
         if (ew <= 1e-6) continue;
-        vec4 vs = texelFetch(val_tex, cc[k], 0);
+        vec4 vs = texelFetch(val_tex, cc[k], 0) * 1.5;
         if (vs.x <= 0.0) continue;
         uvec4 is_ = texelFetch(id_tex, cc[k], 0);
         for (int s = 0; s < 4; ++s) {

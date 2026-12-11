@@ -21,7 +21,9 @@ use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
 };
-use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
+use natural_frontiers::continuum_globe::{
+    Camera, CameraProjector, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT,
+};
 use natural_frontiers::gpu_sim::{FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
 use natural_frontiers::settings::{
@@ -449,6 +451,10 @@ struct App {
     bloom_left: u32,
     sources_dirty: bool,
     ribbons_dirty: bool,
+    roads_ribbon_dirty: bool,
+    lanes_ribbon_dirty: bool,
+    paths_dirty: bool,
+    vision_dirty: bool,
     /// PDE substeps last frame (HUD diagnostics).
     last_substeps: u32,
     /// `NF_SCREENSHOT=out.ppm` (or `.png`): capture the window after
@@ -854,6 +860,10 @@ impl App {
             bloom_left: 0,
             sources_dirty: true,
             ribbons_dirty: true,
+            roads_ribbon_dirty: true,
+            lanes_ribbon_dirty: true,
+            paths_dirty: true,
+            vision_dirty: true,
             last_substeps: 0,
             frame_time: 1.0 / 60.0,
             autoshot: std::env::var("NF_SCREENSHOT").ok().map(|p| {
@@ -1691,20 +1701,22 @@ impl App {
     fn gpu_frame(&mut self, gl: &glow::Context, real_dt: f32) {
         if self.campaign.lanes_dirty {
             self.campaign.rebuild_lanes(&self.world);
-            self.ribbons_dirty = true;
+            self.lanes_ribbon_dirty = true;
         }
         let gpu_arc = Arc::clone(&self.gpu);
         let mut gpu = gpu_arc.lock().unwrap();
         if self.campaign.roads_dirty {
             self.campaign.roads_dirty = false;
-            gpu.sim.set_infra(gl, &self.campaign.road_grid);
-            self.ribbons_dirty = true;
+            let rects = self.campaign.road_dirty_rects.take();
+            gpu.sim.set_infra_rects(gl, &self.campaign.road_grid, rects.as_deref());
+            self.roads_ribbon_dirty = true;
         }
         if self.needs_warmup {
             self.needs_warmup = false;
             let (land, sea) = self.campaign.build_gpu_sources();
             gpu.sim.reset(gl);
             gpu.sim.set_infra(gl, &self.campaign.road_grid);
+            self.campaign.road_dirty_rects = None;
             gpu.sim.set_sources(gl, &land, &sea);
             self.bloom_left = 0;
             // A loaded save restores its fluid directly, then settles briefly.
@@ -1732,16 +1744,29 @@ impl App {
             self.since_readback = 0.0;
             self.sources_dirty = false;
             self.ribbons_dirty = true;
+            self.vision_dirty = true;
         } else if self.bloom_left > 0 {
             let n = self.bloom_left.min(BLOOM_SUBSTEPS_PER_FRAME);
             let params = self.campaign.gpu_sim_params(WARMUP_DT);
             gpu.sim.seed_burst(gl, &params, n);
             self.bloom_left -= n;
             self.since_readback += real_dt;
-            if self.since_readback >= READBACK_PERIOD || self.bloom_left == 0 {
+            if self.bloom_left == 0 {
                 gpu.sim.readback_snapshot(gl, &mut self.snapshot);
                 self.campaign.on_snapshot(&self.snapshot);
                 self.since_readback = 0.0;
+                self.vision_dirty = true;
+                self.lanes_ribbon_dirty = true;
+                self.roads_ribbon_dirty = true;
+            } else {
+                if gpu.sim.poll_readback(gl, &mut self.snapshot) {
+                    self.campaign.on_snapshot(&self.snapshot);
+                    self.vision_dirty = true;
+                }
+                if self.since_readback >= READBACK_PERIOD {
+                    gpu.sim.enqueue_readback(gl);
+                    self.since_readback = 0.0;
+                }
             }
         }
 
@@ -1752,15 +1777,24 @@ impl App {
             && self.campaign.game_over.is_none();
         self.last_substeps = 0;
         if running {
+            // Collect any completed async PBO readback before stepping the campaign (zero GPU stall).
+            if gpu.sim.poll_readback(gl, &mut self.snapshot) {
+                self.campaign.on_snapshot(&self.snapshot);
+                self.vision_dirty = true;
+                self.lanes_ribbon_dirty = true;
+                if !self.campaign.roads.is_empty() {
+                    self.roads_ribbon_dirty = true;
+                }
+            }
             let sim_days = real_dt * DAYS_PER_SECOND * self.speed;
             self.campaign.tick(sim_days, &self.world, &self.snapshot);
+            self.vision_dirty = true;
             self.era = self.campaign.era;
             if self.campaign.roads_dirty {
                 self.campaign.roads_dirty = false;
-                gpu.sim.set_infra(gl, &self.campaign.road_grid);
-                self.ribbons_dirty = true;
-            } else if self.campaign.has_growing_roads() {
-                self.ribbons_dirty = true;
+                let rects = self.campaign.road_dirty_rects.take();
+                gpu.sim.set_infra_rects(gl, &self.campaign.road_grid, rects.as_deref());
+                self.roads_ribbon_dirty = true;
             }
             self.since_sources += real_dt;
             if self.sources_dirty || self.since_sources >= SOURCE_PERIOD {
@@ -1778,12 +1812,15 @@ impl App {
             self.since_readback += real_dt;
             self.since_ribbons += real_dt;
             if self.since_readback >= READBACK_PERIOD {
-                gpu.sim.readback_snapshot(gl, &mut self.snapshot);
-                self.campaign.on_snapshot(&self.snapshot);
+                gpu.sim.enqueue_readback(gl);
                 self.since_readback = 0.0;
             }
             if self.since_ribbons >= 0.1 {
-                self.ribbons_dirty = true;
+                self.since_ribbons = 0.0;
+                self.paths_dirty = true;
+                if self.campaign.has_growing_roads() {
+                    self.roads_ribbon_dirty = true;
+                }
             }
         } else if self.sources_dirty {
             // Paused edits (new city / port / army) show up immediately.
@@ -1791,9 +1828,11 @@ impl App {
             gpu.sim.set_sources(gl, &land, &sea);
             self.sources_dirty = false;
             self.campaign.refresh_vision();
+            self.vision_dirty = true;
         }
-        // Live vision mask for the fog mist (240x120 bytes: trivially cheap).
-        if self.campaign.fog_active() {
+        // Upload live vision mask only when vision changed.
+        if self.vision_dirty && self.campaign.fog_active() {
+            self.vision_dirty = false;
             gpu.globe.update_vision(gl, &self.campaign.vision);
         }
 
@@ -1812,18 +1851,40 @@ impl App {
 
         if self.ribbons_dirty {
             self.ribbons_dirty = false;
-            self.since_ribbons = 0.0;
+            self.roads_ribbon_dirty = true;
+            self.lanes_ribbon_dirty = true;
+            self.paths_dirty = true;
+        }
+        if self.roads_ribbon_dirty || self.lanes_ribbon_dirty || self.paths_dirty {
             if self.screen == Screen::Start {
-                gpu.globe.update_roads(gl, &[]);
-                gpu.globe.update_shipping_lanes(gl, &[]);
-                gpu.globe.update_unit_paths(gl, &[]);
+                if self.roads_ribbon_dirty {
+                    gpu.globe.update_roads(gl, &[]);
+                    self.roads_ribbon_dirty = false;
+                }
+                if self.lanes_ribbon_dirty {
+                    gpu.globe.update_shipping_lanes(gl, &[]);
+                    self.lanes_ribbon_dirty = false;
+                }
+                if self.paths_dirty {
+                    gpu.globe.update_unit_paths(gl, &[]);
+                    self.paths_dirty = false;
+                }
             } else {
-                let roads: Vec<RibbonPath> = if self.overlays.roads { self.road_ribbons() } else { Vec::new() };
-                gpu.globe.update_roads(gl, &roads);
-                let lanes: Vec<RibbonPath> = if self.overlays.lanes { self.lane_ribbons() } else { Vec::new() };
-                gpu.globe.update_shipping_lanes(gl, &lanes);
-                let paths = self.unit_paths();
-                gpu.globe.update_unit_paths(gl, &paths);
+                if self.roads_ribbon_dirty {
+                    self.roads_ribbon_dirty = false;
+                    let roads: Vec<RibbonPath> = if self.overlays.roads { self.road_ribbons() } else { Vec::new() };
+                    gpu.globe.update_roads(gl, &roads);
+                }
+                if self.lanes_ribbon_dirty {
+                    self.lanes_ribbon_dirty = false;
+                    let lanes: Vec<RibbonPath> = if self.overlays.lanes { self.lane_ribbons() } else { Vec::new() };
+                    gpu.globe.update_shipping_lanes(gl, &lanes);
+                }
+                if self.paths_dirty {
+                    self.paths_dirty = false;
+                    let paths = self.unit_paths();
+                    gpu.globe.update_unit_paths(gl, &paths);
+                }
             }
         }
     }
@@ -2298,6 +2359,11 @@ impl App {
         latlon_to_unit(lat, lon) * (1.0 + RELIEF_LIFT * e / 6500.0 + lift)
     }
 
+    #[inline]
+    fn screen_with(&self, proj: &CameraProjector, lat: f32, lon: f32) -> Option<Pos2> {
+        proj.project(self.surface_point(lat, lon, 0.004))
+    }
+
     fn screen(&self, lat: f32, lon: f32, rect: Rect) -> Option<Pos2> {
         self.camera.project_to_screen(self.surface_point(lat, lon, 0.004), rect)
     }
@@ -2310,18 +2376,29 @@ impl App {
         siege: f32,
         siege_by: Option<usize>,
     ) -> SiteAttackStatus {
+        // Fast zero-alloc early exit for the 99% of sites that are calm.
+        let max_dlat = (CAPTURE_KM / 111.2).to_radians() + 0.01;
+        let has_attacker = self.campaign.armies.iter().any(|a| {
+            !a.embarked
+                && (a.lat - lat).abs() <= max_dlat
+                && self.campaign.are_at_war(owner, a.owner)
+                && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM
+        });
+        if !has_attacker && siege <= 0.05 {
+            return SiteAttackStatus::Calm;
+        }
         let all_attackers: Vec<(usize, f32)> = self
             .campaign
             .armies
             .iter()
-            .filter(|a| !a.embarked && self.campaign.are_at_war(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .filter(|a| !a.embarked && (a.lat - lat).abs() <= max_dlat && self.campaign.are_at_war(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
             .map(|a| (a.owner, a.men_k))
             .collect();
         let all_defenders: Vec<usize> = self
             .campaign
             .armies
             .iter()
-            .filter(|a| !a.embarked && self.campaign.is_friendly(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
+            .filter(|a| !a.embarked && (a.lat - lat).abs() <= max_dlat && self.campaign.is_friendly(owner, a.owner) && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
             .map(|a| a.owner)
             .collect();
         let mut active_attackers: Vec<(usize, f32)> = all_attackers
@@ -2414,12 +2491,13 @@ impl App {
                     s.vel_bearing,
                 )
             }));
+        let proj = self.camera.projector(rect);
         let mut badges: Vec<UnitBadge> = Vec::new();
         for (unit, kind, id, owner, lat, lon, moving, vel_km_per_day, vel_bearing) in units {
             if !seen(owner, lat, lon) {
                 continue;
             }
-            if let Some(sp) = self.screen(lat, lon, rect) {
+            if let Some(sp) = self.screen_with(&proj, lat, lon) {
                 badges.push(UnitBadge {
                     unit,
                     owner,
@@ -2437,12 +2515,12 @@ impl App {
 
         let mut sites: Vec<Pos2> = Vec::new();
         for ci in &self.campaign.cities {
-            if let Some(sp) = self.screen(ci.lat, ci.lon, rect) {
+            if let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) {
                 sites.push(sp);
             }
         }
         for p in &self.campaign.ports {
-            if let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) {
+            if let Some(sp) = self.screen_with(&proj, p.land_lat, p.land_lon) {
                 sites.push(sp);
             }
         }
@@ -8182,13 +8260,14 @@ impl App {
         // Rival sites outside live vision: dimmed rumor, no siege intel.
         let fogged = |owner: usize, lat: f32, lon: f32| fog && human != Some(owner) && !c.is_visible_to_player(lat, lon);
 
+        let proj = self.camera.projector(rect);
         if self.overlays.ref_cities {
             // Real-world places (`data/places.bin`); smaller towns appear as
             // the camera closes in.
             let alt = self.camera.distance - 1.0;
             let min_rank = if alt > 0.9 { 8 } else if alt > 0.5 { 6 } else if alt > 0.25 { 4 } else { 0 };
             for city in self.world.places.iter().filter(|p| p.pop_rank >= min_rank) {
-                if let Some(sp) = self.screen(city.lat_rad, city.lon_rad, rect) {
+                if let Some(sp) = self.screen_with(&proj, city.lat_rad, city.lon_rad) {
                     painter.circle_filled(sp, 1.8, Color32::from_rgba_unmultiplied(235, 230, 210, 170));
                     painter.text(
                         sp + egui::vec2(4.0, -3.0),
@@ -8206,7 +8285,7 @@ impl App {
             if !c.is_visible_to_player(b.lat, b.lon) {
                 continue;
             }
-            if let Some(sp) = self.screen(b.lat, b.lon, rect) {
+            if let Some(sp) = self.screen_with(&proj, b.lat, b.lon) {
                 let t = b.progress();
                 let col = if b.is_naval { [0.45, 0.85, 1.0] } else { [1.0, 0.62, 0.25] };
                 painter.circle_stroke(sp, 6.0 + 26.0 * t, Stroke::new(2.5 * (1.0 - t) + 0.5, c32(col, 0.9 * (1.0 - t))));
@@ -8228,7 +8307,7 @@ impl App {
         };
         let mut active_sites: Vec<(Pos2, SiteAttackStatus)> = Vec::new();
         for p in &c.ports {
-            let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
+            let Some(sp) = self.screen_with(&proj, p.land_lat, p.land_lon) else { continue };
             let hidden = fogged(p.owner, p.land_lat, p.land_lon);
             let building_site = p.is_under_construction();
             let (alpha, rim) = if hidden {
@@ -8279,7 +8358,7 @@ impl App {
         }
 
         for ci in &c.cities {
-            let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
+            let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
             let hidden = fogged(ci.owner, ci.lat, ci.lon);
             let building_site = ci.is_under_construction();
             let (alpha, rim) = if hidden {
@@ -8343,7 +8422,7 @@ impl App {
                 if fogged(r.owner, hla, hlo) {
                     continue;
                 }
-                let Some(sp) = self.screen(hla, hlo, rect) else { continue };
+                let Some(sp) = self.screen_with(&proj, hla, hlo) else { continue };
                 let head_col = if r.build_stalled { BAD } else { BRASS };
                 painter.circle_filled(sp, 3.2, head_col);
                 painter.circle_stroke(
@@ -8359,7 +8438,7 @@ impl App {
 
         // Pass 2b: Last-seen ghost contacts (fading translucent outlines).
         for g in c.ghost_contacts() {
-            let Some(sp) = self.screen(g.lat, g.lon, rect) else { continue };
+            let Some(sp) = self.screen_with(&proj, g.lat, g.lon) else { continue };
             let a = 0.15 + 0.50 * g.freshness(c.sim_days);
             let col = c32(lighten(c.polities[g.owner].color, 0.45), a);
             let fill = c32(c.polities[g.owner].color, a * 0.22);
@@ -8773,7 +8852,7 @@ impl App {
         }
         let mut labels: Vec<PendingLabel<'_>> = Vec::new();
         for ci in &c.cities {
-            let Some(sp) = self.screen(ci.lat, ci.lon, rect) else { continue };
+            let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
             let under_atk = !fogged(ci.owner, ci.lat, ci.lon)
                 && !matches!(self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by), SiteAttackStatus::Calm);
             let sel = self.selection == Selection::City(ci.id);

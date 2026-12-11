@@ -301,6 +301,29 @@ pub enum TechId {
 }
 
 impl TechId {
+    #[inline]
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    pub const TIER_1_MASK: u32 = Self::ImperialRoads.bit()
+        | Self::Semaphore.bit()
+        | Self::Spyglass.bit()
+        | Self::Artillery.bit()
+        | Self::Cartography.bit();
+
+    pub const TIER_2_MASK: u32 = Self::Railways.bit()
+        | Self::Telegraph.bit()
+        | Self::Rangefinders.bit()
+        | Self::Rifling.bit()
+        | Self::Steamships.bit();
+
+    pub const TIER_3_MASK: u32 = Self::Motorization.bit()
+        | Self::Radio.bit()
+        | Self::AerialRecon.bit()
+        | Self::CombinedArms.bit()
+        | Self::BlueWater.bit();
+
     pub const ALL: [TechId; 15] = [
         Self::ImperialRoads,
         Self::Railways,
@@ -538,6 +561,16 @@ impl TechState {
         st
     }
 
+    #[inline]
+    pub fn bitmask(&self) -> u32 {
+        let mut mask = 0u32;
+        for &t in &self.unlocked {
+            mask |= t.bit();
+        }
+        mask
+    }
+
+    #[inline]
     pub fn has(&self, id: TechId) -> bool {
         self.unlocked.contains(&id)
     }
@@ -574,15 +607,19 @@ impl TechState {
     }
 
     /// Organic epoch derived from unlocked technologies.
+    #[inline]
     pub fn derived_era(&self) -> Era {
-        let t1 = TechId::TIER_1.iter().filter(|&&t| self.has(t)).count();
-        let t2 = TechId::TIER_2.iter().filter(|&&t| self.has(t)).count();
-        let t3 = TechId::TIER_3.iter().filter(|&&t| self.has(t)).count();
+        let mask = self.bitmask();
+        let t3 = (mask & TechId::TIER_3_MASK).count_ones();
         if t3 >= 2 {
-            Era::Modern
-        } else if t2 >= 3 || t3 >= 1 {
-            Era::Rail
-        } else if t1 >= 3 || t2 >= 1 {
+            return Era::Modern;
+        }
+        let t2 = (mask & TechId::TIER_2_MASK).count_ones();
+        if t2 >= 3 || t3 >= 1 {
+            return Era::Rail;
+        }
+        let t1 = (mask & TechId::TIER_1_MASK).count_ones();
+        if t1 >= 3 || t2 >= 1 {
             Era::Napoleonic
         } else {
             Era::Ancient
@@ -590,25 +627,31 @@ impl TechState {
     }
 
     /// Derived simulation multipliers & limits for this polity.
+    #[inline]
     pub fn effects(&self) -> PolityTechEffects {
         let mut e = PolityTechEffects::ancient_base();
+        let mask = self.bitmask();
+        if mask == 0 {
+            return e;
+        }
+        let has = |id: TechId| (mask & id.bit()) != 0;
 
         // Logistics & Roads
         // ImperialRoads and Railways unlock infrastructure without speeding up off-road foot marches:
         // Stone Highways boost any army symmetrically, while Railways require the Railways tech to operate.
-        if self.has(TechId::ImperialRoads) {
+        if has(TechId::ImperialRoads) {
             e.land_diff_rate *= 1.25;
             e.land_decay *= 0.85;
             e.max_road_tier = Some(RoadTier::Road);
         }
-        if self.has(TechId::Railways) {
+        if has(TechId::Railways) {
             e.land_diff_rate *= 1.50;
             e.land_decay *= 0.85;
             e.max_road_tier = Some(RoadTier::Rail);
             e.road_profile.rail_mult = RoadTier::Rail.speed_mult();
             e.road_profile.can_use_rail = true;
         }
-        if self.has(TechId::Motorization) {
+        if has(TechId::Motorization) {
             e.army_speed_km_per_day = 36.0; // Motorized cross-country; 126 km/d on roads, 216 km/d on rail.
             e.land_diff_rate *= 1.40;
             e.land_decay *= 0.82;
@@ -618,18 +661,18 @@ impl TechState {
         }
 
         // Signaling & Command
-        if self.has(TechId::Semaphore) {
+        if has(TechId::Semaphore) {
             e.order_cooldown_days = 5.0;
             e.scout_order_cooldown_days = 2.0;
             e.land_diff_rate *= 1.15;
         }
-        if self.has(TechId::Telegraph) {
+        if has(TechId::Telegraph) {
             e.order_cooldown_days = 2.0;
             e.scout_order_cooldown_days = 1.0;
             e.land_diff_rate *= 1.20;
             e.university_rp = 0.85;
         }
-        if self.has(TechId::Radio) {
+        if has(TechId::Radio) {
             e.order_cooldown_days = 0.5;
             e.scout_order_cooldown_days = 0.0;
             e.land_diff_rate *= 1.15;
@@ -637,44 +680,44 @@ impl TechState {
         }
 
         // Optics & Recon
-        if self.has(TechId::Spyglass) {
+        if has(TechId::Spyglass) {
             e.vision_mult *= 1.25;
         }
-        if self.has(TechId::Rangefinders) {
+        if has(TechId::Rangefinders) {
             e.vision_mult *= 1.30;
             e.fleet_combat_mult *= 1.18;
         }
-        if self.has(TechId::AerialRecon) {
+        if has(TechId::AerialRecon) {
             e.vision_mult *= 1.35;
             e.ridge_shadow_mult = 0.50;
         }
 
         // Warfare & Siege
-        if self.has(TechId::Artillery) {
+        if has(TechId::Artillery) {
             e.army_combat_mult *= 1.25;
             e.entrench_cap_def = 0.45;
         }
-        if self.has(TechId::Rifling) {
+        if has(TechId::Rifling) {
             e.army_combat_mult *= 1.30;
             e.garrison_mult *= 1.20;
             e.reinforce_mult *= 1.25;
             e.entrench_cap_def = 0.85;
         }
-        if self.has(TechId::CombinedArms) {
+        if has(TechId::CombinedArms) {
             e.army_combat_mult *= 1.35;
             e.siege_speed_mult *= 1.35;
             e.entrench_pierce = 0.55;
         }
 
         // Maritime & Trade
-        if self.has(TechId::Cartography) {
+        if has(TechId::Cartography) {
             e.shipping_max_km = 3200.0;
             e.fleet_speed_km_per_day = 160.0;
             e.sea_diff_scale *= 1.55;
             e.sea_decay *= 0.80;
             e.shipyard_days = 45.0;
         }
-        if self.has(TechId::Steamships) {
+        if has(TechId::Steamships) {
             e.shipping_max_km = 6500.0;
             e.fleet_speed_km_per_day = 380.0;
             e.sea_diff_scale *= 1.50;
@@ -682,7 +725,7 @@ impl TechState {
             e.fleet_combat_mult *= 1.25;
             e.shipyard_days = 35.0;
         }
-        if self.has(TechId::BlueWater) {
+        if has(TechId::BlueWater) {
             e.shipping_max_km = 14000.0;
             e.fleet_speed_km_per_day = 650.0;
             e.sea_diff_scale *= 1.35;
@@ -962,6 +1005,9 @@ pub struct Road {
     /// Number of active overland trade trunks routed over this leg (derived each snapshot).
     #[serde(skip)]
     pub trunk_count: u16,
+    /// Cached 60 km resampled points along `waypoints` for fast snapshot security checks.
+    #[serde(skip)]
+    pub samples_60km: Vec<(f32, f32)>,
 }
 
 impl Road {

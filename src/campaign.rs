@@ -1696,6 +1696,9 @@ pub struct Campaign {
     pub lanes_dirty: bool,
     /// Custom Start before the player picked a capital.
     pub awaiting_capital: bool,
+    /// Observer / Watch Bots mode: every realm is commanded by the AI.
+    #[serde(default)]
+    pub observer: bool,
     pub game_over: Option<String>,
     /// Structured conclusion state (`Victory`, `Defeat`, `Resigned`).
     #[serde(default)]
@@ -2598,6 +2601,7 @@ impl Campaign {
             sim_days: 0.0,
             lanes_dirty: true,
             awaiting_capital: false,
+            observer: false,
             game_over: None,
             outcome: None,
             start_era: Some(era),
@@ -2690,14 +2694,79 @@ impl Campaign {
         c
     }
 
-    /// Custom Start / Global 64: found the player's capital at `(lat, lon)` and
+    /// Start a theater in Observer Mode where every realm is AI-controlled.
+    /// `"Global 64"` seeds all 64 realms immediately; `"Custom Start"` waits for
+    /// a click on Earth to seed 6 regional AI powers around that spot.
+    pub fn new_observer(world: &ContinuumWorld, era: Era, theater: &str) -> Self {
+        let mut c = Self::empty(world, era, theater);
+        c.observer = true;
+        let seeds = match theater {
+            "Eurasia" => EURASIA,
+            "Americas" => AMERICAS,
+            "Ancient Med" => ANCIENT_MED,
+            "World Powers" => WORLD_POWERS,
+            "Global 64" => {
+                c.awaiting_capital = true;
+                let (anchor_lat, anchor_lon) = ll(41.9, 12.5);
+                if c.found_global_64_capital(world, anchor_lat, anchor_lon, false).is_err() {
+                    if let Some(p) = world.places.first() {
+                        let _ = c.found_global_64_capital(world, p.lat_rad, p.lon_rad, false);
+                    }
+                }
+                c.push_log(
+                    None,
+                    format!(
+                        "Global 64 (Observer Mode): {} AI powers rise across the globe.",
+                        c.polities.len()
+                    ),
+                );
+                return c;
+            }
+            "Custom Start" => {
+                c.awaiting_capital = true;
+                c.push_log(
+                    None,
+                    "Custom Start (Observer Mode): click any land on Earth to seed regional AI powers.".into(),
+                );
+                return c;
+            }
+            _ => EUROPE,
+        };
+        let count = seeds.len().min(MAX_POLITIES);
+        for (i, seed) in seeds.iter().enumerate().take(MAX_POLITIES) {
+            c.add_polity(seed.name, seed.color, false);
+            for (k, &(name, la, lo)) in seed.cities.iter().enumerate() {
+                c.seed_city(world, i, name, ll(la, lo), k == 0);
+            }
+            for &(name, la, lo) in seed.ports {
+                c.seed_port(world, i, name, ll(la, lo));
+            }
+            for &(name, la, lo) in seed.armies {
+                c.seed_army(world, i, name, ll(la, lo));
+            }
+            for &(name, la, lo) in seed.fleets {
+                c.seed_fleet(world, i, name, ll(la, lo));
+            }
+        }
+        c.ensure_relations(DipState::Peace);
+        c.push_log(
+            None,
+            format!("{theater} (Observer Mode): all {count} powers are AI-controlled. Sit back and watch history unfold."),
+        );
+        c.refresh_vision();
+        c.sync_peak_stats();
+        c
+    }
+
+    /// Custom Start / Global 64: found the anchor capital at `(lat, lon)` and
     /// seed AI rivals around the region or across the whole Earth.
     pub fn found_custom_capital(&mut self, world: &ContinuumWorld, lat: f32, lon: f32) -> Result<(), String> {
         if !self.awaiting_capital {
             return Err("Capital already founded".into());
         }
+        let player_human = !self.observer;
         if self.theater == "Global 64" {
-            return self.found_global_64_capital(world, lat, lon, true);
+            return self.found_global_64_capital(world, lat, lon, player_human);
         }
         let era = self.era;
         let (lat, lon) = world.nearest_land_near(lat, lon, era, 1).ok_or("Pick a land location")?;
@@ -2705,13 +2774,25 @@ impl Campaign {
             .nearest_unused_place(lat, lon, PLACE_NAME_RADIUS_KM, |n| self.name_in_use(n))
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "New Capital".to_string());
-        self.add_polity("Your Realm", palette_color(0), true);
+        let p0_name = if player_human {
+            "Your Realm".to_string()
+        } else {
+            format!("Realm of {name}")
+        };
+        self.add_polity(&p0_name, palette_color(0), player_human);
         self.seed_city(world, 0, &name, (lat, lon), true);
         if world.nearest_water_near(lat, lon, era, 3).is_some() {
             self.seed_port(world, 0, &format!("{name} Harbour"), (lat, lon));
         }
-        self.seed_army(world, 0, "Royal Guard", (lat, lon));
-        self.polities[0].treasury = START_TREASURY + 40.0;
+        self.seed_army(
+            world,
+            0,
+            if player_human { "Royal Guard" } else { "Imperial Guard" },
+            (lat, lon),
+        );
+        if player_human {
+            self.polities[0].treasury = START_TREASURY + 40.0;
+        }
 
         // Rivals: real cities 650..2800 km away, spread apart.
         let mut cands: Vec<(f32, f32, String, f32)> = world
@@ -2765,7 +2846,14 @@ impl Campaign {
         self.awaiting_capital = false;
         self.ensure_relations(DipState::Peace);
         self.lanes_dirty = true;
-        self.push_log(Some(0), format!("{name} founded as your capital; {} rivals rise around you.", self.polities.len() - 1));
+        if player_human {
+            self.push_log(Some(0), format!("{name} founded as your capital; {} rivals rise around you.", self.polities.len() - 1));
+        } else {
+            self.push_log(
+                None,
+                format!("Observer Mode: {} AI realms rise around {name}.", self.polities.len()),
+            );
+        }
         self.refresh_vision();
         self.sync_peak_stats();
         Ok(())
@@ -3230,16 +3318,28 @@ impl Campaign {
                 }
             }
         }
+        if !self.awaiting_capital && !self.polities.is_empty() && !self.polities.iter().any(|p| p.is_player) {
+            self.observer = true;
+        }
         if self.outcome.is_none() && self.game_over.is_some() {
-            let player_alive = self.polities.iter().any(|p| p.is_player && p.alive);
-            let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
-            self.outcome = Some(if !player_alive {
-                CampaignOutcome::Defeat
-            } else if !rivals_alive && self.polities.len() > 1 {
-                CampaignOutcome::Victory
+            if self.observer {
+                let alive = self.polities.iter().filter(|p| p.alive).count();
+                self.outcome = Some(if alive <= 1 && self.polities.len() > 1 {
+                    CampaignOutcome::Victory
+                } else {
+                    CampaignOutcome::Resigned
+                });
             } else {
-                CampaignOutcome::Resigned
-            });
+                let player_alive = self.polities.iter().any(|p| p.is_player && p.alive);
+                let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
+                self.outcome = Some(if !player_alive {
+                    CampaignOutcome::Defeat
+                } else if !rivals_alive && self.polities.len() > 1 {
+                    CampaignOutcome::Victory
+                } else {
+                    CampaignOutcome::Resigned
+                });
+            }
         }
         if self.history.sample_interval_days < 1.0 {
             self.history.sample_interval_days = INITIAL_HISTORY_INTERVAL_DAYS;
@@ -3287,14 +3387,23 @@ impl Campaign {
             return self.outcome;
         }
         self.game_over.as_ref().map(|_| {
-            let player_alive = self.polities.iter().any(|p| p.is_player && p.alive);
-            let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
-            if !player_alive {
-                CampaignOutcome::Defeat
-            } else if !rivals_alive && self.polities.len() > 1 {
-                CampaignOutcome::Victory
+            if self.observer {
+                let alive = self.polities.iter().filter(|p| p.alive).count();
+                if alive <= 1 && self.polities.len() > 1 {
+                    CampaignOutcome::Victory
+                } else {
+                    CampaignOutcome::Resigned
+                }
             } else {
-                CampaignOutcome::Resigned
+                let player_alive = self.polities.iter().any(|p| p.is_player && p.alive);
+                let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
+                if !player_alive {
+                    CampaignOutcome::Defeat
+                } else if !rivals_alive && self.polities.len() > 1 {
+                    CampaignOutcome::Victory
+                } else {
+                    CampaignOutcome::Resigned
+                }
             }
         })
     }
@@ -3304,18 +3413,23 @@ impl Campaign {
         if self.game_over.is_some() || self.awaiting_capital {
             return;
         }
-        let pname = self
-            .polities
-            .iter()
-            .find(|p| p.is_player)
-            .map_or_else(|| "Your realm".to_string(), |p| p.name.clone());
         let dur = format_duration(self.sim_days);
         self.outcome = Some(CampaignOutcome::Resigned);
-        self.game_over = Some(format!("{pname} concluded the campaign on {dur}."));
-        self.push_log(
-            self.polities.iter().position(|p| p.is_player),
-            format!("{pname} concludes the campaign ({dur})."),
-        );
+        if self.observer {
+            self.game_over = Some(format!("Observation concluded on {dur}."));
+            self.push_log(None, format!("Observation concluded ({dur})."));
+        } else {
+            let pname = self
+                .polities
+                .iter()
+                .find(|p| p.is_player)
+                .map_or_else(|| "Your realm".to_string(), |p| p.name.clone());
+            self.game_over = Some(format!("{pname} concluded the campaign on {dur}."));
+            self.push_log(
+                self.polities.iter().position(|p| p.is_player),
+                format!("{pname} concludes the campaign ({dur})."),
+            );
+        }
         self.record_history_sample();
     }
 
@@ -3372,6 +3486,10 @@ impl Campaign {
 
     // ---- Queries ----------------------------------------------------------
 
+    pub fn is_observer(&self) -> bool {
+        self.observer
+    }
+
     pub fn player(&self) -> Option<&Polity> {
         self.polities.iter().find(|p| p.is_player)
     }
@@ -3380,16 +3498,32 @@ impl Campaign {
         self.polities.iter().position(|p| p.is_player).unwrap_or(0)
     }
 
+    /// Switch into Observer Mode: every polity becomes AI-controlled and full map
+    /// visibility opens for the spectator while AIs retain symmetric fog-of-war.
+    pub fn set_observer(&mut self) {
+        self.observer = true;
+        for p in &mut self.polities {
+            p.is_player = false;
+        }
+        self.alerts.clear();
+        self.alert_watch = AlertWatch::default();
+        self.vision_base.fill(0.0);
+        self.refresh_vision();
+    }
+
     /// Reassign which polity is controlled by the human player (clamped to valid
     /// polities) and rebuild live vision around the newly selected realm.
     pub fn set_player(&mut self, player_idx: usize) {
         if self.polities.is_empty() {
             return;
         }
+        self.observer = false;
         let chosen = if player_idx < self.polities.len() { player_idx } else { 0 };
         for (i, p) in self.polities.iter_mut().enumerate() {
             p.is_player = i == chosen;
         }
+        self.alerts.clear();
+        self.alert_watch = AlertWatch::default();
         self.vision_base.fill(0.0);
         self.refresh_vision();
     }
@@ -10879,11 +11013,29 @@ impl Campaign {
             }
         }
         if self.game_over.is_none() {
-            let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
-            if !rivals_alive && self.polities.len() > 1 {
-                self.outcome = Some(CampaignOutcome::Victory);
-                self.game_over = Some("Every rival has fallen: your realm stands alone. Victory!".into());
-                just_ended = true;
+            if self.observer {
+                let living: Vec<usize> = self
+                    .polities
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive)
+                    .map(|(i, _)| i)
+                    .collect();
+                if living.len() == 1 && self.polities.len() > 1 {
+                    let wid = living[0];
+                    let wname = self.polities[wid].name.clone();
+                    self.outcome = Some(CampaignOutcome::Victory);
+                    self.game_over = Some(format!("{wname} stands alone as supreme power!"));
+                    self.push_log(Some(wid), format!("{wname} conquers the theater and stands alone!"));
+                    just_ended = true;
+                }
+            } else {
+                let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
+                if !rivals_alive && self.polities.len() > 1 {
+                    self.outcome = Some(CampaignOutcome::Victory);
+                    self.game_over = Some("Every rival has fallen: your realm stands alone. Victory!".into());
+                    just_ended = true;
+                }
             }
         }
         if just_ended {
@@ -17767,5 +17919,85 @@ mod tests {
         assert_eq!(c.roads[0].tier, RoadTier::Road);
         assert!(c.roads[0].is_complete());
         assert!((c.road_speed_at_for(w, 0, lyon.lat, lyon.lon) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn observer_mode_preset_global_and_custom_starts() {
+        let w = world();
+        // 1. Preset theater: all AI, spectator sees full map, AIs keep symmetric fog.
+        let mut c = Campaign::new_observer(w, Era::Napoleonic, "Europe & Med");
+        assert!(c.is_observer());
+        assert!(c.polities.len() >= 6);
+        assert!(c.polities.iter().all(|p| !p.is_player));
+        assert!(c.live_player().is_none());
+        assert!(c.fog_enabled, "AIs keep symmetric fog of war");
+        assert!(!c.fog_active(), "spectator sees the whole map with no fog overlay");
+        let istanbul = c.cities.iter().find(|x| x.owner == 3 && x.is_capital).unwrap().clone();
+        assert!(c.is_visible_to_player(istanbul.lat, istanbul.lon));
+        let snap = FieldSnapshot::new();
+        assert!(
+            !c.polity_sees_point(&snap, 0, istanbul.lat, istanbul.lon),
+            "AI France must still obey fog over distant Istanbul"
+        );
+
+        // Switching to a human realm and back works cleanly.
+        c.set_player(3);
+        assert!(!c.is_observer());
+        assert_eq!(c.live_player(), Some(3));
+        assert!(c.fog_active());
+        c.set_observer();
+        assert!(c.is_observer());
+        assert!(c.live_player().is_none());
+        assert!(!c.fog_active());
+
+        // 2. Global 64 observer seeds all 64 AI realms immediately with no capital click required.
+        let g64 = Campaign::new_observer(w, Era::Ancient, "Global 64");
+        assert!(g64.is_observer());
+        assert!(!g64.awaiting_capital);
+        assert_eq!(g64.polities.len(), MAX_POLITIES);
+        assert!(g64.polities.iter().all(|p| !p.is_player));
+
+        // 3. Custom Start observer waits for a land click, then spawns all-AI realms.
+        let mut custom = Campaign::new_observer(w, Era::Ancient, "Custom Start");
+        assert!(custom.is_observer());
+        assert!(custom.awaiting_capital);
+        custom.found_custom_capital(w, 48.85_f32.to_radians(), 2.35_f32.to_radians()).unwrap();
+        assert!(!custom.awaiting_capital);
+        assert!(custom.polities.len() >= 5);
+        assert!(custom.polities.iter().all(|p| !p.is_player));
+    }
+
+    #[test]
+    fn observer_mode_victory_resign_and_legacy_save_detection() {
+        let w = world();
+        let mut c = Campaign::new_observer(w, Era::Napoleonic, "Europe & Med");
+        let winner = 2;
+        let winner_name = c.polities[winner].name.clone();
+        // Eliminate every polity except `winner` by clearing their cities/ports.
+        c.cities.retain(|ci| ci.owner == winner);
+        c.ports.retain(|pt| pt.owner == winner);
+        let snap = FieldSnapshot::new();
+        c.tick(0.5, w, &snap);
+        assert_eq!(c.outcome, Some(CampaignOutcome::Victory));
+        assert!(
+            c.game_over.as_deref().is_some_and(|m| m.contains(&winner_name)),
+            "game_over must name the winning AI power: {:?}",
+            c.game_over
+        );
+
+        // Resign in observer mode concludes cleanly without mentioning "Your realm".
+        let mut c2 = Campaign::new_observer(w, Era::Ancient, "Europe & Med");
+        c2.resign();
+        assert_eq!(c2.resolved_outcome(), Some(CampaignOutcome::Resigned));
+        assert!(c2.game_over.as_deref().is_some_and(|m| m.contains("Observation")));
+
+        // Legacy all-AI saves (observer field defaulted to false) auto-detect observer mode on load.
+        let mut legacy = Campaign::new(w, Era::Ancient, "Europe & Med");
+        for p in &mut legacy.polities {
+            p.is_player = false;
+        }
+        assert!(!legacy.observer);
+        legacy.restore_after_load(w);
+        assert!(legacy.is_observer());
     }
 }

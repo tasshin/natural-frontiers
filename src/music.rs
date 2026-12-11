@@ -133,8 +133,55 @@ impl MoodSignals {
     }
 
     pub fn from_campaign(c: &Campaign) -> Self {
-        let me = c.player_id();
         let mut s = Self { outcome: c.outcome, min_opinion: 100.0, ..Self::default() };
+        if c.is_observer() {
+            if c.outcome.is_none() && c.game_over.is_some() {
+                s.outcome = c.resolved_outcome();
+            }
+            let n = c.polities.len();
+            let alive = |i: usize| c.polities.get(i).is_some_and(|p| p.alive);
+            for i in 0..n {
+                if !alive(i) {
+                    continue;
+                }
+                for j in (i + 1)..n {
+                    if !alive(j) {
+                        continue;
+                    }
+                    if c.are_at_war(i, j) {
+                        s.wars += 1;
+                        let changed = c.relations.get(i).and_then(|r| r.get(j)).map_or(0.0, |r| r.changed_day);
+                        if changed > 0.0 && c.sim_days - changed < FRESH_WAR_DAYS {
+                            s.fresh_war = true;
+                        }
+                    } else {
+                        s.max_friction = s.max_friction.max(c.border_friction(i, j));
+                        s.min_opinion = s.min_opinion.min(c.opinion(i, j));
+                    }
+                }
+            }
+            let mut city_counts = vec![0usize; n];
+            for city in &c.cities {
+                if !alive(city.owner) {
+                    continue;
+                }
+                s.total_cities += 1;
+                city_counts[city.owner] += 1;
+                if city.siege_by.is_some_and(|b| b != city.owner) && city.siege > 0.0 {
+                    s.besieged += 1;
+                    s.capital_besieged |= city.is_capital;
+                }
+            }
+            if s.total_cities > 0 {
+                let top = city_counts.into_iter().max().unwrap_or(0);
+                s.city_share = top as f32 / s.total_cities as f32;
+            }
+            if s.wars > 0 {
+                s.combat_near = c.pulses.iter().filter(|p| p.age < COMBAT_RECENT_DAYS).count();
+            }
+            return s;
+        }
+        let me = c.player_id();
         if c.outcome.is_none() && c.game_over.is_some() {
             let alive = c.polities.get(me).is_some_and(|p| p.alive);
             s.outcome = Some(if alive { CampaignOutcome::Victory } else { CampaignOutcome::Defeat });
@@ -656,5 +703,21 @@ mod tests {
         assert_eq!(d.update(Mood::Peace, 0.016), Mood::Peace);
         assert_eq!(d.update(Mood::Victory, 0.016), Mood::Victory);
         assert_eq!(d.update(Mood::Title, 0.016), Mood::Title);
+    }
+
+    #[test]
+    fn observer_signals_track_world_wars_not_polity_zero() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        let w = crate::continuum::ContinuumWorld::load_dir(&dir).unwrap();
+        let mut c = Campaign::new_observer(&w, crate::continuum::Era::Napoleonic, "Europe & Med");
+        let s0 = MoodSignals::from_campaign(&c);
+        assert_eq!(s0.wars, 0);
+        // Start a war between polities 2 and 3 (polity 0 stays at peace).
+        c.sim_days = 40.0;
+        let _ = c.declare_war(2, 3);
+        let s1 = MoodSignals::from_campaign(&c);
+        assert_eq!(s1.wars, 1);
+        assert!(s1.fresh_war);
+        assert_eq!(classify(&s1), Mood::War);
     }
 }

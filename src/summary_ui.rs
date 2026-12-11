@@ -299,9 +299,14 @@ pub fn show_campaign_summary(
             .then_with(|| a.cmp(&b))
     });
 
-    let player_id = campaign.polities.iter().position(|p| p.is_player).unwrap_or(0);
-    let player_rank = ranked.iter().position(|&i| i == player_id).map_or(1, |r| r + 1);
-    let player_score = scores.get(player_id).copied().unwrap_or_default();
+    let observer = campaign.is_observer();
+    let spotlight_id = if observer {
+        ranked.first().copied().unwrap_or(0)
+    } else {
+        campaign.polities.iter().position(|p| p.is_player).unwrap_or(0)
+    };
+    let spotlight_rank = ranked.iter().position(|&i| i == spotlight_id).map_or(1, |r| r + 1);
+    let spotlight_score = scores.get(spotlight_id).copied().unwrap_or_default();
 
     let (accent, headline_col) = match outcome {
         CampaignOutcome::Victory => (GOOD, BRASS_BRIGHT),
@@ -336,10 +341,10 @@ pub fn show_campaign_summary(
 
                     // ---- Header Banner ----
                     ui.horizontal(|ui| {
-                        // Player heraldry swatch + headline.
+                        // Spotlight heraldry swatch + headline.
                         let pcol = campaign
                             .polities
-                            .get(player_id)
+                            .get(spotlight_id)
                             .map_or(BRASS, |p| c32(lighten(p.color, 0.2), 1.0));
                         let (crest_rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 50.0), egui::Sense::hover());
                         ui.painter().rect_filled(crest_rect, 2.5, pcol);
@@ -384,18 +389,24 @@ pub fn show_campaign_summary(
                                     ui.set_min_width(170.0);
                                     ui.set_max_width(220.0);
                                     ui.vertical_centered(|ui| {
-                                        let pname = campaign.polity_name(player_id);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{pname}  •  Rank #{player_rank} of {}",
+                                        let pname = campaign.polity_name(spotlight_id);
+                                        let header = if observer {
+                                            let tag = if outcome == CampaignOutcome::Victory { "Winner" } else { "Leader" };
+                                            format!("{tag}: {pname}  •  #1 of {}", campaign.polities.len().max(1))
+                                        } else {
+                                            format!(
+                                                "{pname}  •  Rank #{spotlight_rank} of {}",
                                                 campaign.polities.len().max(1)
-                                            ))
-                                            .small()
-                                            .strong()
-                                            .color(pcol),
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(header)
+                                                .small()
+                                                .strong()
+                                                .color(pcol),
                                         );
                                         ui.label(
-                                            RichText::new(format!("{} pts", fmt_int(player_score.total)))
+                                            RichText::new(format!("{} pts", fmt_int(spotlight_score.total)))
                                                 .size(18.0 * font_scale)
                                                 .strong()
                                                 .monospace()
@@ -475,9 +486,10 @@ pub fn show_campaign_summary(
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let new_lbl = if observer { "Watch New Battle" } else { "Start New Campaign" };
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Start New Campaign").strong().color(Color32::from_rgb(16, 18, 24)))
+                                    egui::Button::new(RichText::new(new_lbl).strong().color(Color32::from_rgb(16, 18, 24)))
                                         .fill(BRASS)
                                         .stroke(Stroke::new(1.0, BRASS_BRIGHT))
                                         .min_size(egui::vec2(158.0, 30.0)),
@@ -863,12 +875,18 @@ fn render_timeline(
                     }
                 }
 
+                let default_highlight = if c.is_observer() {
+                    ranked.first().copied()
+                } else {
+                    c.polities.iter().position(|p| p.is_player)
+                };
                 for &pid in &draw_order {
                     let pcol = c.polities[pid].color;
                     let is_focus = state.focused_polity == Some(pid);
+                    let is_spotlight = default_highlight == Some(pid);
                     let dimmed = state.focused_polity.is_some() && !is_focus;
                     let line_alpha = if dimmed { 0.25 } else { 0.96 };
-                    let width = if is_focus { 2.8 } else if c.polities[pid].is_player { 2.4 } else { 1.8 };
+                    let width = if is_focus { 2.8 } else if is_spotlight { 2.4 } else { 1.8 };
                     let line_col = c32(lighten(pcol, if is_focus { 0.25 } else { 0.12 }), line_alpha);
 
                     let pts: Vec<Pos2> = samples
@@ -876,8 +894,8 @@ fn render_timeline(
                         .map(|s| Pos2::new(day_to_x(s.day), val_to_y(metric.value(s, pid))))
                         .collect();
 
-                    // Soft under-fill for the focused or player series.
-                    if is_focus || (state.focused_polity.is_none() && c.polities[pid].is_player) {
+                    // Soft under-fill for the focused or spotlight series.
+                    if is_focus || (state.focused_polity.is_none() && is_spotlight) {
                         let fill_col = c32(pcol, 0.14);
                         let mut mesh = egui::Mesh::default();
                         for (i, &pt) in pts.iter().enumerate() {

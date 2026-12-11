@@ -118,6 +118,7 @@ Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian g
 ## Wish List
 - **Higher-resolution map display:** Push visual map detail beyond the current `4096×2048` (`visual_4k.bin`) globe atlas and `512×256` mesh so close-in theater views stay sharp.
 - **Agent harness for AI players:** Expose a structured observation/action loop (respecting military fog of war) so LLM agents can play Natural Frontiers directly against the built-in AI, humans, or each other.
+- **Real-time multiplayer & social diplomacy:** Slow-paced real-time multiplayer with no free pause (or a limited pause budget per player) so players react on the fly, paired with public chat and private DMs for Diplomacy-style backroom deals and betrayals.
 
 ---
 

@@ -95,14 +95,36 @@ impl CityBuilding {
         }
     }
 
+    /// Minimum settlement size required to construct this building.
+    /// Military/frontier works (`Fortress`, `Bastion`, `Depot`) can stand even
+    /// in small villages; civic works require an established town or city.
+    pub fn min_city_size(self) -> f32 {
+        match self {
+            Self::Fortress | Self::Bastion | Self::Depot => 0.0,
+            Self::Granary => 0.90,
+            Self::Market => 1.10,
+            Self::University => 1.45,
+        }
+    }
+
+    /// Human-readable tier label for [`Self::min_city_size`], if gated.
+    pub fn min_tier_label(self) -> Option<&'static str> {
+        match self {
+            Self::Granary => Some("Town"),
+            Self::Market => Some("Town"),
+            Self::University => Some("City"),
+            Self::Fortress | Self::Bastion | Self::Depot => None,
+        }
+    }
+
     pub fn summary(self) -> &'static str {
         match self {
-            Self::Granary => "+4k levies, +60% local levy recovery, +30% city exports",
-            Self::University => "+2.5 RP/day (+3.5 with Telegraph), +8% authority",
+            Self::Granary => "Town (0.90+): scaled urban levies, +60% local levy recovery, +30% city exports",
+            Self::University => "City (1.45+): scaled RP/day (base 2.5, 3.5 w/ Telegraph), +8% authority",
             Self::Fortress => "2x siege hold, +0.55 local defense, +0.45 garrison fire",
             Self::Bastion => "3.2x siege hold, +1.15 local defense, +0.95 garrison fire",
             Self::Depot => "+50% nearby reinforce, +25% levy recovery, +20% authority",
-            Self::Market => "+0.45g/d urban tax, +40% city export wealth",
+            Self::Market => "Town (1.10+): scaled urban tax, +40% city exports, +15% basin pull",
         }
     }
 }

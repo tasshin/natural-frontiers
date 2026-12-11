@@ -65,6 +65,8 @@ fn calib_city(owner: usize, lat: f32, lon: f32, world: &ContinuumWorld) -> City 
         siege: 0.0,
         siege_by: None,
         buildings: Vec::new(),
+        basin_wealth: 2.5,
+        target_size: 1.7,
     }
 }
 

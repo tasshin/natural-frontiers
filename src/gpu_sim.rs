@@ -33,7 +33,7 @@ pub const SIM_H: usize = 720;
 pub const SNAP_W: usize = 240;
 pub const SNAP_H: usize = 120;
 /// Max sources per kind (land and sea each).
-pub const MAX_SOURCES: usize = 128;
+pub const MAX_SOURCES: usize = 512;
 /// Field values are clamped to `[0, FIELD_MAX]`.
 pub const FIELD_MAX: f32 = 1.5;
 /// Below this a polity is considered absent from a location.
@@ -1162,7 +1162,7 @@ void main() {
 /// Instanced source splat: one quad per (source, u-shift) covering the 3-sigma
 /// footprint in uv space; FB row 0 == v 0 == north.
 const SPLAT_VERT_SHADER: &str = r#"#version 330 core
-uniform sampler2D u_src;   // 256x2: row0 (dir.xyz, radius), row1 (strength, polity, 0, 0)
+uniform sampler2D u_src;   // (2*MAX_SOURCES)x2: row0 (dir.xyz, radius), row1 (strength, polity, 0, 0)
 uniform int u_base;
 
 flat out vec4 v_src;

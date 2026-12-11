@@ -71,8 +71,8 @@ impl Tool {
     fn hint(self) -> &'static str {
         match self {
             Tool::Command => "Click selects; Shift-click or Shift-drag multi-selects; double-click grabs nearby units. Right-click orders or pursues; Shift-right-click forces overland. [S] split  [M] combine  [H] hold  [T] tech.",
-            Tool::FoundCity => "Click fertile land inside your influence (>= 16%), 180 km from other cities.",
-            Tool::BuildPort => "Click a coast inside your influence (>= 14%), 140 km from other ports.",
+            Tool::FoundCity => "Click fertile land inside your influence (>= 16%). Spread into open basins to grow metropolises; nearby hubs overshadow villages.",
+            Tool::BuildPort => "Click a coast inside your influence (>= 14%). Sister ports share one hinterland basin; spread ports across basins for trade.",
             Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
             Tool::BuildFleet => "Click near your Port (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
             Tool::RaiseScout => "Click near your City or Port (120 km). 1k fast riders, wide sight (+35% on high ground); no influence, fragile if caught.",
@@ -4592,15 +4592,35 @@ impl App {
                 let Some(ci) = c.cities.iter().find(|x| x.id == id) else { return };
                 let cap = if ci.is_capital { "★ " } else { "" };
                 ui.label(RichText::new(format!("{cap}{} — {}", ci.name, c.polity_name(ci.owner))).strong().color(tint(ci.owner)));
+                let trend = if ci.target_size > ci.size + 0.05 {
+                    format!(" -> {:.2}", ci.target_size)
+                } else if ci.target_size + 0.05 < ci.size {
+                    format!(" -> {:.2}", ci.target_size)
+                } else {
+                    String::new()
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Size {:.2}  •  Arability {:.0}%  •  Hold {:.0}%",
+                        "{} {:.2}{trend}  •  Basin {:.1}  •  Hold {:.0}%",
+                        ci.tier_label(),
                         ci.size,
-                        ci.arability * 100.0,
+                        ci.basin_wealth,
                         (ci.local_influence / 1.25 * 100.0).min(100.0)
                     ))
                     .small(),
                 );
+                if let Some((ref hub, hub_owner)) = c.city_shadow(ci.id) {
+                    let who = if hub_owner == ci.owner {
+                        hub.clone()
+                    } else {
+                        format!("{hub} ({})", c.polity_name(hub_owner))
+                    };
+                    ui.label(
+                        RichText::new(format!("Overshadowed by {who} (slow growth, modest basin share)"))
+                            .small()
+                            .color(Color32::from_rgb(235, 190, 120)),
+                    );
+                }
                 let b = c.basin_manpower(snap, ci.owner, ci.lat, ci.lon, LEVY_RADIUS_KM);
                 ui.label(
                     RichText::new(format!(
@@ -6089,9 +6109,10 @@ impl App {
                         let col = c32(lighten(c.polities[ci.owner].color, 0.35), 1.0);
                         lines.push((
                             format!(
-                                "{cap}{} ({})  •  Size {:.1}  •  Hold {:.0}%",
+                                "{cap}{} ({})  •  {} {:.1}  •  Hold {:.0}%",
                                 ci.name,
                                 c.polity_name(ci.owner),
+                                ci.tier_label(),
                                 ci.size,
                                 pct(ci.local_influence)
                             ),
@@ -6300,7 +6321,23 @@ impl App {
         } else {
             match self.tool {
                 Tool::FoundCity => Some(match c.can_found_city(w, &self.snapshot, me, lat, lon) {
-                    Ok(cost) => (format!("✔ Found a City here ({cost:.0})"), true),
+                    Ok(cost) => {
+                        let out = c.found_city_outlook(&self.snapshot, me, lat, lon);
+                        let pot_tier = natural_frontiers::campaign::city_tier_label(out.target_size);
+                        let note = if let Some((hub, hub_owner)) = out.overshadowed_by {
+                            let who = if hub_owner == me {
+                                hub
+                            } else {
+                                format!("{hub} ({})", c.polity_name(hub_owner))
+                            };
+                            format!("overshadowed by {who} -> {pot_tier} {:.1}", out.target_size)
+                        } else if out.local_share < 0.70 {
+                            format!("shared basin -> {pot_tier} {:.1}", out.target_size)
+                        } else {
+                            format!("open basin -> {pot_tier} {:.1}", out.target_size)
+                        };
+                        (format!("✔ Found Village here ({cost:.0}g) — {note}"), true)
+                    }
                     Err(e) => (format!("✖ {e}"), false),
                 }),
                 Tool::BuildPort => {

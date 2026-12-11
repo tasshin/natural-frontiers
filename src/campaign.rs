@@ -91,8 +91,30 @@ pub fn shipyard_days(era: Era) -> f32 {
     }
 }
 
-pub const CITY_MIN_SPACING_KM: f32 = 180.0;
-pub const PORT_MIN_SPACING_KM: f32 = 140.0;
+/// Minimal physical click-overlap floors; economic basin competition (not
+/// arbitrary distance walls) rewards spreading cities and ports apart.
+pub const CITY_MIN_SPACING_KM: f32 = 30.0;
+pub const PORT_MIN_SPACING_KM: f32 = 35.0;
+/// City settlement size bounds (`0.50` Village .. `3.00` Metropolis).
+pub const CITY_SIZE_MIN: f32 = 0.50;
+pub const CITY_SIZE_MAX: f32 = 3.00;
+/// Initial size of a newly founded provincial settlement (Village).
+pub const CITY_FOUND_SIZE: f32 = 0.60;
+/// Initial size of seeded theater capitals.
+pub const CITY_CAPITAL_SEED_SIZE: f32 = 1.70;
+/// Radius (km) of the rural basin that cities compete over for growth and urban wealth.
+pub const CITY_BASIN_KM: f32 = 380.0;
+/// Distance falloff (km) in a city's basin gravity `size^alpha / (1 + (d / R)^2)`.
+pub const CITY_BASIN_FALLOFF_KM: f32 = 170.0;
+/// Superlinear urban gravity exponent: metropolises dominate shared basins over nearby villages.
+pub const CITY_GRAVITY_EXP: f32 = 1.60;
+/// Daily exponential relaxation toward `target_size` when growing vs shrinking.
+pub const CITY_GROWTH_RATE: f32 = 0.0055;
+pub const CITY_DECLINE_RATE: f32 = 0.0020;
+/// Radius (km) within which a trading port feeds maritime commerce into nearby friendly cities.
+pub const PORT_CITY_TRADE_KM: f32 = 180.0;
+/// Fixed daily civic upkeep per settlement (in addition to `0.02 * size` and buildings).
+pub const CITY_BASE_UPKEEP: f32 = 0.03;
 /// Founding a City / Port picks the best unused real place (`data/places.bin`)
 /// within this radius before falling back to a generated name.
 pub const PLACE_NAME_RADIUS_KM: f32 = 160.0;
@@ -210,8 +232,8 @@ const HINTERLAND_FALLOFF_KM: f32 = 180.0;
 /// Export wealth per unit of labor-weighted arable cell area (same integrand
 /// as the harvest).
 const EXPORT_LAND_RATE: f32 = 1.0;
-/// Export wealth per City `size * (0.4 + 0.6 * arability)`.
-const EXPORT_CITY_RATE: f32 = 0.6;
+/// Urban export wealth factor per unit of city land-basin wealth × agglomeration.
+const EXPORT_CITY_RATE: f32 = 0.45;
 /// Both trunk endpoints need at least this export wealth.
 pub const TRUNK_MIN_WEALTH: f32 = 0.12;
 /// Endpoints closer than this (km) share a basin: no domestic trunk.
@@ -426,7 +448,7 @@ pub struct City {
     pub lon: f32,
     pub is_capital: bool,
     pub arability: f32,
-    /// 1.0 .. 2.5
+    /// `CITY_SIZE_MIN` (0.50 Village) .. `CITY_SIZE_MAX` (3.00 Metropolis).
     pub size: f32,
     /// Owner's land influence at the city (from the latest snapshot).
     pub local_influence: f32,
@@ -436,11 +458,106 @@ pub struct City {
     /// Constructed city upgrades (Granary, University, Fortress, Bastion, Depot, Market).
     #[serde(default)]
     pub buildings: Vec<CityBuilding>,
+    /// Regional basin wealth captured by this city (rural surplus + nearby port trade),
+    /// updated each snapshot via cross-border gravity competition.
+    #[serde(default)]
+    pub basin_wealth: f32,
+    /// Carrying-capacity equilibrium size supported by `basin_wealth` and local hold.
+    #[serde(default)]
+    pub target_size: f32,
+}
+
+/// Human-readable settlement tier for a given `size`.
+pub fn city_tier_label(size: f32) -> &'static str {
+    if size >= 2.15 {
+        "Metropolis"
+    } else if size >= 1.45 {
+        "City"
+    } else if size >= 0.90 {
+        "Town"
+    } else {
+        "Village"
+    }
+}
+
+/// Equilibrium size supported by captured `basin_wealth`, hold, and civic status.
+pub fn city_target_size(basin_wealth: f32, local_influence: f32, is_capital: bool, granary: bool, market: bool) -> f32 {
+    let hold = (local_influence / 0.45).clamp(0.25, 1.0);
+    let cap_bonus = if is_capital { 0.20 } else { 0.0 };
+    let b_bonus = if granary { 0.08 } else { 0.0 } + if market { 0.12 } else { 0.0 };
+    let raw = CITY_SIZE_MIN + (0.82 * basin_wealth.max(0.0).powf(0.72) + cap_bonus + b_bonus) * hold;
+    raw.clamp(CITY_SIZE_MIN, CITY_SIZE_MAX)
+}
+
+/// Live economic projection for founding a new settlement at `(lat, lon)`.
+#[derive(Clone, Debug)]
+pub struct CityOutlook {
+    /// Captured basin wealth a fresh village here would draw right away.
+    pub basin_wealth: f32,
+    /// Projected steady-state size if founded here today.
+    pub target_size: f32,
+    /// Share (`0..1`) of the local basin this site would capture against existing cities.
+    pub local_share: f32,
+    /// Dominant nearby city `(name, owner)` overshadowing this basin, if any.
+    pub overshadowed_by: Option<(String, usize)>,
 }
 
 impl City {
     pub fn has_building(&self, b: CityBuilding) -> bool {
         self.buildings.contains(&b)
+    }
+
+    pub fn tier_label(&self) -> &'static str {
+        city_tier_label(self.size)
+    }
+
+    /// Prior estimate of `basin_wealth` before the first GPU snapshot arrives
+    /// (also used when loading saves created before basin catchment existed).
+    pub fn estimate_initial_basin(&self) -> f32 {
+        if self.is_capital {
+            1.4 + 2.0 * self.arability
+        } else if self.size >= 1.0 {
+            0.8 + 1.4 * self.arability
+        } else {
+            0.35 + 0.5 * self.arability
+        }
+    }
+
+    /// Economic multiplier for civic buildings (`Market`, `University`, `Granary`).
+    /// Scales smoothly with both city size and captured basin wealth so crowded
+    /// villages sharing one valley cannot multiply civic yields.
+    pub fn civic_scale(&self) -> f32 {
+        let size_term = (self.size / 1.7).clamp(0.20, 1.75);
+        let basin = if self.basin_wealth > 0.0 { self.basin_wealth } else { self.estimate_initial_basin() };
+        let basin_term = (basin / 2.0).clamp(0.15, 1.50).sqrt();
+        (size_term * basin_term).clamp(0.15, 1.65)
+    }
+
+    /// Daily urban tax earned by a Grand Market here (`0` if unbuilt).
+    pub fn market_tax(&self) -> f32 {
+        if self.has_building(CityBuilding::Market) {
+            MARKET_TAX_PER_DAY * self.civic_scale()
+        } else {
+            0.0
+        }
+    }
+
+    /// Daily research points earned by a University here (`0` if unbuilt).
+    pub fn university_rp(&self, base_uni_rp: f32) -> f32 {
+        if self.has_building(CityBuilding::University) {
+            base_uni_rp * self.civic_scale()
+        } else {
+            0.0
+        }
+    }
+
+    /// Extra urban levy capacity (k men) provided by a Granary here (`0` if unbuilt).
+    pub fn granary_levy_k(&self) -> f32 {
+        if self.has_building(CityBuilding::Granary) {
+            4.0 * self.civic_scale()
+        } else {
+            0.0
+        }
     }
 
     /// 0 = unfortified, 1 = Fortress, 2 = Bastion Citadel.
@@ -1642,6 +1759,158 @@ fn resample(points: &[(f32, f32)], step_km: f32) -> Vec<(f32, f32)> {
     out
 }
 
+/// Cross-border gravity catchment for cities: every fertile land cell allocates
+/// its rural surplus across nearby cities (friendly and rival alike) weighted by
+/// `gravity * proximity * political_access`, capped by the strongest single reach.
+/// Metropolises therefore dominate shared basins and stunt nearby villages, while
+/// spreading cities into separate basins captures fresh economic potential.
+struct CityCatchment {
+    /// `(owner, unit vector, gravity)` per city, in `Campaign::cities` order.
+    cities: Vec<(usize, Vec3, f32)>,
+    /// `cos` of [`CITY_BASIN_KM`] as an angle.
+    cos_radius: f32,
+}
+
+impl CityCatchment {
+    fn new(cities: &[City], roads: &[Road]) -> Self {
+        let entries = cities
+            .iter()
+            .map(|c| {
+                let cap_mult = if c.is_capital { 1.15 } else { 1.0 };
+                let mut b_mult = 1.0f32;
+                if c.has_building(CityBuilding::Market) {
+                    b_mult += 0.15;
+                }
+                if c.has_building(CityBuilding::Granary) {
+                    b_mult += 0.08;
+                }
+                let site = SiteRef::City(c.id);
+                let road_bonus: f32 = roads
+                    .iter()
+                    .filter(|r| r.from == site || r.to == site)
+                    .map(|r| match r.tier {
+                        RoadTier::Road => 0.06,
+                        RoadTier::Rail => 0.14,
+                    })
+                    .sum::<f32>()
+                    .min(0.35);
+                let gravity = c.size.max(CITY_SIZE_MIN).powf(CITY_GRAVITY_EXP) * cap_mult * (b_mult + road_bonus);
+                (c.owner, latlon_to_unit(c.lat, c.lon), gravity)
+            })
+            .collect();
+        Self {
+            cities: entries,
+            cos_radius: (CITY_BASIN_KM / crate::continuum::EARTH_RADIUS_KM).cos(),
+        }
+    }
+
+    /// Political access factor (`0..=1`) for polity `owner` drawing catchment
+    /// from a cell whose dominant holder is `dom_owner` and where `owner` holds
+    /// `own_share` of the land fluid.
+    fn access(
+        owner: usize,
+        own_share: f32,
+        dom_owner: usize,
+        war_mat: &[Vec<bool>],
+        friend_mat: &[Vec<bool>],
+    ) -> f32 {
+        let cross = if owner == dom_owner {
+            1.0
+        } else if war_mat.get(owner).and_then(|r| r.get(dom_owner)).copied().unwrap_or(false) {
+            0.20
+        } else if friend_mat.get(owner).and_then(|r| r.get(dom_owner)).copied().unwrap_or(false) {
+            0.75
+        } else {
+            0.60
+        };
+        (own_share + (1.0 - own_share) * cross).clamp(0.0, 1.0)
+    }
+
+    /// Credit `surplus` at `at` across all cities within [`CITY_BASIN_KM`].
+    fn spread(
+        &self,
+        at: Vec3,
+        surplus: f32,
+        land_row: &[f32; MAX_POLITIES],
+        denom: f32,
+        dom_owner: usize,
+        war_mat: &[Vec<bool>],
+        friend_mat: &[Vec<bool>],
+        out: &mut [f32],
+    ) {
+        if surplus <= 0.0 || self.cities.is_empty() {
+            return;
+        }
+        let mut hits: [(usize, f32); 24] = [(0, 0.0); 24];
+        let (mut count, mut sum_pull, mut max_reach) = (0usize, 0.0f32, 0.0f32);
+        for (k, &(owner, u, gravity)) in self.cities.iter().enumerate() {
+            let dot = at.dot(u);
+            if dot < self.cos_radius {
+                continue;
+            }
+            let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+            let prox = 1.0 / (1.0 + (d / CITY_BASIN_FALLOFF_KM).powi(2));
+            let own_share = if owner < MAX_POLITIES { land_row[owner] / denom } else { 0.0 };
+            let access = Self::access(owner, own_share, dom_owner, war_mat, friend_mat);
+            let reach = prox * access;
+            let pull = gravity * reach;
+            if pull <= 1e-6 {
+                continue;
+            }
+            if count < hits.len() {
+                hits[count] = (k, pull);
+                count += 1;
+                sum_pull += pull;
+                max_reach = max_reach.max(reach);
+            }
+        }
+        if sum_pull <= 0.0 {
+            return;
+        }
+        let mobilized = surplus * max_reach;
+        for &(k, pull) in &hits[..count] {
+            out[k] += mobilized * pull / sum_pull;
+        }
+    }
+
+    /// Feed maritime trade handled by a friendly port into cities within
+    /// [`PORT_CITY_TRADE_KM`], split by urban gravity so sister villages do not
+    /// multiply a single harbour's commerce.
+    fn spread_port_trade(&self, port_owner: usize, at: Vec3, trade_bonus: f32, out: &mut [f32]) {
+        if trade_bonus <= 0.0 || self.cities.is_empty() {
+            return;
+        }
+        let cos_port = (PORT_CITY_TRADE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let mut hits: [(usize, f32); 16] = [(0, 0.0); 16];
+        let (mut count, mut sum_pull, mut max_prox) = (0usize, 0.0f32, 0.0f32);
+        for (k, &(owner, u, gravity)) in self.cities.iter().enumerate() {
+            if owner != port_owner {
+                continue;
+            }
+            let dot = at.dot(u);
+            if dot < cos_port {
+                continue;
+            }
+            let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+            let prox = 1.0 / (1.0 + (d / 95.0).powi(2));
+            let pull = gravity * prox;
+            if count < hits.len() && pull > 1e-6 {
+                hits[count] = (k, pull);
+                count += 1;
+                sum_pull += pull;
+                max_prox = max_prox.max(prox);
+            }
+        }
+        if sum_pull <= 0.0 {
+            return;
+        }
+        let mobilized = trade_bonus * max_prox;
+        for &(k, pull) in &hits[..count] {
+            out[k] += mobilized * pull / sum_pull;
+        }
+    }
+}
+
 /// Port land anchors for hinterland export-wealth attribution.
 struct Hinterland {
     /// `(owner, land anchor unit vector)` per port, in `Campaign::ports` order.
@@ -1984,7 +2253,8 @@ impl Campaign {
         let Some((lat, lon)) = world.nearest_land_near(at.0, at.1, self.era, 3) else { return };
         let id = self.next_id();
         let arability = world.arability_at(lat, lon).max(0.15);
-        self.cities.push(City {
+        let size = if capital { CITY_CAPITAL_SEED_SIZE } else { 1.15 };
+        let mut city = City {
             id,
             owner,
             name: name.to_string(),
@@ -1992,12 +2262,17 @@ impl Campaign {
             lon,
             is_capital: capital,
             arability,
-            size: if capital { 1.7 } else { 1.15 },
+            size,
             local_influence: 0.0,
             siege: 0.0,
             siege_by: None,
             buildings: Vec::new(),
-        });
+            basin_wealth: 0.0,
+            target_size: size,
+        };
+        city.basin_wealth = city.estimate_initial_basin();
+        city.target_size = city_target_size(city.basin_wealth, 1.0, capital, false, false);
+        self.cities.push(city);
     }
 
     fn seed_port(&mut self, world: &ContinuumWorld, owner: usize, name: &str, at: (f32, f32)) {
@@ -2133,6 +2408,22 @@ impl Campaign {
                 p.tech.active = p.tech.next_default_tech();
             }
         }
+        // Older saves lack `basin_wealth` / `target_size`: seed sensible priors until
+        // the next GPU snapshot computes exact gravity catchment.
+        for c in &mut self.cities {
+            if c.basin_wealth <= 0.0 {
+                c.basin_wealth = c.estimate_initial_basin();
+            }
+            if c.target_size < CITY_SIZE_MIN {
+                c.target_size = city_target_size(
+                    c.basin_wealth,
+                    c.local_influence.max(0.45),
+                    c.is_capital,
+                    c.has_building(CityBuilding::Granary),
+                    c.has_building(CityBuilding::Market),
+                );
+            }
+        }
         // Rebuild the 1440x720 road/rail raster from saved corridors.
         self.rebuild_road_grid(world);
         self.roads_dirty = true;
@@ -2202,13 +2493,13 @@ impl Campaign {
             return (0.0, 0.0, 0.0);
         }
         let eff = p.tech.effects();
-        let uni_count = self
+        let base = BASE_RESEARCH_RP_PER_DAY;
+        let unis: f32 = self
             .cities
             .iter()
-            .filter(|c| c.owner == pid && c.has_building(CityBuilding::University))
-            .count() as f32;
-        let base = BASE_RESEARCH_RP_PER_DAY;
-        let unis = uni_count * eff.university_rp;
+            .filter(|c| c.owner == pid)
+            .map(|c| c.university_rp(eff.university_rp))
+            .sum();
         let patronage = if p.treasury > 0.0 { p.tech.funding.bonus_rp_per_day() } else { 0.0 };
         (base, unis, patronage)
     }
@@ -2349,6 +2640,15 @@ impl Campaign {
         }
         if c.has_building(b) {
             return Err(format!("{} already built here", b.label()));
+        }
+        let min_size = b.min_city_size();
+        if c.size + 1e-4 < min_size {
+            let need = b.min_tier_label().unwrap_or("larger settlement");
+            return Err(format!(
+                "Requires {need} size {min_size:.2}+ (currently {:.2} {})",
+                c.size,
+                c.tier_label()
+            ));
         }
         if let Some(req_b) = b.requires_building() {
             if !c.has_building(req_b) {
@@ -3931,16 +4231,31 @@ impl Campaign {
     }
 
     /// Urban levy bonus per city / harbour cell `(cell, k men)`.
+    /// Scales city levies with captured basin wealth and dampens sister ports'
+    /// flat harbour base so packing settlements into one bay cannot print free manpower.
     fn urban_levy(&self) -> Vec<(usize, f32)> {
         let cities = self.cities.iter().map(|c| {
-            let granary = if c.has_building(CityBuilding::Granary) { 4.0 } else { 0.0 };
-            (snap_cell_of(c.lat, c.lon), URBAN_LEVY_K * (c.size - 0.75).max(0.0) + granary)
+            let basin = if c.basin_wealth > 0.0 { c.basin_wealth } else { c.estimate_initial_basin() };
+            let basin_mult = (basin / 3.0).clamp(0.15, 1.05).sqrt();
+            let urban = URBAN_LEVY_K * (c.size - 0.75).max(0.0) * basin_mult;
+            (snap_cell_of(c.lat, c.lon), urban + c.granary_levy_k())
         });
-        let ports = self.ports.iter().map(|p| {
-            let drydock = if p.has_building(PortBuilding::Drydock) { 3.0 } else { 0.0 };
+        let ports = self.ports.iter().enumerate().map(|(i, p)| {
+            let mut overlap = 1.0f32;
+            for (j, o) in self.ports.iter().enumerate() {
+                if i == j || o.owner != p.owner {
+                    continue;
+                }
+                let d = great_circle_km(p.land_lat, p.land_lon, o.land_lat, o.land_lon);
+                if d < LANE_SISTER_KM {
+                    overlap += 1.0 / (1.0 + (d / 110.0).powi(2));
+                }
+            }
+            let sister_share = 1.0 / overlap;
+            let drydock = if p.has_building(PortBuilding::Drydock) { 3.0 * sister_share } else { 0.0 };
             (
                 snap_cell_of(p.land_lat, p.land_lon),
-                HARBOUR_LEVY_K * (1.0 + 0.5 * p.incoming_lane_feed.clamp(0.0, 2.0)) + drydock,
+                HARBOUR_LEVY_K * (sister_share + 0.5 * p.incoming_lane_feed.clamp(0.0, 2.0)) + drydock,
             )
         });
         cities.chain(ports).collect()
@@ -4131,11 +4446,14 @@ impl Campaign {
     pub fn build_gpu_sources(&self) -> (Vec<FieldSource>, Vec<FieldSource>) {
         let mut land = Vec::with_capacity(self.cities.len() + self.ports.len() + self.armies.len());
         let mut sea = Vec::with_capacity(self.ports.len() + self.fleets.len());
-        // Mobile units first so they are never truncated by MAX_SOURCES.
+        // Mobile units first, then cities ranked by power so metropolises and
+        // capitals never clip behind tiny satellite villages if MAX_SOURCES is approached.
         for a in self.armies.iter().filter(|a| !a.embarked && a.men_k > 0.2) {
             land.push(army_source(a));
         }
-        for c in &self.cities {
+        let mut city_order: Vec<&City> = self.cities.iter().collect();
+        city_order.sort_by(|a, b| b.power().total_cmp(&a.power()));
+        for c in city_order {
             land.push(city_source(c));
         }
         for p in &self.ports {
@@ -4509,36 +4827,38 @@ impl Campaign {
         }
 
         // Economy integral over the 240x120 snapshot; each cell's harvest also
-        // feeds the export wealth of its owners' nearby ports.
+        // feeds the export wealth of its owners' nearby ports and the cross-border
+        // gravity catchment of nearby cities.
         let mut harvest = [0.0f32; MAX_POLITIES];
         let mut land_mass = [0.0f32; MAX_POLITIES];
         let mut sea_mass = [0.0f32; MAX_POLITIES];
-        let mut levy_avail = [0.0f32; MAX_POLITIES];
-        let mut levy_max = [0.0f32; MAX_POLITIES];
-        let mut urban_cap = vec![0.0f32; SNAP_CELLS];
-        for (i, k) in self.urban_levy() {
-            urban_cap[i] += k;
-        }
         let hinterland = Hinterland::new(&self.ports);
+        let catchment = CityCatchment::new(&self.cities, &self.roads);
         let mut wealth = vec![0.0f32; self.ports.len()];
+        let mut land_basin = vec![0.0f32; self.cities.len()];
         let mut friction_acc = vec![vec![0.0f32; n]; n];
+        let mut snap_has_land = false;
         for (i, cell) in self.snap_cells.iter().enumerate() {
             if cell.land_frac > 0.0 {
                 let l = &snap.land[i];
                 let total: f32 = l.iter().sum();
                 if total > 0.02 {
+                    snap_has_land = true;
                     let denom = total.max(1.0);
                     let health = self.manpower_health.get(i).copied().unwrap_or(1.0);
                     // Fields lie fallow while their men are under arms.
                     let labor_mult = 0.35 + 0.65 * health;
-                    let cap = cell.levy_k + urban_cap.get(i).copied().unwrap_or(0.0);
                     let prod = cell.area * cell.land_frac * cell.arability * labor_mult;
+                    let mut dom_owner = 0usize;
+                    let mut dom_val = -1.0f32;
                     for p in 0..n {
+                        if l[p] > dom_val {
+                            dom_val = l[p];
+                            dom_owner = p;
+                        }
                         let share = l[p] / denom;
                         harvest[p] += prod * share;
                         land_mass[p] += cell.area * cell.land_frac * share;
-                        levy_max[p] += cap * share;
-                        levy_avail[p] += cap * share * health;
                         if share > 0.01 {
                             hinterland.spread(p, cell.center, EXPORT_LAND_RATE * prod * share, &mut wealth);
                         }
@@ -4551,6 +4871,20 @@ impl Campaign {
                             }
                         }
                     }
+                    // Structural basin capacity uses base cell fertility (not `labor_mult`)
+                    // so raising an army drains `manpower_health` without double-shrinking max levies.
+                    let base_prod = cell.area * cell.land_frac * cell.arability;
+                    let active_frac = (total / 0.35).clamp(0.0, 1.0);
+                    catchment.spread(
+                        cell.center,
+                        base_prod * active_frac,
+                        l,
+                        denom,
+                        dom_owner,
+                        &war_mat,
+                        &friend_mat,
+                        &mut land_basin,
+                    );
                 }
             }
             if cell.sea_frac > 0.0 {
@@ -4571,6 +4905,13 @@ impl Campaign {
                 }
             }
         }
+        // Pre-warmup empty snapshot fallback: preserve initial basin priors until
+        // the GPU fluid paints land cells.
+        if !snap_has_land {
+            for (k, c) in self.cities.iter().enumerate() {
+                land_basin[k] = c.estimate_initial_basin();
+            }
+        }
         // Update organic border friction (0..100) and refresh diplomatic opinions.
         if self.relations.len() == self.polities.len() {
             for (p, row) in friction_acc.iter().enumerate().take(n) {
@@ -4582,7 +4923,7 @@ impl Campaign {
             }
             self.refresh_opinions();
         }
-        for c in &self.cities {
+        for (k, c) in self.cities.iter().enumerate() {
             let mut bmult = 1.0f32;
             if c.has_building(CityBuilding::Granary) {
                 bmult += 0.30;
@@ -4601,7 +4942,8 @@ impl Campaign {
                 })
                 .sum::<f32>()
                 .min(0.50);
-            let prod = EXPORT_CITY_RATE * c.size * (0.4 + 0.6 * c.arability) * (bmult + road_bonus);
+            let lb = land_basin.get(k).copied().unwrap_or(0.0);
+            let prod = EXPORT_CITY_RATE * lb * (0.25 + 0.30 * c.size) * (bmult + road_bonus);
             hinterland.spread(c.owner, latlon_to_unit(c.lat, c.lon), prod, &mut wealth);
         }
         for (port, w) in self.ports.iter_mut().zip(wealth) {
@@ -4610,6 +4952,57 @@ impl Campaign {
         }
 
         let trade = self.route_trade();
+
+        // Maritime commerce feeds nearby friendly cities (coastal metropolises
+        // thrive on sea trade even with water on half their perimeter, while
+        // gravity splitting keeps sister villages from multiplying the bonus).
+        let mut sea_basin = vec![0.0f32; self.cities.len()];
+        for port in &self.ports {
+            let flow = port.own_trade + 0.35 * port.transit_cargo;
+            if flow > 1e-4 {
+                catchment.spread_port_trade(
+                    port.owner,
+                    latlon_to_unit(port.land_lat, port.land_lon),
+                    0.65 * flow,
+                    &mut sea_basin,
+                );
+            }
+        }
+        for (k, c) in self.cities.iter_mut().enumerate() {
+            c.basin_wealth = land_basin[k] + sea_basin[k];
+            c.target_size = city_target_size(
+                c.basin_wealth,
+                c.local_influence,
+                c.is_capital,
+                c.has_building(CityBuilding::Granary),
+                c.has_building(CityBuilding::Market),
+            );
+        }
+
+        // Compute manpower totals AFTER `c.basin_wealth` is refreshed so `on_snapshot`
+        // and `basin_manpower` always agree on urban levy capacity in the same frame.
+        let mut levy_avail = [0.0f32; MAX_POLITIES];
+        let mut levy_max = [0.0f32; MAX_POLITIES];
+        let mut urban_cap = vec![0.0f32; SNAP_CELLS];
+        for (i, k) in self.urban_levy() {
+            urban_cap[i] += k;
+        }
+        for (i, cell) in self.snap_cells.iter().enumerate() {
+            if cell.land_frac > 0.0 {
+                let l = &snap.land[i];
+                let total: f32 = l.iter().sum();
+                if total > 0.02 {
+                    let denom = total.max(1.0);
+                    let health = self.manpower_health.get(i).copied().unwrap_or(1.0);
+                    let cap = cell.levy_k + urban_cap.get(i).copied().unwrap_or(0.0);
+                    for p in 0..n {
+                        let share = l[p] / denom;
+                        levy_max[p] += cap * share;
+                        levy_avail[p] += cap * share * health;
+                    }
+                }
+            }
+        }
 
         // Ports: land pump from the cargo actually handled; blockade from the
         // connected legs and hostile water at the harbour mouth.
@@ -4896,6 +5289,168 @@ impl Campaign {
         Ok(CITY_COST)
     }
 
+    /// Project the economic outlook for founding a fresh settlement at `(lat, lon)`:
+    /// estimates how much of the surrounding [`CITY_BASIN_KM`] basin a new village
+    /// would capture against existing friendly and rival cities.
+    pub fn found_city_outlook(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> CityOutlook {
+        let n = self.polities.len().min(MAX_POLITIES);
+        let alive: Vec<bool> = self.polities.iter().map(|p| p.alive).collect();
+        let war_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| alive[a] && alive[b] && self.are_at_war(a, b)).collect())
+            .collect();
+        let friend_mat: Vec<Vec<bool>> = (0..n)
+            .map(|a| (0..n).map(|b| alive[b] && self.is_friendly(a, b)).collect())
+            .collect();
+
+        let catchment = CityCatchment::new(&self.cities, &self.roads);
+        let cand_u = latlon_to_unit(lat, lon);
+        let cand_grav = CITY_FOUND_SIZE.powf(CITY_GRAVITY_EXP);
+        let cos_r = (CITY_BASIN_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+
+        let mut captured = 0.0f32;
+        let mut solo_potential = 0.0f32;
+        let mut rival_bites = vec![0.0f32; self.cities.len()];
+
+        let row_deg = 180.0 / SNAP_H as f32;
+        let dlat = (CITY_BASIN_KM / 111.2).to_radians() + row_deg.to_radians();
+        let (_, v0) = crate::continuum::latlon_to_uv((lat + dlat).min(std::f32::consts::FRAC_PI_2), 0.0);
+        let (_, v1) = crate::continuum::latlon_to_uv((lat - dlat).max(-std::f32::consts::FRAC_PI_2), 0.0);
+        let y0 = ((v0 * SNAP_H as f32) as usize).min(SNAP_H - 1);
+        let y1 = ((v1 * SNAP_H as f32) as usize).min(SNAP_H - 1);
+        let (u_lon, _) = crate::continuum::latlon_to_uv(lat, lon);
+        let cx = (u_lon * SNAP_W as f32) as i32;
+
+        for y in y0..=y1 {
+            let (clat, _) = snap_cell_center(y * SNAP_W);
+            let cos = clat.cos().max(0.02);
+            let span = ((CITY_BASIN_KM / (111.2 * cos)) / (360.0 / SNAP_W as f32)).ceil() as i32 + 1;
+            let xs: Vec<usize> = if 2 * span + 1 >= SNAP_W as i32 {
+                (0..SNAP_W).collect()
+            } else {
+                (-span..=span).map(|dx| (cx + dx).rem_euclid(SNAP_W as i32) as usize).collect()
+            };
+            for x in xs {
+                let i = y * SNAP_W + x;
+                let cell = &self.snap_cells[i];
+                if cell.land_frac <= 0.0 || cell.arability <= 0.0 {
+                    continue;
+                }
+                let dot_c = cell.center.dot(cand_u);
+                if dot_c < cos_r {
+                    continue;
+                }
+                let l = &snap.land[i];
+                let total: f32 = l.iter().sum();
+                let denom = total.max(1.0);
+                let mut dom_owner = pid.min(n.saturating_sub(1));
+                let mut dom_val = -1.0f32;
+                for p in 0..n {
+                    if l[p] > dom_val {
+                        dom_val = l[p];
+                        dom_owner = p;
+                    }
+                }
+                let health = self.manpower_health.get(i).copied().unwrap_or(1.0);
+                let labor_mult = 0.35 + 0.65 * health;
+                // A newly founded city will anchor its own surrounding cells up to >= 0.45 presence.
+                let d_c = dot_c.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                let prox_c = 1.0 / (1.0 + (d_c / CITY_BASIN_FALLOFF_KM).powi(2));
+                let active_frac = ((total.max(0.45 * prox_c)) / 0.35).clamp(0.0, 1.0);
+                let surplus = cell.area * cell.land_frac * cell.arability * labor_mult * active_frac;
+                let own_c = if pid < MAX_POLITIES { (l[pid] / denom).max(0.35 * prox_c) } else { 0.0 };
+                let acc_c = CityCatchment::access(pid, own_c, dom_owner, &war_mat, &friend_mat);
+                let reach_c = prox_c * acc_c;
+                let pull_c = cand_grav * reach_c;
+
+                let mut sum_pull = pull_c;
+                let mut max_reach = reach_c;
+                let mut hits: [(usize, f32); 24] = [(0, 0.0); 24];
+                let mut hc = 0usize;
+                for (k, &(owner, u, grav)) in catchment.cities.iter().enumerate() {
+                    let dot = cell.center.dot(u);
+                    if dot < cos_r {
+                        continue;
+                    }
+                    let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                    let prox = 1.0 / (1.0 + (d / CITY_BASIN_FALLOFF_KM).powi(2));
+                    let own = if owner < MAX_POLITIES { l[owner] / denom } else { 0.0 };
+                    let acc = CityCatchment::access(owner, own, dom_owner, &war_mat, &friend_mat);
+                    let reach = prox * acc;
+                    let pull = grav * reach;
+                    if pull > 1e-6 {
+                        sum_pull += pull;
+                        max_reach = max_reach.max(reach);
+                        if hc < hits.len() {
+                            hits[hc] = (k, pull);
+                            hc += 1;
+                        }
+                    }
+                }
+                let mobilized = surplus * max_reach;
+                solo_potential += surplus * reach_c;
+                if sum_pull > 0.0 {
+                    captured += mobilized * pull_c / sum_pull;
+                    for &(k, pull) in &hits[..hc] {
+                        rival_bites[k] += (surplus * reach_c) * (pull / sum_pull);
+                    }
+                }
+            }
+        }
+
+        let local_share = if solo_potential > 1e-4 {
+            (captured / solo_potential).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let overshadowed_by = rival_bites
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .filter(|(_, &bite)| solo_potential > 1e-4 && bite > 0.45 * solo_potential)
+            .and_then(|(k, _)| self.cities.get(k).map(|c| (c.name.clone(), c.owner)));
+
+        let local_inf = snap.sample_land(lat, lon)[pid.min(MAX_POLITIES - 1)].max(0.45);
+        let target_size = city_target_size(captured, local_inf, false, false, false);
+        CityOutlook {
+            basin_wealth: captured,
+            target_size,
+            local_share,
+            overshadowed_by,
+        }
+    }
+
+    /// Strongest nearby city `(name, owner)` overshadowing `city_id`'s basin, if any.
+    pub fn city_shadow(&self, city_id: u32) -> Option<(String, usize)> {
+        let c = self.city(city_id)?;
+        let c_grav = c.size.max(CITY_SIZE_MIN).powf(CITY_GRAVITY_EXP) * if c.is_capital { 1.15 } else { 1.0 };
+        let mut best: Option<(f32, String, usize)> = None;
+        for o in &self.cities {
+            if o.id == c.id {
+                continue;
+            }
+            let d = great_circle_km(c.lat, c.lon, o.lat, o.lon);
+            if d > CITY_BASIN_KM {
+                continue;
+            }
+            let prox = 1.0 / (1.0 + (d / CITY_BASIN_FALLOFF_KM).powi(2));
+            let cross = if o.owner == c.owner {
+                1.0
+            } else if self.are_at_war(c.owner, o.owner) {
+                0.20
+            } else if self.is_friendly(c.owner, o.owner) {
+                0.75
+            } else {
+                0.60
+            };
+            let o_grav = o.size.max(CITY_SIZE_MIN).powf(CITY_GRAVITY_EXP) * if o.is_capital { 1.15 } else { 1.0 };
+            let pull = o_grav * prox * cross;
+            if pull > c_grav * 1.15 && best.as_ref().map_or(true, |b| pull > b.0) {
+                best = Some((pull, o.name.clone(), o.owner));
+            }
+        }
+        best.map(|(_, n, o)| (n, o))
+    }
+
     pub fn found_city(&mut self, world: &ContinuumWorld, snapshot: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<u32, String> {
         let cost = self.can_found_city(world, snapshot, pid, lat, lon)?;
         self.polities[pid].treasury -= cost;
@@ -4904,7 +5459,24 @@ impl Campaign {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| self.generate_name(world, lat, lon));
         let capital = !self.cities.iter().any(|c| c.owner == pid);
+        let outlook = self.found_city_outlook(snapshot, pid, lat, lon);
+        let size = if capital { 1.25 } else { CITY_FOUND_SIZE };
+        let arability = world.arability_at(lat, lon).max(0.1);
         let id = self.next_id();
+        let basin_wealth = if outlook.basin_wealth > 0.0 {
+            outlook.basin_wealth
+        } else if capital {
+            1.4 + 2.0 * arability
+        } else {
+            0.35 + 0.5 * arability
+        };
+        let target_size = city_target_size(
+            basin_wealth,
+            snapshot.sample_land(lat, lon)[pid.min(MAX_POLITIES - 1)].max(0.45),
+            capital,
+            false,
+            false,
+        );
         self.cities.push(City {
             id,
             owner: pid,
@@ -4912,12 +5484,14 @@ impl Campaign {
             lat,
             lon,
             is_capital: capital,
-            arability: world.arability_at(lat, lon).max(0.1),
-            size: 1.0,
-            local_influence: 0.0,
+            arability,
+            size,
+            local_influence: snapshot.sample_land(lat, lon)[pid.min(MAX_POLITIES - 1)],
             siege: 0.0,
             siege_by: None,
             buildings: Vec::new(),
+            basin_wealth,
+            target_size,
         });
         self.push_log(Some(pid), format!("{} founds {name}.", self.polity_name(pid)));
         Ok(id)
@@ -7805,7 +8379,7 @@ impl Campaign {
                     let c = &mut self.cities[i];
                     c.owner = att;
                     c.is_capital = false;
-                    c.size = (c.size * 0.85).max(1.0);
+                    c.size = (c.size * 0.85).max(CITY_SIZE_MIN);
                     c.siege = 0.0;
                     c.siege_by = None;
                     // Breaching walls on capture: Bastion downgrades to Fortress, Fortress demolished.
@@ -7896,10 +8470,8 @@ impl Campaign {
             p.sailors_at_sea_k = sailors;
             let mut market_tax = 0.0f32;
             for c in self.cities.iter().filter(|c| c.owner == pid) {
-                upkeep += 0.02 * c.size + c.building_upkeep();
-                if c.has_building(CityBuilding::Market) {
-                    market_tax += MARKET_TAX_PER_DAY;
-                }
+                upkeep += CITY_BASE_UPKEEP + 0.02 * c.size + c.building_upkeep();
+                market_tax += c.market_tax();
             }
             for q in self.ports.iter().filter(|q| q.owner == pid) {
                 upkeep += 0.05 + q.building_upkeep();
@@ -7918,8 +8490,23 @@ impl Campaign {
             p.treasury += p.net_income * dt;
         }
         for c in &mut self.cities {
-            let growth = 0.004 * (0.9 * c.arability + 0.5 * c.local_influence.min(1.2) - 0.45);
-            c.size = (c.size + growth * dt).clamp(1.0, 2.5);
+            if c.siege > 0.0 {
+                continue;
+            }
+            let target = if c.target_size >= CITY_SIZE_MIN {
+                c.target_size
+            } else {
+                city_target_size(
+                    c.estimate_initial_basin(),
+                    c.local_influence.max(0.45),
+                    c.is_capital,
+                    c.has_building(CityBuilding::Granary),
+                    c.has_building(CityBuilding::Market),
+                )
+            };
+            let diff = target - c.size;
+            let rate = if diff >= 0.0 { CITY_GROWTH_RATE } else { CITY_DECLINE_RATE };
+            c.size = (c.size + diff * rate * dt).clamp(CITY_SIZE_MIN, CITY_SIZE_MAX);
         }
     }
 
@@ -9758,14 +10345,14 @@ impl Campaign {
             let k = (self.rand() * mine.len() as f32) as usize % mine.len();
             let (_, cl, co) = mine[k];
             let b = self.rand() * std::f32::consts::TAU;
-            let d = 200.0 + 380.0 * self.rand();
+            let d = 220.0 + 400.0 * self.rand();
             let (la, lo) = destination(cl, co, b, d);
             if !world.is_land(la, lo, self.era) {
                 continue;
             }
             let field = snap.sample_land(la, lo);
             let f = field[pid.min(MAX_POLITIES - 1)];
-            if !(0.18..=0.50).contains(&f) {
+            if !(0.18..=0.55).contains(&f) {
                 continue;
             }
             let rival = field.iter().enumerate().filter(|(i, _)| *i != pid).map(|(_, v)| *v).fold(0.0, f32::max);
@@ -9776,8 +10363,13 @@ impl Campaign {
             if ar < 0.30 || self.can_found_city(world, snap, pid, la, lo).is_err() {
                 continue;
             }
+            let outlook = self.found_city_outlook(snap, pid, la, lo);
+            // Skip heavily overshadowed basins where a new settlement would stay a tiny village.
+            if outlook.target_size < 1.05 || outlook.local_share < 0.35 {
+                continue;
+            }
             let river = (world.river_rank_at(la, lo) as f32 / 255.0).min(1.0);
-            let score = ar + 0.3 * river + 0.15 * self.rand();
+            let score = outlook.target_size * (0.5 + 0.5 * outlook.local_share) + 0.35 * river + 0.15 * self.rand();
             if best.map_or(true, |b| score > b.2) {
                 best = Some((la, lo, score));
             }
@@ -9801,8 +10393,11 @@ impl Campaign {
             if self.can_build_port(world, snap, pid, sl, so).is_err() {
                 continue;
             }
-            // Prefer coasts far from our existing ports (a new basin).
+            // Prefer coasts far from our existing ports (a new basin); skip redundant sister coves.
             let spread = self.nearest_friendly_port_km(pid, wl, wo).min(2500.0);
+            if spread < 140.0 {
+                continue;
+            }
             let score = spread / 1000.0 + 0.2 * self.rand();
             if best.map_or(true, |b| score > b.2) {
                 best = Some((sl, so, score));
@@ -12519,5 +13114,208 @@ mod tests {
         assert_eq!(legacy.armies[0].posture, UnitPosture::Engage);
         assert_eq!(legacy.armies[0].entrenchment, 0.0);
         assert_eq!(legacy.fleets[0].posture, UnitPosture::Engage);
+    }
+
+    #[test]
+    fn close_city_founding_is_allowed_and_metropolis_dominates_basin() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        // Isolate France with only Paris so basin effects are crystal clear.
+        c.cities.retain(|x| x.name == "Paris");
+        c.ports.clear();
+        c.polities[0].treasury = 1000.0;
+        let paris_id = c.cities[0].id;
+        c.cities[0].size = 2.25;
+        let paris_lat = c.cities[0].lat;
+        let paris_lon = c.cities[0].lon;
+        let snap = owned_snapshot(0, 1.0);
+        c.on_snapshot(&snap);
+        let solo_paris_basin = c.city(paris_id).unwrap().basin_wealth;
+        assert!(solo_paris_basin > 2.5, "Solo Paris basin should be rich, got {solo_paris_basin:.2}");
+
+        // Too close (< 30 km click floor) still rejected; 60 km from Paris is allowed!
+        let (too_la, too_lo) = destination(paris_lat, paris_lon, 1.2, 18.0);
+        assert!(c.can_found_city(w, &snap, 0, too_la, too_lo).is_err());
+
+        let (near_la, near_lo) = destination(paris_lat, paris_lon, 1.2, 65.0);
+        let near_outlook = c.found_city_outlook(&snap, 0, near_la, near_lo);
+        assert!(
+            near_outlook.overshadowed_by.as_ref().is_some_and(|(n, _)| n == "Paris"),
+            "Near-Paris site should report Paris shadow: {near_outlook:?}"
+        );
+        let near_id = c.found_city(w, &snap, 0, near_la, near_lo).expect("65 km from Paris allowed");
+        assert!((c.city(near_id).unwrap().size - CITY_FOUND_SIZE).abs() < 1e-4);
+
+        // Found a second village 480 km away in an open fertile basin (southern France).
+        let (far_la, far_lo) = (45.2_f32.to_radians(), 0.2_f32.to_radians());
+        let far_outlook = c.found_city_outlook(&snap, 0, far_la, far_lo);
+        assert!(
+            far_outlook.target_size > near_outlook.target_size + 0.5,
+            "Open basin target {:.2} should beat near-Paris {:.2}",
+            far_outlook.target_size,
+            near_outlook.target_size
+        );
+        let far_id = c.found_city(w, &snap, 0, far_la, far_lo).expect("open basin city");
+
+        // Snapshot and simulate 180 days of growth.
+        for _ in 0..36 {
+            c.on_snapshot(&snap);
+            c.economy(5.0);
+        }
+        c.on_snapshot(&snap);
+
+        let paris = c.city(paris_id).unwrap();
+        let near = c.city(near_id).unwrap();
+        let far = c.city(far_id).unwrap();
+        assert!(
+            paris.basin_wealth > 4.0 * near.basin_wealth,
+            "Paris ({:.2}) should dominate basin over near village ({:.2})",
+            paris.basin_wealth,
+            near.basin_wealth
+        );
+        assert!(
+            paris.basin_wealth + near.basin_wealth < solo_paris_basin * 1.12,
+            "Packing a village beside Paris must not mint basin wealth: solo {solo_paris_basin:.2}, pair {:.2}",
+            paris.basin_wealth + near.basin_wealth
+        );
+        assert!(
+            far.size > near.size + 0.35,
+            "Spread-out village ({:.2}) should outgrow overshadowed village ({:.2})",
+            far.size,
+            near.size
+        );
+        assert!(
+            c.city_shadow(near_id).is_some_and(|(n, _)| n == "Paris"),
+            "Near village should still sit in Paris's shadow"
+        );
+    }
+
+    #[test]
+    fn rival_metropolis_overshadows_border_town_and_war_reduces_shadow() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.cities.retain(|x| x.name == "Vienna");
+        c.ports.clear();
+        let vienna_id = c.cities[0].id;
+        c.cities[0].size = 2.4;
+        let (vla, vlo) = (c.cities[0].lat, c.cities[0].lon);
+
+        // Place a French border village 80 km west of Vienna on French-held cells.
+        let (bla, blo) = destination(vla, vlo, -std::f32::consts::FRAC_PI_2, 80.0);
+        let mut snap = FieldSnapshot::new();
+        for (i, cell) in snap.land.iter_mut().enumerate() {
+            let (_, clo) = snap_cell_center(i);
+            if clo < (vlo + blo) * 0.5 {
+                cell[0] = 1.0; // France holds west of the border
+            } else {
+                cell[2] = 1.0; // Austria holds east of the border
+            }
+        }
+        c.polities[0].treasury = 500.0;
+        // Seed a distant French capital so the border town isn't treated as a fresh capital.
+        c.seed_city(w, 0, "Paris", (48.86_f32.to_radians(), 2.35_f32.to_radians()), true);
+        let border_id = c.found_city(w, &snap, 0, bla, blo).expect("border village");
+
+        // Under Peace, Austrian Vienna overshadows the French border village across the frontier.
+        c.on_snapshot(&snap);
+        let peace_basin = c.city(border_id).unwrap().basin_wealth;
+        let vienna_basin = c.city(vienna_id).unwrap().basin_wealth;
+        assert!(
+            vienna_basin > 4.0 * peace_basin,
+            "Rival metropolis Vienna ({vienna_basin:.2}) should dominate border town ({peace_basin:.2})"
+        );
+        assert!(
+            c.city_shadow(border_id).is_some_and(|(n, o)| n == "Vienna" && o == 2),
+            "Border town should report rival Vienna shadow: {:?}",
+            c.city_shadow(border_id)
+        );
+
+        // When war breaks out, cross-border economic draw drops and the border town retains more of its side.
+        c.declare_war_all();
+        c.on_snapshot(&snap);
+        let war_basin = c.city(border_id).unwrap().basin_wealth;
+        assert!(
+            war_basin > peace_basin * 1.35,
+            "War should cut rival cross-border pull on border town ({peace_basin:.2} -> {war_basin:.2})"
+        );
+    }
+
+    #[test]
+    fn civic_buildings_gate_by_size_and_scale_while_forts_build_in_villages() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.polities[0].treasury = 1000.0;
+        c.polities[0].tech.unlocked.push(TechId::Cartography);
+        let paris_id = c.cities.iter().find(|x| x.name == "Paris").unwrap().id;
+        let (pla, plo) = (c.city(paris_id).unwrap().lat, c.city(paris_id).unwrap().lon);
+        let (vla, vlo) = destination(pla, plo, 1.0, 65.0);
+        let snap = owned_snapshot(0, 1.0);
+        let vil_id = c.found_city(w, &snap, 0, vla, vlo).unwrap();
+        c.on_snapshot(&snap);
+
+        // Village (0.60) can build military forts & depots, but not Granary / Market / University.
+        assert!(c.can_build_city_upgrade(0, vil_id, CityBuilding::Fortress).is_ok());
+        assert!(c.can_build_city_upgrade(0, vil_id, CityBuilding::Depot).is_ok());
+        assert!(c.can_build_city_upgrade(0, vil_id, CityBuilding::Granary).unwrap_err().contains("Town"));
+        assert!(c.can_build_city_upgrade(0, vil_id, CityBuilding::Market).unwrap_err().contains("Town"));
+        assert!(c.can_build_city_upgrade(0, vil_id, CityBuilding::University).unwrap_err().contains("City"));
+
+        // Metropolis Paris qualifies for all civic upgrades and earns far more than a smaller town.
+        let lyon_id = c.cities.iter().find(|x| x.name == "Lyon").unwrap().id;
+        c.build_city_upgrade(0, paris_id, CityBuilding::Market).unwrap();
+        c.build_city_upgrade(0, lyon_id, CityBuilding::Market).unwrap();
+        let paris_tax = c.city(paris_id).unwrap().market_tax();
+        let lyon_tax = c.city(lyon_id).unwrap().market_tax();
+        assert!(
+            paris_tax > lyon_tax * 1.25,
+            "Metropolis Market ({paris_tax:.3}) should out-earn smaller Town Market ({lyon_tax:.3})"
+        );
+    }
+
+    #[test]
+    fn relaxed_port_spacing_allows_close_harbours_without_multiplying_sailors() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        c.cities.clear();
+        c.ports.clear();
+        c.polities[0].treasury = 500.0;
+        let snap = owned_snapshot(0, 1.0);
+        // Marseille + a second harbour ~65 km east (Toulon area): < old 140 km, >= 35 km.
+        let (mla, mlo) = w.nearest_land_near(43.30_f32.to_radians(), 5.37_f32.to_radians(), c.era, 2).unwrap();
+        c.build_port(w, &snap, 0, mla, mlo).unwrap();
+        c.on_snapshot(&snap);
+        let one_sailors = c.basin_manpower(&snap, 0, mla, mlo, SAILOR_RADIUS_KM).max_k;
+
+        let (tla, tlo) = w.nearest_land_near(43.12_f32.to_radians(), 6.10_f32.to_radians(), c.era, 2).unwrap();
+        let dist = great_circle_km(mla, mlo, tla, tlo);
+        assert!(dist > PORT_MIN_SPACING_KM && dist < 120.0, "dist {dist:.1} km");
+        c.build_port(w, &snap, 0, tla, tlo).expect("close sister port allowed");
+        c.on_snapshot(&snap);
+        let two_sailors = c.basin_manpower(&snap, 0, mla, mlo, SAILOR_RADIUS_KM).max_k;
+        assert!(
+            two_sailors < one_sailors + 0.8,
+            "Sister port must not print free sailors ({one_sailors:.2}k -> {two_sailors:.2}k)"
+        );
+    }
+
+    #[test]
+    fn basin_fields_round_trip_and_legacy_saves_seed_priors() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+        let paris_basin = c.cities.iter().find(|x| x.name == "Paris").unwrap().basin_wealth;
+        assert!(paris_basin > 1.0);
+
+        let mut v = serde_json::to_value(&c).unwrap();
+        for city in v["cities"].as_array_mut().unwrap() {
+            let obj = city.as_object_mut().unwrap();
+            obj.remove("basin_wealth");
+            obj.remove("target_size");
+        }
+        let mut legacy: Campaign = serde_json::from_value(v).unwrap();
+        legacy.restore_after_load(w);
+        let p = legacy.cities.iter().find(|x| x.name == "Paris").unwrap();
+        assert!(p.basin_wealth > 1.0 && p.target_size >= CITY_SIZE_MIN);
     }
 }

@@ -77,3 +77,7 @@ cargo run --release --example continuum_smoke       # real-GPU PDE calibration +
 `continuum_smoke` measures how far influence blooms on open plains in every era, down the Nile, Danube and Mississippi, and against the Alps, Himalaya and Sahara. It then runs the Europe & Med preset for 200 days, checks who holds which capital and sea, and writes `continuum_smoke.ppm`.
 
 To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_OBSERVER=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, and `NF_DEMO_SCOUT=lat,lon`. Set `NF_MUSIC=0` to start without music (automated captures are always silent). See `PLAN.md` for the full living roadmap and phase notes.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

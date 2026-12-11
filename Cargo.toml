@@ -2,6 +2,8 @@
 name = "natural-frontiers"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/zencephalon/natural-frontiers"
 description = "Natural Frontiers — real-time geopolitical campaign on a GPU influence-fluid Earth"
 
 [dependencies]

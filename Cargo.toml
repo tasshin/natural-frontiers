@@ -9,6 +9,7 @@ bytemuck = { version = "1.16", features = ["derive"] }
 eframe = { version = "0.28", default-features = false, features = ["default_fonts", "glow"] }
 glam = "0.28"
 png = "0.17"
+rodio = { version = "0.20", default-features = false, features = ["vorbis"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

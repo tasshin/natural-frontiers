@@ -1,0 +1,49 @@
+{
+  "tracks": {
+    "title": {
+      "file": "title.ogg",
+      "secs": 94.2,
+      "loop": true
+    },
+    "peace_a": {
+      "file": "peace_a.ogg",
+      "secs": 99.4,
+      "loop": true
+    },
+    "peace_b": {
+      "file": "peace_b.ogg",
+      "secs": 95.2,
+      "loop": true
+    },
+    "tension": {
+      "file": "tension.ogg",
+      "secs": 95.6,
+      "loop": true
+    },
+    "war": {
+      "file": "war.ogg",
+      "secs": 96.2,
+      "loop": true
+    },
+    "crisis": {
+      "file": "crisis.ogg",
+      "secs": 97.6,
+      "loop": true
+    },
+    "supremacy": {
+      "file": "supremacy.ogg",
+      "secs": 96.7,
+      "loop": true
+    },
+    "victory": {
+      "file": "victory.ogg",
+      "secs": 36.0,
+      "loop": false
+    },
+    "defeat": {
+      "file": "defeat.ogg",
+      "secs": 39.0,
+      "loop": false
+    }
+  }
+}

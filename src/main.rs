@@ -21,6 +21,7 @@ use natural_frontiers::continuum::{
 };
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
 use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
+use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
 use natural_frontiers::tech::{CityBuilding, PortBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
 use serde_json::json;
@@ -444,6 +445,8 @@ struct App {
     gpu_ms: f32,
     /// `NF_AUTO_REPORT=<secs>`: trigger one F12 report automatically (smoke tests).
     auto_report: Option<(f32, bool)>,
+    /// Adaptive orchestral score; `None` without assets / audio device or with `NF_MUSIC=0`.
+    music: Option<MusicPlayer>,
 }
 
 fn c32(c: [f32; 3], a: f32) -> Color32 {
@@ -795,6 +798,7 @@ impl App {
             since_probe: 0.0,
             gpu_ms: 0.0,
             auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
+            music: start_music(),
         })
         .map(|mut app: Self| {
             let force_start_screen = std::env::var("NF_START_SCREEN").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -1227,6 +1231,40 @@ impl App {
 
     /// Per-frame telemetry: tail the campaign log, note pause / speed changes,
     /// refresh `state.json` every few sim-days and on pause.
+    /// Steer the adaptive score toward the player's current strategic mood.
+    fn update_music(&mut self, dt: f32) {
+        let Some(player) = self.music.as_mut() else { return };
+        let on_map = self.screen == Screen::Playing && !self.campaign.awaiting_capital;
+        let signals = if on_map { MoodSignals::from_campaign(&self.campaign) } else { MoodSignals::title() };
+        let concluded = self.campaign.outcome.is_some() || self.campaign.game_over.is_some();
+        player.update(music::classify(&signals), dt, on_map && self.paused && !concluded);
+    }
+
+    /// Top-bar music control: click for volume, mute and the current mood.
+    fn music_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(player) = self.music.as_ref() else { return };
+        let muted = player.muted();
+        let icon = if muted || player.volume() <= 0.001 { "🔇" } else { "🔊" };
+        ui.menu_button(RichText::new(icon).color(if muted { TEXT_DIM } else { TEXT_HEAD }), |ui| {
+            ui.set_min_width(190.0);
+            ui.label(RichText::new("Music").strong().color(BRASS));
+            let mut vol = player.volume();
+            let mut mute = muted;
+            let mut changed = ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false).text("Volume")).changed();
+            changed |= ui.checkbox(&mut mute, "Mute").changed();
+            if changed {
+                player.set_volume(vol);
+                player.set_muted(mute);
+                save_audio_prefs(vol, mute);
+            }
+            ui.separator();
+            let cue = player.now_playing().unwrap_or_else(|| "—".into());
+            ui.label(RichText::new(format!("Mood: {}  ·  {cue}", player.mood().label())).small().color(TEXT_DIM));
+        })
+        .response
+        .on_hover_text("Music volume & mute");
+    }
+
     fn telemetry_frame(&mut self) {
         self.flush_campaign_log();
         if self.speed != self.prev_speed {
@@ -3256,6 +3294,7 @@ impl App {
                         if menu_resp.inner.is_none() {
                             self.hud.menu_section = None;
                         }
+                        self.music_menu(ui);
 
                         // Imperial Ledger & Diplomacy toggles.
                         let ledger_active = self.hud.ledger_open && self.hud.ledger_tab != LedgerTab::Diplomacy;
@@ -7974,6 +8013,7 @@ impl eframe::App for App {
         }
         self.step_camera_focus(real_dt);
 
+        self.update_music(real_dt);
         if self.screen == Screen::Start {
             self.start_screen_panel(ctx);
             self.central_start_preview(ctx);
@@ -8054,6 +8094,45 @@ impl eframe::App for App {
             g.globe.destroy(gl);
         }
     }
+}
+
+/// `saves/audio.json`: the player's music volume & mute preference.
+const AUDIO_PREFS: &str = "audio.json";
+
+fn load_audio_prefs() -> (f32, bool) {
+    let v: serde_json::Value = std::fs::read_to_string(Path::new(telemetry::SAVES_DIR).join(AUDIO_PREFS))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    (
+        v["music_volume"].as_f64().map_or(0.7, |x| x as f32).clamp(0.0, 1.0),
+        v["music_muted"].as_bool().unwrap_or(false),
+    )
+}
+
+fn save_audio_prefs(volume: f32, muted: bool) {
+    let dir = Path::new(telemetry::SAVES_DIR);
+    let _ = std::fs::create_dir_all(dir);
+    let body = json!({ "music_volume": volume, "music_muted": muted });
+    let _ = std::fs::write(dir.join(AUDIO_PREFS), format!("{body:#}\n"));
+}
+
+/// Start the score unless disabled (`NF_MUSIC=0`) or running an automated capture.
+fn start_music() -> Option<MusicPlayer> {
+    let off = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
+    if std::env::var("NF_MUSIC").is_ok_and(|v| v == "0") || off("NF_SCREENSHOT") || off("NF_AUTO_REPORT") {
+        return None;
+    }
+    let (volume, muted) = load_audio_prefs();
+    MusicPlayer::start(&assets_dir().join("music"), volume, muted)
+}
+
+fn assets_dir() -> PathBuf {
+    let local = Path::new("assets");
+    if local.join("music").exists() {
+        return local.to_path_buf();
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
 }
 
 fn data_dir() -> PathBuf {

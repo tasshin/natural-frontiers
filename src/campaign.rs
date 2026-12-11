@@ -13,6 +13,9 @@
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
 use crate::pathfind::{find_army_route, find_army_route_with_roads, find_land_path, find_sea_path, land_arc_clear, sea_arc_clear};
+use crate::summary::{
+    build_history_sample, format_duration, CampaignHistory, CampaignOutcome, MilestoneKind, PolityStats, INITIAL_HISTORY_INTERVAL_DAYS,
+};
 use crate::tech::{
     CityBuilding, PolityTechEffects, PortBuilding, ResearchFunding, Road, RoadSpeedProfile, RoadTier, SiteRef, TechId, TechState,
 };
@@ -1147,6 +1150,9 @@ pub struct Polity {
     /// Per-polity technology tree, research progress, and patronage funding.
     #[serde(default)]
     pub tech: TechState,
+    /// Lifetime campaign statistics for the end-of-campaign summary screen.
+    #[serde(default)]
+    pub stats: PolityStats,
 }
 
 impl Polity {
@@ -1429,6 +1435,15 @@ pub struct Campaign {
     /// Custom Start before the player picked a capital.
     pub awaiting_capital: bool,
     pub game_over: Option<String>,
+    /// Structured conclusion state (`Victory`, `Defeat`, `Resigned`).
+    #[serde(default)]
+    pub outcome: Option<CampaignOutcome>,
+    /// Starting epoch of the campaign (for the end-of-campaign summary header).
+    #[serde(default)]
+    pub start_era: Option<Era>,
+    /// Periodic time-series snapshots & major milestones for the AoE2-style summary screen.
+    #[serde(default)]
+    pub history: CampaignHistory,
     /// Total log entries ever pushed (the `seq` of the newest entry).
     #[serde(default)]
     log_seq: u64,
@@ -2146,6 +2161,9 @@ impl Campaign {
             lanes_dirty: true,
             awaiting_capital: false,
             game_over: None,
+            outcome: None,
+            start_era: Some(era),
+            history: CampaignHistory::default(),
             log_seq: 0,
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -2209,6 +2227,7 @@ impl Campaign {
             format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
         );
         c.refresh_vision();
+        c.sync_peak_stats();
         c
     }
 
@@ -2286,6 +2305,7 @@ impl Campaign {
         self.lanes_dirty = true;
         self.push_log(Some(0), format!("{name} founded as your capital; {} rivals rise around you.", self.polities.len() - 1));
         self.refresh_vision();
+        self.sync_peak_stats();
         Ok(())
     }
 
@@ -2318,6 +2338,7 @@ impl Campaign {
             merged: 0,
             scouts_raised: 0,
             tech: TechState::for_start_era(self.era),
+            stats: PolityStats::for_start_era(self.era, START_TREASURY),
         });
         id
     }
@@ -2506,12 +2527,42 @@ impl Campaign {
         // Pre-tech-tree saves have empty `tech.unlocked` even in later eras: seed
         // from the saved era so loaded campaigns keep their era capabilities.
         let era = self.era;
+        if self.start_era.is_none() {
+            self.start_era = Some(era);
+        }
         for p in &mut self.polities {
             if p.tech.unlocked.is_empty() && era != Era::Ancient && p.tech.progress_rp == 0.0 && p.tech.active.is_none() {
                 p.tech = TechState::for_start_era(era);
             } else if p.tech.active.is_none() {
                 p.tech.active = p.tech.next_default_tech();
             }
+            if p.stats.start_era.is_none() {
+                let derived = p.tech.derived_era();
+                p.stats.start_era = self.start_era;
+                for e in Era::ALL {
+                    if e.index() <= derived.index() && p.stats.epoch_days[e.index()].is_none() {
+                        p.stats.epoch_days[e.index()] = Some(0.0);
+                    }
+                }
+            }
+        }
+        if self.outcome.is_none() && self.game_over.is_some() {
+            let player_alive = self.polities.iter().any(|p| p.is_player && p.alive);
+            let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
+            self.outcome = Some(if !player_alive {
+                CampaignOutcome::Defeat
+            } else if !rivals_alive && self.polities.len() > 1 {
+                CampaignOutcome::Victory
+            } else {
+                CampaignOutcome::Resigned
+            });
+        }
+        if self.history.sample_interval_days < 1.0 {
+            self.history.sample_interval_days = INITIAL_HISTORY_INTERVAL_DAYS;
+        }
+        let min_next = self.sim_days as f32 + self.history.sample_interval_days;
+        if self.history.next_sample_day < self.sim_days as f32 {
+            self.history.next_sample_day = min_next;
         }
         // Older saves lack `basin_wealth` / `target_size`: seed sensible priors until
         // the next GPU snapshot computes exact gravity catchment.
@@ -2537,6 +2588,99 @@ impl Campaign {
         self.vision = vec![0.0; SNAP_CELLS];
         self.ai_intel.clear();
         self.refresh_vision();
+        self.sync_peak_stats();
+        if self.history.samples.is_empty() && !self.awaiting_capital && !self.polities.is_empty() {
+            self.record_history_sample();
+        }
+    }
+
+    /// Concluded outcome (`Victory`, `Defeat`, `Resigned`), inferring cleanly on older saves.
+    pub fn resolved_outcome(&self) -> Option<CampaignOutcome> {
+        if self.outcome.is_some() {
+            return self.outcome;
+        }
+        self.game_over.as_ref().map(|_| {
+            let player_alive = self.polities.iter().any(|p| p.is_player && p.alive);
+            let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
+            if !player_alive {
+                CampaignOutcome::Defeat
+            } else if !rivals_alive && self.polities.len() > 1 {
+                CampaignOutcome::Victory
+            } else {
+                CampaignOutcome::Resigned
+            }
+        })
+    }
+
+    /// Voluntarily conclude the active campaign to inspect the end-of-campaign summary.
+    pub fn resign(&mut self) {
+        if self.game_over.is_some() || self.awaiting_capital {
+            return;
+        }
+        let pname = self
+            .polities
+            .iter()
+            .find(|p| p.is_player)
+            .map_or_else(|| "Your realm".to_string(), |p| p.name.clone());
+        let dur = format_duration(self.sim_days);
+        self.outcome = Some(CampaignOutcome::Resigned);
+        self.game_over = Some(format!("{pname} concluded the campaign on {dur}."));
+        self.push_log(
+            self.polities.iter().position(|p| p.is_player),
+            format!("{pname} concludes the campaign ({dur})."),
+        );
+        self.record_history_sample();
+    }
+
+    /// Update per-polity peak trackers (cities, ports, land/sea mass, armies, fleets, treasury).
+    pub fn sync_peak_stats(&mut self) {
+        let n = self.polities.len();
+        let mut city_counts = vec![0u32; n];
+        let mut port_counts = vec![0u32; n];
+        let mut fleet_counts = vec![0u32; n];
+        let mut soldier_totals = vec![0.0f32; n];
+        for c in &self.cities {
+            if let Some(x) = city_counts.get_mut(c.owner) {
+                *x += 1;
+            }
+        }
+        for p in &self.ports {
+            if let Some(x) = port_counts.get_mut(p.owner) {
+                *x += 1;
+            }
+        }
+        for f in &self.fleets {
+            if let Some(x) = fleet_counts.get_mut(f.owner) {
+                *x += 1;
+            }
+        }
+        for a in &self.armies {
+            if let Some(x) = soldier_totals.get_mut(a.owner) {
+                *x += a.men_k.max(0.0);
+            }
+        }
+        for (pid, p) in self.polities.iter_mut().enumerate() {
+            if p.alive {
+                p.stats.peak_land_mass = p.stats.peak_land_mass.max(p.land_mass);
+                p.stats.peak_sea_mass = p.stats.peak_sea_mass.max(p.sea_mass);
+                p.stats.peak_cities = p.stats.peak_cities.max(city_counts[pid]);
+                p.stats.peak_ports = p.stats.peak_ports.max(port_counts[pid]);
+                p.stats.peak_fleets = p.stats.peak_fleets.max(fleet_counts[pid]);
+                p.stats.peak_soldiers_k = p.stats.peak_soldiers_k.max(soldier_totals[pid]);
+                p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
+                p.stats.peak_net_income = p.stats.peak_net_income.max(p.net_income);
+            }
+        }
+    }
+
+    /// Capture the current state into `self.history`.
+    pub fn record_history_sample(&mut self) {
+        if self.polities.is_empty() || self.awaiting_capital {
+            return;
+        }
+        self.sync_peak_stats();
+        let sample = build_history_sample(self);
+        self.history.push_sample(sample);
     }
 
     // ---- Queries ----------------------------------------------------------
@@ -2673,6 +2817,14 @@ impl Campaign {
             let nm = self.polity_name(pid).to_string();
             self.push_log(Some(pid), format!("{nm} unlocks {}! ({})", tech.label(), tech.summary()));
             if new_era.index() > old_era.index() {
+                let day = self.sim_days as f32;
+                self.polities[pid].stats.record_epoch(new_era, day);
+                self.history.push_milestone(
+                    day,
+                    pid,
+                    MilestoneKind::EpochAdvance,
+                    format!("{nm} enters the {}", new_era.label()),
+                );
                 self.push_log(Some(pid), format!("{nm} enters the {}!", new_era.label()));
             }
             if new_era.index() > highest_era.index() {
@@ -2787,6 +2939,7 @@ impl Campaign {
             c.buildings.push(b);
             c.name.clone()
         };
+        self.polities[pid].stats.upgrades_built += 1;
         let pn = self.polity_name(pid).to_string();
         self.push_log(Some(pid), format!("{pn} builds a {} in {cname}.", b.label()));
         Ok(format!("Built {} in {cname}", b.label()))
@@ -2827,6 +2980,7 @@ impl Campaign {
             pt.buildings.push(b);
             pt.name.clone()
         };
+        self.polities[pid].stats.upgrades_built += 1;
         let pn = self.polity_name(pid).to_string();
         self.push_log(Some(pid), format!("{pn} builds a {} at {pname}.", b.label()));
         Ok(format!("Built {} at {pname}", b.label()))
@@ -2931,6 +3085,7 @@ impl Campaign {
         }
         self.rebuild_road_grid(world);
         self.roads_dirty = true;
+        self.polities[pid].stats.roads_built += 1;
         let pn = self.polity_name(pid).to_string();
         let verb = if is_upgrade { "upgrades to a" } else { "lays a" };
         self.push_log(Some(pid), format!("{pn} {verb} {} linking {n1} and {n2} ({length_km:.0} km).", tier.label()));
@@ -3431,6 +3586,8 @@ impl Campaign {
         self.ensure_relations(DipState::Peace);
         self.polities[sender].treasury -= amt as f32;
         self.polities[target].treasury += amt as f32;
+        self.polities[sender].stats.subsidies_sent += amt as f32;
+        self.polities[target].stats.subsidies_received += amt as f32;
         self.adjust_goodwill(sender, target, PROACTIVE_SUBSIDY_GOODWILL);
         let cd_until = self.sim_days + PROACTIVE_SUBSIDY_COOLDOWN_DAYS;
         let allied = self.are_allied(sender, target);
@@ -3609,7 +3766,14 @@ impl Campaign {
     pub fn declare_war(&mut self, a: usize, b: usize) -> Result<String, String> {
         self.can_declare_war(a, b)?;
         self.set_relation_state(a, b, DipState::War, 0.0);
+        self.polities[a].stats.wars_declared += 1;
         let (an, bn) = (self.polity_name(a).to_string(), self.polity_name(b).to_string());
+        self.history.push_milestone(
+            self.sim_days as f32,
+            a,
+            MilestoneKind::WarDeclared,
+            format!("{an} declared war on {bn}"),
+        );
         self.push_log(Some(a), format!("{an} declares war on {bn}!"));
 
         // Defensive call to arms: b's allies join against a (unless also allied to a).
@@ -3687,7 +3851,15 @@ impl Campaign {
             return Err(why);
         }
         self.set_relation_state(proposer, target, DipState::Alliance, 0.0);
+        self.polities[proposer].stats.alliances_formed += 1;
+        self.polities[target].stats.alliances_formed += 1;
         let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
+        self.history.push_milestone(
+            self.sim_days as f32,
+            proposer,
+            MilestoneKind::AllianceFormed,
+            format!("{pn} & {tn} forged an Alliance"),
+        );
         self.push_log(Some(proposer), format!("{pn} and {tn} forge an Alliance! (Shared vision, supply & trade)"));
         // If either ally is already fighting a third party that isn't allied to the other, share the war against a hegemon.
         if let Some(h) = self.ai_hegemon() {
@@ -3763,6 +3935,8 @@ impl Campaign {
         }
         let until = self.sim_days + TRUCE_DAYS;
         self.set_relation_state(proposer, target, DipState::Peace, until);
+        self.polities[proposer].stats.peace_treaties += 1;
+        self.polities[target].stats.peace_treaties += 1;
         let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
         self.push_log(Some(proposer), format!("{pn} and {tn} sign a Peace Treaty ({TRUCE_DAYS:.0}d truce)."));
         Ok(format!("Peace signed with {tn} ({TRUCE_DAYS:.0}d truce)"))
@@ -3793,16 +3967,28 @@ impl Campaign {
         match prop.kind {
             ProposalKind::Alliance => {
                 self.set_relation_state(prop.from, prop.to, DipState::Alliance, 0.0);
+                self.polities[prop.from].stats.alliances_formed += 1;
+                self.polities[prop.to].stats.alliances_formed += 1;
+                self.history.push_milestone(
+                    self.sim_days as f32,
+                    prop.to,
+                    MilestoneKind::AllianceFormed,
+                    format!("{tnm} & {fnm} forged an Alliance"),
+                );
                 self.push_log(Some(prop.to), format!("{tnm} accepts {fnm}'s Alliance! (Shared vision, supply & trade)"));
                 Ok(format!("Allied with {fnm}"))
             }
             ProposalKind::Peace => {
                 self.set_relation_state(prop.from, prop.to, DipState::Peace, self.sim_days + TRUCE_DAYS);
+                self.polities[prop.from].stats.peace_treaties += 1;
+                self.polities[prop.to].stats.peace_treaties += 1;
                 self.push_log(Some(prop.to), format!("{tnm} and {fnm} sign Peace ({TRUCE_DAYS:.0}d truce)."));
                 Ok(format!("Peace signed with {fnm}"))
             }
             ProposalKind::Coalition(heg) => {
                 self.set_relation_state(prop.from, prop.to, DipState::Alliance, 0.0);
+                self.polities[prop.from].stats.alliances_formed += 1;
+                self.polities[prop.to].stats.alliances_formed += 1;
                 if heg != prop.from && heg != prop.to && self.polities.get(heg).is_some_and(|p| p.alive) {
                     if !self.are_at_war(prop.to, heg) {
                         self.set_relation_state(prop.to, heg, DipState::War, 0.0);
@@ -3812,6 +3998,12 @@ impl Campaign {
                     }
                 }
                 let hnm = self.polity_name(heg).to_string();
+                self.history.push_milestone(
+                    self.sim_days as f32,
+                    prop.to,
+                    MilestoneKind::CoalitionFormed,
+                    format!("{tnm} & {fnm} formed Coalition vs {hnm}"),
+                );
                 self.push_log(Some(prop.to), format!("{tnm} joins {fnm}'s Grand Coalition against {hnm}!"));
                 Ok(format!("Joined Coalition with {fnm} vs {hnm}"))
             }
@@ -3819,6 +4011,8 @@ impl Campaign {
                 self.ensure_relations(DipState::Peace);
                 self.polities[prop.to].treasury -= gold as f32;
                 self.polities[prop.from].treasury += gold as f32;
+                self.polities[prop.to].stats.subsidies_sent += gold as f32;
+                self.polities[prop.from].stats.subsidies_received += gold as f32;
                 self.adjust_goodwill(prop.from, prop.to, SUBSIDY_DEMAND_GOODWILL);
                 let loy_until = self.sim_days + SUBSIDY_LOYALTY_DAYS;
                 for (i, j) in [(prop.from, prop.to), (prop.to, prop.from)] {
@@ -5368,9 +5562,20 @@ impl Campaign {
             p.sea_mass = sea_mass[p.id] * SNAP_CELL_KKM2;
             p.manpower_avail_k = levy_avail[p.id];
             p.manpower_max_k = levy_max[p.id];
+            if p.alive {
+                p.stats.peak_land_mass = p.stats.peak_land_mass.max(p.land_mass);
+                p.stats.peak_sea_mass = p.stats.peak_sea_mass.max(p.sea_mass);
+            }
         }
         self.rebuild_vision_base(snap);
         self.refresh_vision();
+        if !self.awaiting_capital && !self.polities.is_empty() {
+            let need_day0 = self.history.samples.is_empty()
+                || (self.sim_days == 0.0 && self.history.samples.len() == 1 && self.history.samples[0].day == 0.0);
+            if need_day0 {
+                self.record_history_sample();
+            }
+        }
     }
 
     /// Route every realm's trade trunks over its sea-leg graph and price them
@@ -6164,6 +6369,7 @@ impl Campaign {
             road_trade: 0.0,
             road_transit: 0.0,
         });
+        self.polities[pid].stats.cities_founded += 1;
         self.push_log(Some(pid), format!("{} founds {name}.", self.polity_name(pid)));
         Ok(id)
     }
@@ -6259,6 +6465,7 @@ impl Campaign {
             });
         let id = self.next_id();
         self.ports.push(Port::new(id, pid, &name, (lat, lon), (wl, wo)));
+        self.polities[pid].stats.ports_built += 1;
         self.lanes_dirty = true;
         self.push_log(Some(pid), format!("{} opens the port of {name}.", self.polity_name(pid)));
         Ok(id)
@@ -7565,24 +7772,29 @@ impl Campaign {
     /// Enemy units on the scouts' heels maul them (they dissolve at 0 health);
     /// unharried scouts recover inside friendly influence.
     fn resolve_scout_contacts(&mut self, snap: &FieldSnapshot, dt: f32) {
-        let harried: Vec<bool> = self
+        let harried_by: Vec<Option<usize>> = self
             .scouts
             .iter()
             .map(|s| {
-                let by_army = !s.embarked
-                    && self.armies.iter().any(|a| {
+                if !s.embarked {
+                    if let Some(a) = self.armies.iter().find(|a| {
                         self.are_at_war(s.owner, a.owner) && !a.embarked && great_circle_km(s.lat, s.lon, a.lat, a.lon) < SCOUT_CATCH_ARMY_KM
-                    });
-                let by_fleet = s.embarked
-                    && self.fleets.iter().any(|f| self.are_at_war(s.owner, f.owner) && great_circle_km(s.lat, s.lon, f.lat, f.lon) < SCOUT_CATCH_FLEET_KM);
-                let by_scout = self
-                    .scouts
+                    }) {
+                        return Some(a.owner);
+                    }
+                } else if let Some(f) = self.fleets.iter().find(|f| {
+                    self.are_at_war(s.owner, f.owner) && great_circle_km(s.lat, s.lon, f.lat, f.lon) < SCOUT_CATCH_FLEET_KM
+                }) {
+                    return Some(f.owner);
+                }
+                self.scouts
                     .iter()
-                    .any(|o| self.are_at_war(s.owner, o.owner) && great_circle_km(s.lat, s.lon, o.lat, o.lon) < SCOUT_CATCH_SCOUT_KM);
-                by_army || by_fleet || by_scout
+                    .find(|o| self.are_at_war(s.owner, o.owner) && great_circle_km(s.lat, s.lon, o.lat, o.lon) < SCOUT_CATCH_SCOUT_KM)
+                    .map(|o| o.owner)
             })
             .collect();
-        for (s, h) in self.scouts.iter_mut().zip(harried) {
+        for (s, h_by) in self.scouts.iter_mut().zip(&harried_by) {
+            let h = h_by.is_some();
             s.harried = h;
             if h {
                 s.health -= SCOUT_INTERCEPT_DMG_PER_DAY * dt;
@@ -7594,14 +7806,25 @@ impl Campaign {
                 }
             }
         }
-        let lost: Vec<(usize, String)> = self.scouts.iter().filter(|s| s.health <= 0.0).map(|s| (s.owner, s.name.clone())).collect();
+        let lost: Vec<(usize, Option<usize>, String)> = self
+            .scouts
+            .iter()
+            .zip(harried_by)
+            .filter(|(s, _)| s.health <= 0.0)
+            .map(|(s, killer)| (s.owner, killer, s.name.clone()))
+            .collect();
         if lost.is_empty() {
             return;
         }
         self.scouts.retain(|s| s.health > 0.0);
-        for (o, name) in lost {
+        for (o, killer, name) in lost {
             if let Some(p) = self.polities.get_mut(o) {
                 p.casualties_k += SCOUT_MEN_K;
+            }
+            if let Some(k) = killer {
+                if let Some(kp) = self.polities.get_mut(k) {
+                    kp.stats.kills_k += SCOUT_MEN_K;
+                }
             }
             let txt = if self.polities.get(o).is_some_and(|p| p.is_player) {
                 format!("Your {name} were intercepted and lost!")
@@ -8307,6 +8530,14 @@ impl Campaign {
         self.update_posture_engagements(world, snapshot);
         self.update_pursuits(world, snapshot, dt);
         self.update_intel();
+        self.sync_peak_stats();
+        if self.sim_days as f32 >= self.history.next_sample_day {
+            self.record_history_sample();
+            let step = self.history.sample_interval_days.max(1.0);
+            while self.history.next_sample_day <= self.sim_days as f32 {
+                self.history.next_sample_day += step;
+            }
+        }
     }
 
     /// Advance armies marching under a `merge_into` rendezvous order: re-plot if
@@ -8813,6 +9044,8 @@ impl Campaign {
         let nf = self.fleets.len();
         let mut army_dmg = vec![0.0f32; na];
         let mut fleet_dmg = vec![0.0f32; nf];
+        let mut army_dmg_by = vec![[0.0f32; MAX_POLITIES]; na];
+        let mut fleet_dmg_by = vec![[0.0f32; MAX_POLITIES]; nf];
         let mut army_fight = vec![false; na];
         let mut fleet_fight = vec![false; nf];
         let mut pulses = Vec::new();
@@ -8868,8 +9101,16 @@ impl Campaign {
             };
             // Losses (k men / day) scale with the enemy's men, firepower tech, and supply,
             // divided by the defender's terrain, fortress/entrenchment, and home-ground bonus.
-            army_dmg[j] += 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * share_ij / def_j * dt;
-            army_dmg[i] += 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * share_ji / def_i * dt;
+            let dj = 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * share_ij / def_j * dt;
+            let di = 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * share_ji / def_i * dt;
+            army_dmg[j] += dj;
+            army_dmg[i] += di;
+            if a.owner < MAX_POLITIES {
+                army_dmg_by[j][a.owner] += dj;
+            }
+            if b.owner < MAX_POLITIES {
+                army_dmg_by[i][b.owner] += di;
+            }
             if pulse_now {
                 pulses.push(mid(a.lat, a.lon, b.lat, b.lon, false));
             }
@@ -8906,8 +9147,16 @@ impl Campaign {
             } else {
                 1.0
             };
-            fleet_dmg[j] += 0.10 * a.strength * fa * a.supply.combat_mult() * share_ij / (1.0 + 0.25 * sb) * dt;
-            fleet_dmg[i] += 0.10 * b.strength * fb * b.supply.combat_mult() * share_ji / (1.0 + 0.25 * sa) * dt;
+            let dj = 0.10 * a.strength * fa * a.supply.combat_mult() * share_ij / (1.0 + 0.25 * sb) * dt;
+            let di = 0.10 * b.strength * fb * b.supply.combat_mult() * share_ji / (1.0 + 0.25 * sa) * dt;
+            fleet_dmg[j] += dj;
+            fleet_dmg[i] += di;
+            if a.owner < MAX_POLITIES {
+                fleet_dmg_by[j][a.owner] += dj;
+            }
+            if b.owner < MAX_POLITIES {
+                fleet_dmg_by[i][b.owner] += di;
+            }
             if pulse_now {
                 pulses.push(mid(a.lat, a.lon, b.lat, b.lon, true));
             }
@@ -8945,8 +9194,16 @@ impl Campaign {
                 1.0
             };
             // A full squadron sinks ~35% of a standard 25k convoy per day.
-            army_dmg[ai] += 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * share_f * dt;
-            fleet_dmg[fi] += 0.08 * a.men_k * share_a * dt;
+            let da = 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * share_f * dt;
+            let df = 0.08 * a.men_k * share_a * dt;
+            army_dmg[ai] += da;
+            fleet_dmg[fi] += df;
+            if f.owner < MAX_POLITIES {
+                army_dmg_by[ai][f.owner] += da;
+            }
+            if a.owner < MAX_POLITIES {
+                fleet_dmg_by[fi][a.owner] += df;
+            }
             if pulse_now {
                 pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
             }
@@ -8974,6 +9231,9 @@ impl Campaign {
             let share = garrison_dps * dt / besiegers.len() as f32;
             for idx in besiegers {
                 army_dmg[idx] += share;
+                if c.owner < MAX_POLITIES {
+                    army_dmg_by[idx][c.owner] += share;
+                }
                 army_fight[idx] = true;
             }
         }
@@ -8993,40 +9253,51 @@ impl Campaign {
             let dmg = 0.50 * gmult * dt / targets.len() as f32;
             for idx in targets {
                 fleet_dmg[idx] += dmg;
+                if p.owner < MAX_POLITIES {
+                    fleet_dmg_by[idx][p.owner] += dmg;
+                }
                 fleet_fight[idx] = true;
             }
         }
 
         let mut dead = vec![0.0f32; self.polities.len()];
+        let mut kills = vec![0.0f32; self.polities.len()];
+        let np = self.polities.len().min(MAX_POLITIES);
         for (i, a) in self.armies.iter_mut().enumerate() {
             a.in_combat = army_fight[i];
             let lost = army_dmg[i].min(a.men_k.max(0.0));
             a.men_k -= army_dmg[i];
+            let dissolve_lost = if a.men_k <= ARMY_DISSOLVE_K { a.men_k.max(0.0) } else { 0.0 };
+            let total_lost = lost + dissolve_lost;
             if let Some(d) = dead.get_mut(a.owner) {
-                *d += lost;
+                *d += total_lost;
+            }
+            if army_dmg[i] > 1e-6 && total_lost > 0.0 {
+                let inv = total_lost / army_dmg[i];
+                for att in 0..np {
+                    kills[att] += army_dmg_by[i][att] * inv;
+                }
             }
         }
         for (i, f) in self.fleets.iter_mut().enumerate() {
             f.in_combat = fleet_fight[i];
             let lost = fleet_dmg[i].min(f.strength.max(0.0));
             f.strength -= fleet_dmg[i];
+            let sink_lost = if f.strength <= 1.0 { f.strength.max(0.0) } else { 0.0 };
+            let total_crew_lost = FLEET_CREW_K * (lost + sink_lost) / 100.0;
             if let Some(d) = dead.get_mut(f.owner) {
-                *d += FLEET_CREW_K * lost / 100.0;
+                *d += total_crew_lost;
+            }
+            if fleet_dmg[i] > 1e-6 && total_crew_lost > 0.0 {
+                let inv = total_crew_lost / fleet_dmg[i];
+                for att in 0..np {
+                    kills[att] += fleet_dmg_by[i][att] * inv;
+                }
             }
         }
-        // Survivors of a dissolving army or a sinking squadron are lost too.
-        for a in self.armies.iter().filter(|a| a.men_k <= ARMY_DISSOLVE_K) {
-            if let Some(d) = dead.get_mut(a.owner) {
-                *d += a.men_k.max(0.0);
-            }
-        }
-        for f in self.fleets.iter().filter(|f| f.strength <= 1.0) {
-            if let Some(d) = dead.get_mut(f.owner) {
-                *d += f.crew_k();
-            }
-        }
-        for (p, d) in self.polities.iter_mut().zip(dead) {
+        for ((p, d), k) in self.polities.iter_mut().zip(dead).zip(kills) {
             p.casualties_k += d;
+            p.stats.kills_k += k;
         }
         self.pulses.extend(pulses);
 
@@ -9042,6 +9313,9 @@ impl Campaign {
         self.armies.retain(|a| a.men_k > ARMY_DISSOLVE_K);
         self.fleets.retain(|f| f.strength > 1.0);
         for (o, n, at_sea) in dead_armies {
+            if let Some(p) = self.polities.get_mut(o) {
+                p.stats.armies_lost += 1;
+            }
             let pn = self.polity_name(o).to_string();
             let txt = if at_sea {
                 format!("{pn}'s {n} is sunk at sea with all hands!")
@@ -9051,6 +9325,9 @@ impl Campaign {
             self.push_log(Some(o), txt);
         }
         for (o, n) in dead_fleets {
+            if let Some(p) = self.polities.get_mut(o) {
+                p.stats.fleets_lost += 1;
+            }
             let pn = self.polity_name(o).to_string();
             self.push_log(Some(o), format!("{pn}'s {n} goes down."));
         }
@@ -9135,8 +9412,16 @@ impl Campaign {
                 }
                 let name = self.cities[i].name.clone();
                 let (on, an) = (self.polity_name(old).to_string(), self.polity_name(att).to_string());
+                self.polities[att].stats.cities_captured += 1;
+                self.polities[old].stats.cities_lost += 1;
                 self.push_log(Some(att), format!("{an} captures {name} from {on}!"));
                 if was_capital {
+                    self.history.push_milestone(
+                        self.sim_days as f32,
+                        att,
+                        MilestoneKind::CapitalFall,
+                        format!("{an} seized {on}'s capital {name}"),
+                    );
                     let next = self
                         .cities
                         .iter()
@@ -9161,12 +9446,15 @@ impl Campaign {
                     p.buildings.retain(|&b| b != PortBuilding::HarbourFort);
                 }
                 self.lanes_dirty = true;
+                self.polities[att].stats.ports_captured += 1;
+                self.polities[old].stats.ports_lost += 1;
                 let name = self.ports[i].name.clone();
                 let (on, an) = (self.polity_name(old).to_string(), self.polity_name(att).to_string());
                 self.push_log(Some(att), format!("{an} seizes the port of {name} from {on}!"));
             }
         }
         // Eliminations.
+        let mut just_ended = false;
         for pid in 0..self.polities.len() {
             if !self.polities[pid].alive {
                 continue;
@@ -9174,21 +9462,35 @@ impl Campaign {
             let has = self.cities.iter().any(|c| c.owner == pid) || self.ports.iter().any(|p| p.owner == pid);
             if !has {
                 self.polities[pid].alive = false;
+                self.polities[pid].stats.eliminated_day = Some(self.sim_days as f32);
                 self.armies.retain(|a| a.owner != pid);
                 self.fleets.retain(|f| f.owner != pid);
                 self.scouts.retain(|s| s.owner != pid);
                 let n = self.polities[pid].name.clone();
+                self.history.push_milestone(
+                    self.sim_days as f32,
+                    pid,
+                    MilestoneKind::Elimination,
+                    format!("{n} has fallen"),
+                );
                 self.push_log(Some(pid), format!("{n} has fallen."));
                 if self.polities[pid].is_player {
-                    self.game_over = Some(format!("{n} has fallen. Start a new campaign from the Theater menu."));
+                    self.outcome = Some(CampaignOutcome::Defeat);
+                    self.game_over = Some(format!("{n} has fallen."));
+                    just_ended = true;
                 }
             }
         }
         if self.game_over.is_none() {
             let rivals_alive = self.polities.iter().any(|p| !p.is_player && p.alive);
             if !rivals_alive && self.polities.len() > 1 {
+                self.outcome = Some(CampaignOutcome::Victory);
                 self.game_over = Some("Every rival has fallen: your realm stands alone. Victory!".into());
+                just_ended = true;
             }
+        }
+        if just_ended {
+            self.record_history_sample();
         }
     }
 
@@ -9232,6 +9534,14 @@ impl Campaign {
             p.upkeep = upkeep;
             p.net_income = p.harvest_income + p.trade_income + market_tax - upkeep;
             p.treasury += p.net_income * dt;
+            let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
+            p.stats.total_harvest_gold += p.harvest_income.max(0.0) * dt;
+            p.stats.total_sea_trade_gold += sea_trade * dt;
+            p.stats.total_land_trade_gold += p.overland_trade_income.max(0.0) * dt;
+            p.stats.total_market_gold += market_tax.max(0.0) * dt;
+            p.stats.total_upkeep_gold += upkeep.max(0.0) * dt;
+            p.stats.peak_net_income = p.stats.peak_net_income.max(p.net_income);
+            p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
         }
         for c in &mut self.cities {
             if c.siege > 0.0 {
@@ -9432,6 +9742,8 @@ impl Campaign {
                             if b_can_pay && b_wants_pact && self.rand() < 0.60 {
                                 self.polities[b].treasury -= gold as f32;
                                 self.polities[a].treasury += gold as f32;
+                                self.polities[b].stats.subsidies_sent += gold as f32;
+                                self.polities[a].stats.subsidies_received += gold as f32;
                                 self.adjust_goodwill(a, b, SUBSIDY_DEMAND_GOODWILL);
                                 let loy_until = self.sim_days + SUBSIDY_LOYALTY_DAYS;
                                 for (i, j) in [(a, b), (b, a)] {

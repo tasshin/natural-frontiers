@@ -14,5 +14,6 @@ pub mod continuum;
 pub mod continuum_globe;
 pub mod gpu_sim;
 pub mod pathfind;
+pub mod summary;
 pub mod tech;
 pub mod telemetry;

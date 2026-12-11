@@ -4,6 +4,8 @@
 //! fluid with a few PDE substeps, read the fields back at ~4 Hz for supply /
 //! lanes / economy, and paint the globe plus 2D unit markers with egui.
 
+mod summary_ui;
+
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::glow;
 use glam::Vec3;
@@ -298,6 +300,7 @@ enum MenuSection {
     Theater,
     Era,
     Load,
+    Conclude,
 }
 
 struct HudState {
@@ -314,6 +317,7 @@ struct HudState {
     camera_target: Option<(f32, f32)>,
     menu_section: Option<MenuSection>,
     cached_saves: Vec<PathBuf>,
+    summary: summary_ui::SummaryUiState,
 }
 
 impl Default for HudState {
@@ -332,6 +336,7 @@ impl Default for HudState {
             camera_target: None,
             menu_section: None,
             cached_saves: Vec::new(),
+            summary: summary_ui::SummaryUiState::default(),
         }
     }
 }
@@ -803,6 +808,21 @@ impl App {
                     app.set_toast(format!("Load failed: {e}"), false);
                 }
             }
+            if let Ok(tab_arg) = std::env::var("NF_DEMO_SUMMARY") {
+                if app.campaign.game_over.is_none() && !app.campaign.awaiting_capital {
+                    app.campaign.resign();
+                }
+                app.hud.summary.open = true;
+                app.hud.summary.auto_opened_for_game_over = true;
+                app.hud.summary.tab = match tab_arg.trim().to_ascii_lowercase().as_str() {
+                    "timeline" => summary_ui::SummaryTab::Timeline,
+                    "military" => summary_ui::SummaryTab::Military,
+                    "economy" => summary_ui::SummaryTab::Economy,
+                    "tech" | "technology" => summary_ui::SummaryTab::Technology,
+                    "chronicle" => summary_ui::SummaryTab::Chronicle,
+                    _ => summary_ui::SummaryTab::Overview,
+                };
+            }
             app.prev_paused = app.paused;
             app.prev_speed = app.speed;
             app
@@ -937,6 +957,7 @@ impl App {
         self.prev_speed = self.speed;
         self.selection = Selection::parse(&state.selection);
         self.tool = Tool::Command;
+        self.hud.summary.reset_for_campaign(&self.theater);
         let seeded = snap.is_some();
         self.snapshot = snap.clone().unwrap_or_default();
         self.pending_seed = snap;
@@ -1133,6 +1154,7 @@ impl App {
         self.campaign = Campaign::new(&self.world, self.era, theater);
         self.selection = Selection::None;
         self.tool = Tool::Command;
+        self.hud.summary.reset_for_campaign(theater);
         self.needs_warmup = true;
         self.ribbons_dirty = true;
         let me = self.player();
@@ -1570,7 +1592,9 @@ impl App {
             }
         }
         if deselect {
-            if self.hud.tech_open {
+            if self.hud.summary.open {
+                self.hud.summary.open = false;
+            } else if self.hud.tech_open {
                 self.hud.tech_open = false;
             } else if self.hud.ledger_open {
                 self.hud.ledger_open = false;
@@ -2477,6 +2501,7 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         let mut do_save = false;
         let mut do_report = false;
+        let mut do_resign = false;
         let mut load_path: Option<PathBuf> = None;
         let mut start_theater: Option<&'static str> = None;
         let mut next_era: Option<Era> = None;
@@ -2789,6 +2814,29 @@ impl App {
                             }
                         }
                     }
+                    if self.campaign.game_over.is_some() {
+                        let active = self.hud.summary.open;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Campaign Summary")
+                                        .small()
+                                        .strong()
+                                        .color(if active { Color32::from_rgb(16, 18, 24) } else { TEXT_HEAD }),
+                                )
+                                .fill(if active {
+                                    BRASS
+                                } else {
+                                    Color32::from_rgba_unmultiplied(150, 122, 62, 165)
+                                })
+                                .stroke(Stroke::new(1.1, BRASS)),
+                            )
+                            .on_hover_text("Open the Age-of-Empires-style campaign summary & timeline")
+                            .clicked()
+                        {
+                            self.hud.summary.open = !self.hud.summary.open;
+                        }
+                    }
 
                     // Right: Clock, Speed, Ledger, and Campaign Menu.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2834,6 +2882,42 @@ impl App {
                             if ui.button("Restart Campaign").clicked() {
                                 start_theater = Some(THEATERS.iter().copied().find(|t| *t == self.theater).unwrap_or(THEATERS[0]));
                                 ui.close_menu();
+                            }
+                            if self.campaign.game_over.is_some() {
+                                if ui.button(RichText::new("View Campaign Summary").strong().color(BRASS)).clicked() {
+                                    self.hud.summary.open = true;
+                                    ui.close_menu();
+                                }
+                            } else if !self.campaign.awaiting_capital {
+                                let conclude_open = self.hud.menu_section == Some(MenuSection::Conclude);
+                                let conclude_lbl = format!(
+                                    "{} Conclude Campaign (Summary)",
+                                    if conclude_open { "v" } else { ">" }
+                                );
+                                if ui.button(RichText::new(conclude_lbl).color(WARN)).clicked() {
+                                    self.hud.menu_section = if conclude_open { None } else { Some(MenuSection::Conclude) };
+                                }
+                                if self.hud.menu_section == Some(MenuSection::Conclude) {
+                                    ui.indent("menu_conclude_confirm", |ui| {
+                                        ui.label(
+                                            RichText::new("End this campaign now and open the final summary & timeline?")
+                                                .small()
+                                                .color(TEXT_DIM),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(RichText::new("Conclude & View Summary").small().strong().color(WARN))
+                                                .clicked()
+                                            {
+                                                do_resign = true;
+                                                ui.close_menu();
+                                            }
+                                            if ui.button(RichText::new("Cancel").small()).clicked() {
+                                                self.hud.menu_section = None;
+                                            }
+                                        });
+                                    });
+                                }
                             }
                             ui.separator();
                             if ui.button("Save Game").on_hover_text("Save campaign + fluid to saves/").clicked() {
@@ -3031,6 +3115,15 @@ impl App {
         }
         if do_save {
             self.save_now();
+        }
+        if do_resign {
+            self.campaign.resign();
+            self.paused = true;
+            self.hud.summary.open = true;
+            self.hud.summary.auto_opened_for_game_over = true;
+            self.hud.ledger_open = false;
+            self.hud.tech_open = false;
+            self.log_event("campaign_resigned", json!({ "day": self.campaign.sim_days }));
         }
         if do_report {
             self.request_report(ctx);
@@ -4363,27 +4456,26 @@ impl App {
                     });
                 });
         }
-        if let Some(msg) = self.campaign.game_over.clone() {
-            let mut restart = false;
-            egui::Area::new(egui::Id::new("game_over_banner"))
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    card_frame(CARD_BG, BRASS, egui::Margin::same(20.0)).show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("CAMPAIGN CONCLUDED").strong().size(13.0).color(BRASS));
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(msg).size(16.0).strong().color(TEXT_HEAD));
-                            ui.add_space(10.0);
-                            if ui.button(RichText::new("Start New Campaign").strong()).clicked() {
-                                restart = true;
-                            }
-                        });
-                    });
-                });
-            if restart {
-                let t = THEATERS.iter().copied().find(|t| *t == self.theater).unwrap_or(THEATERS[0]);
-                self.start_campaign(t);
+        if self.campaign.game_over.is_some() {
+            if !self.hud.summary.auto_opened_for_game_over {
+                self.hud.summary.auto_opened_for_game_over = true;
+                self.hud.summary.open = true;
+                self.hud.ledger_open = false;
+                self.hud.tech_open = false;
+                self.paused = true;
+            }
+            if let Some(act) = summary_ui::show_campaign_summary(ctx, &self.campaign, &self.theater, &mut self.hud.summary) {
+                match act {
+                    summary_ui::SummaryAction::ReturnToMap => {
+                        self.hud.summary.open = false;
+                    }
+                    summary_ui::SummaryAction::SaveArchive => {
+                        self.save_now();
+                    }
+                    summary_ui::SummaryAction::StartNewCampaign(t) => {
+                        self.start_campaign(t);
+                    }
+                }
             }
         }
     }
@@ -6919,13 +7011,15 @@ impl eframe::App for App {
         self.step_camera_focus(real_dt);
         self.top_bar(ctx);
         self.central(ctx);
-        self.outliner_panel(ctx);
-        self.inspector_card(ctx);
-        self.command_dock(ctx);
-        self.event_ticker(ctx);
-        self.map_layers_bar(ctx);
-        self.ledger_window(ctx);
-        self.tech_window(ctx);
+        if !self.hud.summary.open {
+            self.outliner_panel(ctx);
+            self.inspector_card(ctx);
+            self.command_dock(ctx);
+            self.event_ticker(ctx);
+            self.map_layers_bar(ctx);
+            self.ledger_window(ctx);
+            self.tech_window(ctx);
+        }
         self.campaign_banners(ctx);
         self.debug_panel(ctx);
         if let Some((after, false)) = self.auto_report {

@@ -57,6 +57,15 @@ impl Era {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Era::Ancient => "Ancient",
+            Era::Napoleonic => "Napoleonic",
+            Era::Rail => "Rail",
+            Era::Modern => "Modern",
+        }
+    }
+
     pub fn params(self) -> EraParams {
         EraParams::for_era(self)
     }

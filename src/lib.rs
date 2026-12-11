@@ -6,11 +6,13 @@
 //! * [`gpu_sim`]: the OpenGL fragment-shader influence PDE (land + sea, 8 polities).
 //! * [`continuum_globe`]: the displaced-relief globe renderer, overlays and ribbons.
 //! * [`pathfind`]: continuous land / sea / amphibious A* routing on the raster.
+//! * [`alerts`]: player-facing danger alerts (invasions, sieges, losses, wars) and the threat board.
 //! * [`campaign`]: cities, ports, shipping lanes, armies, fleets, economy and AI.
 //! * [`music`]: the adaptive orchestral score (mood director + crossfading playback).
 //! * [`settings`]: persistent user settings (font sizes, UI scale, audio, map/HUD defaults).
 //! * [`telemetry`]: session logs (`runs/`), save / load (`saves/`) and bug-report bundles.
 
+pub mod alerts;
 pub mod campaign;
 pub mod continuum;
 pub mod continuum_globe;

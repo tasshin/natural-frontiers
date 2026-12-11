@@ -9,6 +9,7 @@ mod summary_ui;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::glow;
 use glam::Vec3;
+use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, Threat, ThreatKind};
 use natural_frontiers::campaign::{
     destination, fmt_men, scenarios, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
     ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST,
@@ -365,6 +366,13 @@ struct HudState {
     settings_open: bool,
     cached_saves: Vec<PathBuf>,
     summary: summary_ui::SummaryUiState,
+    /// Newest campaign alert `seq` already ingested by the HUD.
+    alert_cursor: u64,
+    /// Live alert toasts `(alert, age_secs)`, newest last (age freezes while paused).
+    alert_toasts: Vec<(Alert, f32)>,
+    /// Live threats to the player's sites (refreshed each frame).
+    threats: Vec<Threat>,
+    threats_collapsed: bool,
 }
 
 impl Default for HudState {
@@ -386,6 +394,10 @@ impl Default for HudState {
             settings_open: false,
             cached_saves: Vec::new(),
             summary: summary_ui::SummaryUiState::default(),
+            alert_cursor: 0,
+            alert_toasts: Vec::new(),
+            threats: Vec::new(),
+            threats_collapsed: false,
         }
     }
 }
@@ -457,6 +469,20 @@ struct App {
     /// Last applied typography / UI scale so theme updates fire only when changed.
     applied_ui_font_scale: f32,
     applied_ui_scale: f32,
+}
+
+/// Most alert toasts shown at once in the war room.
+const MAX_ALERT_TOASTS: usize = 4;
+/// Most threat-board rows listed before "+N more".
+const MAX_THREAT_ROWS: usize = 6;
+
+/// How long an alert toast stays up (real seconds).
+fn alert_toast_secs(level: AlertLevel) -> f32 {
+    match level {
+        AlertLevel::Critical => 24.0,
+        AlertLevel::Warning => 14.0,
+        AlertLevel::Info => 8.0,
+    }
 }
 
 fn c32(c: [f32; 3], a: f32) -> Color32 {
@@ -4131,6 +4157,243 @@ impl App {
         }
     }
 
+    // ---- Danger alerts ------------------------------------------------------
+
+    /// Tail new campaign alerts into HUD toasts, auto-pausing on emergencies,
+    /// and refresh the live threat board.
+    fn ingest_alerts(&mut self, real_dt: f32) {
+        let seq = self.campaign.alert_seq();
+        if seq < self.hud.alert_cursor {
+            // New / loaded campaign: the feed restarted.
+            self.hud.alert_cursor = 0;
+            self.hud.alert_toasts.clear();
+        }
+        if seq > self.hud.alert_cursor {
+            let cursor = self.hud.alert_cursor;
+            let fresh: Vec<Alert> = self.campaign.alerts.iter().filter(|a| a.seq > cursor).cloned().collect();
+            self.hud.alert_cursor = seq;
+            let mut pause_for: Option<Alert> = None;
+            for a in fresh {
+                let wants_pause = (a.kind.is_emergency() && self.settings.pause_on_siege)
+                    || (a.kind.is_invasion() && self.settings.pause_on_invasion);
+                if wants_pause && pause_for.as_ref().map_or(true, |p| a.level() > p.level()) {
+                    pause_for = Some(a.clone());
+                }
+                self.hud.alert_toasts.push((a, 0.0));
+            }
+            let excess = self.hud.alert_toasts.len().saturating_sub(MAX_ALERT_TOASTS);
+            self.hud.alert_toasts.drain(0..excess);
+            if let Some(a) = pause_for {
+                if !self.paused && self.campaign.game_over.is_none() {
+                    self.paused = true;
+                    self.log_event(
+                        "alert_autopause",
+                        json!({ "day": self.campaign.sim_days, "kind": format!("{:?}", a.kind), "text": a.text }),
+                    );
+                }
+            }
+        }
+        // Age toasts only while time runs, so a pause gives time to read them.
+        if !self.paused {
+            for (_, age) in &mut self.hud.alert_toasts {
+                *age += real_dt;
+            }
+        }
+        self.hud.alert_toasts.retain(|(a, age)| *age < alert_toast_secs(a.level()));
+        self.hud.threats = self.campaign.player_threats(&self.snapshot);
+    }
+
+    fn alert_selection(site: Option<AlertSite>) -> Option<Selection> {
+        match site? {
+            AlertSite::City(id) => Some(Selection::City(id)),
+            AlertSite::Port(id) => Some(Selection::Port(id)),
+            AlertSite::Army(id) => Some(Selection::Army(id)),
+        }
+    }
+
+    /// Top-left war room: live threat board + recent danger toasts. Click to jump.
+    fn war_room(&mut self, ctx: &egui::Context) {
+        if self.debug || self.campaign.awaiting_capital {
+            return;
+        }
+        let show_board = self.settings.show_threat_board && !self.hud.threats.is_empty();
+        if !show_board && self.hud.alert_toasts.is_empty() {
+            return;
+        }
+        let ui_s = self.settings.ui_font_scale;
+        let top_off = (42.0 * (1.0 + (ui_s - 1.0) * 0.55)).max(38.0) + 10.0;
+        let w = (300.0 * (1.0 + (ui_s - 1.0) * 0.5)).clamp(280.0, 440.0);
+        let pulse = 0.5 + 0.5 * (self.start.elapsed().as_secs_f32() * 5.0).sin();
+        let mut jump: Option<(f32, f32, Option<Selection>)> = None;
+        let mut dismiss: Option<u64> = None;
+        let mut toggle_collapse = false;
+        let c = &self.campaign;
+        let realm_col = |p: usize| c.polities.get(p).map_or(TEXT_DIM, |p| c32(lighten(p.color, 0.45), 1.0));
+        egui::Area::new(egui::Id::new("war_room"))
+            .anchor(Align2::LEFT_TOP, [14.0, top_off])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(w);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if show_board {
+                    let threats = &self.hud.threats;
+                    let sieges = threats.iter().filter(|t| matches!(t.kind, ThreatKind::Siege { .. })).count();
+                    let edge = if sieges > 0 {
+                        Color32::from_rgba_unmultiplied(245, 112, 98, (140.0 + 115.0 * pulse) as u8)
+                    } else {
+                        WARN
+                    };
+                    card_frame(CARD_BG, edge, egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.horizontal(|ui| {
+                            let head = match (sieges, threats.len() - sieges) {
+                                (0, n) => format!("⚠ {n} SITE{} THREATENED", if n == 1 { "" } else { "S" }),
+                                (s, 0) => format!("⚠ {s} UNDER SIEGE"),
+                                (s, n) => format!("⚠ {s} UNDER SIEGE · {n} THREATENED"),
+                            };
+                            ui.label(RichText::new(head).small().strong().color(if sieges > 0 { BAD } else { WARN }));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let lbl = if self.hud.threats_collapsed { "▸" } else { "▾" };
+                                if ui.small_button(lbl).on_hover_text("Collapse / expand threat board").clicked() {
+                                    toggle_collapse = true;
+                                }
+                            });
+                        });
+                        if self.hud.threats_collapsed {
+                            return;
+                        }
+                        for t in threats.iter().take(MAX_THREAT_ROWS) {
+                            let (tag, tag_col) = match t.kind {
+                                ThreatKind::Siege { .. } => ("SIEGE", BAD),
+                                ThreatKind::Approach { .. } => ("MARCH", WARN),
+                            };
+                            let name = if t.is_capital { format!("★ {}", t.name) } else { t.name.clone() };
+                            let enemy = c.polity_name(t.enemy);
+                            let force = if t.armies > 1 {
+                                format!("{}×, {:.0}k", t.armies, t.men_k)
+                            } else {
+                                format!("{:.0}k", t.men_k)
+                            };
+                            let detail = match t.kind {
+                                ThreatKind::Siege { progress, eta_days } => match eta_days {
+                                    Some(e) => format!("{:.0}% · falls in ~{e:.1}d", progress * 100.0),
+                                    None => format!("{:.0}% · stalled", progress * 100.0),
+                                },
+                                ThreatKind::Approach { dist_km, eta_days } => match eta_days {
+                                    Some(e) => format!("{dist_km:.0} km · ~{e:.0}d out"),
+                                    None => format!("{dist_km:.0} km"),
+                                },
+                            };
+                            let resp = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(RichText::new(tag).small().strong().color(tag_col));
+                                    ui.label(RichText::new(name).small().strong().color(TEXT_HEAD));
+                                    ui.label(RichText::new(format!("{enemy} {force}")).small().color(realm_col(t.enemy)));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(detail).small().monospace().color(TEXT_BODY));
+                                    });
+                                })
+                                .response;
+                            if let ThreatKind::Siege { progress, .. } = t.kind {
+                                ui.add(
+                                    egui::ProgressBar::new(progress)
+                                        .desired_height(4.0)
+                                        .fill(Color32::from_rgb(200, 70, 60)),
+                                );
+                            }
+                            let resp = resp.interact(egui::Sense::click()).on_hover_text("Click to jump to this site");
+                            if resp.clicked() {
+                                let sel = Self::alert_selection(Some(t.site));
+                                jump = Some((t.lat, t.lon, sel));
+                            }
+                        }
+                        if threats.len() > MAX_THREAT_ROWS {
+                            ui.label(
+                                RichText::new(format!("+{} more", threats.len() - MAX_THREAT_ROWS)).small().color(TEXT_DIM),
+                            );
+                        }
+                    });
+                }
+                // Recent alert toasts, newest first.
+                for (a, age) in self.hud.alert_toasts.iter().rev() {
+                    let age = *age;
+                    let life = alert_toast_secs(a.level());
+                    let fade = ((life - age) / 1.0).clamp(0.0, 1.0);
+                    let col = match a.level() {
+                        AlertLevel::Critical => BAD,
+                        AlertLevel::Warning => WARN,
+                        AlertLevel::Info => GOOD,
+                    };
+                    let fresh = age < 2.5 && a.level() == AlertLevel::Critical;
+                    let edge_a = if fresh { 120.0 + 135.0 * pulse } else { 150.0 } * fade;
+                    let edge = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), edge_a as u8);
+                    let bg = Color32::from_rgba_unmultiplied(13, 18, 27, (226.0 * fade) as u8);
+                    card_frame(bg, edge, egui::Margin::symmetric(10.0, 5.0)).show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.multiply_opacity(fade);
+                        let resp = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(a.kind.tag()).small().strong().color(col));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("d{:.0}  {}", a.day, a.text)).small().color(TEXT_BODY),
+                                    )
+                                    .wrap(),
+                                );
+                            })
+                            .response;
+                        let resp = resp.interact(egui::Sense::click());
+                        let resp = if a.at.is_some() { resp.on_hover_text("Click to jump · right-click to dismiss") } else { resp };
+                        if resp.clicked() {
+                            if let Some((la, lo)) = a.at {
+                                jump = Some((la, lo, Self::alert_selection(a.site)));
+                            }
+                            dismiss = Some(a.seq);
+                        } else if resp.secondary_clicked() {
+                            dismiss = Some(a.seq);
+                        }
+                    });
+                }
+            });
+        if toggle_collapse {
+            self.hud.threats_collapsed = !self.hud.threats_collapsed;
+        }
+        if let Some(seq) = dismiss {
+            self.hud.alert_toasts.retain(|(a, _)| a.seq != seq);
+        }
+        if let Some((la, lo, sel)) = jump {
+            self.focus_on(la, lo);
+            if let Some(s) = sel {
+                // Lost sites are still selectable (they show the new owner).
+                self.selection = s;
+                self.ribbons_dirty = true;
+            }
+        }
+    }
+
+    /// Pulsing rings on the globe around the player's threatened sites.
+    fn paint_threat_rings(&self, painter: &egui::Painter, rect: Rect) {
+        if self.hud.threats.is_empty() || self.campaign.awaiting_capital {
+            return;
+        }
+        let t = self.start.elapsed().as_secs_f32();
+        for th in &self.hud.threats {
+            let Some(p) = self.screen(th.lat, th.lon, rect) else { continue };
+            let (col, speed) = match th.kind {
+                ThreatKind::Siege { .. } => (BAD, 1.6),
+                ThreatKind::Approach { .. } => (WARN, 0.9),
+            };
+            for k in 0..2 {
+                let phase = (t * speed + k as f32 * 0.5).fract();
+                let r = 10.0 + 26.0 * phase;
+                let a = ((1.0 - phase) * 220.0) as u8;
+                painter.circle_stroke(p, r, Stroke::new(2.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a)));
+            }
+        }
+    }
+
     /// Bottom-right compact Chronicle Ticker (last 4 events above Map Layers).
     fn event_ticker(&mut self, ctx: &egui::Context) {
         if self.debug || !self.hud.ticker_open || self.campaign.log.is_empty() {
@@ -4532,9 +4795,28 @@ impl App {
                                     changed |= ui.checkbox(&mut draft.show_outliner, "Forces Outliner [O]").changed();
                                     ui.end_row();
                                     changed |= ui.checkbox(&mut draft.show_event_ticker, "Event Log Ticker").changed();
-                                    ui.label("");
+                                    changed |= ui.checkbox(&mut draft.show_threat_board, "Threat Board").changed();
                                     ui.end_row();
                                 });
+                        });
+
+                        // ---- 4. Alerts ----
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("DANGER ALERTS").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        card_frame(
+                            Color32::from_rgba_unmultiplied(15, 20, 30, 220),
+                            EDGE_DIM,
+                            egui::Margin::same(10.0),
+                        )
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(200.0));
+                            changed |= ui
+                                .checkbox(&mut draft.pause_on_siege, "Pause when a siege begins, a city falls, or war is declared on you")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut draft.pause_on_invasion, "Pause when an enemy army marches on your cities")
+                                .changed();
                         });
                     });
 
@@ -7308,6 +7590,8 @@ impl App {
             painter.galley(r.min + egui::vec2(11.0, 5.0), galley, Color32::WHITE);
         }
 
+        self.paint_threat_rings(painter, rect);
+
         // Hover tooltip.
         let (Some(pos), Some((lat, lon))) = (hover_pos, self.hover) else { return };
         let w = &self.world;
@@ -8638,6 +8922,9 @@ impl eframe::App for App {
             self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
         }
         self.step_camera_focus(real_dt);
+        if self.screen == Screen::Playing {
+            self.ingest_alerts(real_dt);
+        }
 
         self.update_music(real_dt);
         if self.screen == Screen::Start {
@@ -8688,6 +8975,7 @@ impl eframe::App for App {
             self.inspector_card(ctx);
             self.command_dock(ctx);
             self.event_ticker(ctx);
+            self.war_room(ctx);
             self.map_layers_bar(ctx);
             self.ledger_window(ctx);
             self.tech_window(ctx);

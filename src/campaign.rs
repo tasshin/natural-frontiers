@@ -10,6 +10,7 @@
 //! 3. [`Campaign::tick`] advances movement, supply, combat, capture, treasury
 //!    and the regional AI by `sim_days`.
 
+use crate::alerts::{Alert, AlertKind, AlertSite, AlertWatch};
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldCell, FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
 use crate::pathfind::{find_army_route, find_army_route_with_roads, find_land_path, find_sea_path, land_arc_clear, sea_arc_clear};
@@ -728,6 +729,16 @@ impl City {
         }
     }
 
+    /// Siege-days needed to capture this city (walls multiply [`CAPTURE_DAYS`]).
+    pub fn capture_days(&self) -> f32 {
+        CAPTURE_DAYS
+            * match self.fort_level() {
+                2 => 3.2,
+                1 => 2.0,
+                _ => 1.0,
+            }
+    }
+
     /// 0 = unfortified, 1 = Fortress, 2 = Bastion Citadel.
     pub fn fort_level(&self) -> u8 {
         if self.has_building(CityBuilding::Bastion) {
@@ -825,6 +836,11 @@ impl Port {
 
     pub fn has_building(&self, b: PortBuilding) -> bool {
         self.buildings.contains(&b)
+    }
+
+    /// Siege-days needed to capture this port (a Harbour Fort multiplies [`CAPTURE_DAYS`]).
+    pub fn capture_days(&self) -> f32 {
+        CAPTURE_DAYS * if self.has_building(PortBuilding::HarbourFort) { 2.2 } else { 1.0 }
     }
 
     pub fn building_upkeep(&self) -> f32 {
@@ -1590,6 +1606,12 @@ pub struct Campaign {
     /// Total log entries ever pushed (the `seq` of the newest entry).
     #[serde(default)]
     log_seq: u64,
+    /// Rolling feed of player-facing danger alerts (see [`crate::alerts`]).
+    #[serde(skip)]
+    pub alerts: Vec<Alert>,
+    /// Edge-detection state behind [`Campaign::alerts`].
+    #[serde(skip)]
+    pub(crate) alert_watch: AlertWatch,
     next_id: u32,
     rng: u64,
     /// Derived from the world raster: rebuilt by [`Campaign::restore_after_load`].
@@ -2471,6 +2493,8 @@ impl Campaign {
             start_era: Some(era),
             history: CampaignHistory::default(),
             log_seq: 0,
+            alerts: Vec::new(),
+            alert_watch: AlertWatch::default(),
             next_id: 1,
             rng: 0x9E37_79B9_7F4A_7C15,
             snap_cells: build_snap_cells(world),
@@ -4439,6 +4463,9 @@ impl Campaign {
             format!("{an} declared war on {bn}"),
         );
         self.push_log(Some(a), format!("{an} declares war on {bn}!"));
+        if self.live_player() == Some(a) {
+            self.note_player_war(b);
+        }
 
         // Defensive call to arms: b's allies join against a (unless also allied to a).
         let b_allies = self.allies_of(b);
@@ -4751,7 +4778,7 @@ impl Campaign {
     // ---- Military fog of war ------------------------------------------------
 
     /// The living player realm, if any.
-    fn live_player(&self) -> Option<usize> {
+    pub fn live_player(&self) -> Option<usize> {
         self.polities.iter().position(|p| p.is_player && p.alive)
     }
 
@@ -9198,6 +9225,7 @@ impl Campaign {
         self.update_entrenchment(dt);
         self.resolve_scout_contacts(snapshot, dt);
         self.resolve_captures(snapshot, dt);
+        self.scan_player_threats(snapshot);
         self.economy(dt);
         self.step_research(dt);
         self.regrow_manpower(dt);
@@ -9997,17 +10025,26 @@ impl Campaign {
         self.pulses.extend(pulses);
 
         // Casualties.
-        let dead_armies: Vec<(usize, String, bool)> = self
+        let dead_armies: Vec<(usize, String, bool, (f32, f32))> = self
             .armies
             .iter()
             .filter(|a| a.men_k <= ARMY_DISSOLVE_K)
-            .map(|a| (a.owner, a.name.clone(), a.embarked))
+            .map(|a| (a.owner, a.name.clone(), a.embarked, (a.lat, a.lon)))
             .collect();
-        let dead_fleets: Vec<(usize, String)> =
-            self.fleets.iter().filter(|f| f.strength <= 1.0).map(|f| (f.owner, f.name.clone())).collect();
+        let dead_fleets: Vec<(usize, String, (f32, f32))> = self
+            .fleets
+            .iter()
+            .filter(|f| f.strength <= 1.0)
+            .map(|f| (f.owner, f.name.clone(), (f.lat, f.lon)))
+            .collect();
         self.armies.retain(|a| a.men_k > ARMY_DISSOLVE_K);
         self.fleets.retain(|f| f.strength > 1.0);
-        for (o, n, at_sea) in dead_armies {
+        let me = self.live_player();
+        for (o, n, at_sea, at) in dead_armies {
+            if me == Some(o) {
+                let txt = if at_sea { format!("{n} lost at sea with all hands!") } else { format!("{n} has been destroyed!") };
+                self.push_alert(AlertKind::UnitDestroyed, txt, None, Some(at), None);
+            }
             if let Some(p) = self.polities.get_mut(o) {
                 p.stats.armies_lost += 1;
             }
@@ -10019,7 +10056,10 @@ impl Campaign {
             };
             self.push_log(Some(o), txt);
         }
-        for (o, n) in dead_fleets {
+        for (o, n, at) in dead_fleets {
+            if me == Some(o) {
+                self.push_alert(AlertKind::UnitDestroyed, format!("{n} has been sunk!"), None, Some(at), None);
+            }
             if let Some(p) = self.polities.get_mut(o) {
                 p.stats.fleets_lost += 1;
             }
@@ -10040,7 +10080,7 @@ impl Campaign {
             .collect();
         let siege_speed: Vec<f32> = (0..n).map(|i| self.polity_effects(i).siege_speed_mult).collect();
         let armies = &self.armies;
-        let besiege = |owner: usize, siege: &mut f32, siege_by: &mut Option<usize>, lat: f32, lon: f32, fort_mult: f32| -> Option<usize> {
+        let besiege = |owner: usize, siege: &mut f32, siege_by: &mut Option<usize>, lat: f32, lon: f32, capture_days: f32| -> Option<usize> {
             let mut attackers: Vec<&Army> = armies
                 .iter()
                 .filter(|a| !a.embarked && a.owner < n && owner < n && war_mat[owner][a.owner] && great_circle_km(lat, lon, a.lat, a.lon) < CAPTURE_KM)
@@ -10069,21 +10109,17 @@ impl Campaign {
             let rate = if field[att.min(MAX_POLITIES - 1)] > field[owner.min(MAX_POLITIES - 1)] { 3.0 } else { 1.0 };
             let smult = siege_speed.get(att).copied().unwrap_or(1.0);
             *siege += rate * smult * dt;
-            (*siege >= CAPTURE_DAYS * fort_mult).then_some(att)
+            (*siege >= capture_days).then_some(att)
         };
         for (i, c) in self.cities.iter_mut().enumerate() {
-            let fort_mult = match c.fort_level() {
-                2 => 3.2,
-                1 => 2.0,
-                _ => 1.0,
-            };
-            if let Some(att) = besiege(c.owner, &mut c.siege, &mut c.siege_by, c.lat, c.lon, fort_mult) {
+            let need = c.capture_days();
+            if let Some(att) = besiege(c.owner, &mut c.siege, &mut c.siege_by, c.lat, c.lon, need) {
                 flips.push((0, i, att));
             }
         }
         for (i, p) in self.ports.iter_mut().enumerate() {
-            let fort_mult = if p.has_building(PortBuilding::HarbourFort) { 2.2 } else { 1.0 };
-            if let Some(att) = besiege(p.owner, &mut p.siege, &mut p.siege_by, p.land_lat, p.land_lon, fort_mult) {
+            let need = p.capture_days();
+            if let Some(att) = besiege(p.owner, &mut p.siege, &mut p.siege_by, p.land_lat, p.land_lon, need) {
                 flips.push((1, i, att));
             }
         }
@@ -10110,6 +10146,23 @@ impl Campaign {
                 self.polities[att].stats.cities_captured += 1;
                 self.polities[old].stats.cities_lost += 1;
                 self.push_log(Some(att), format!("{an} captures {name} from {on}!"));
+                let (cid, at) = (self.cities[i].id, (self.cities[i].lat, self.cities[i].lon));
+                if self.live_player() == Some(old) {
+                    let (kind, txt) = if was_capital {
+                        (AlertKind::CapitalLost, format!("{an} has taken your capital {name}!"))
+                    } else {
+                        (AlertKind::SiteLost, format!("{an} has captured {name}!"))
+                    };
+                    self.push_alert(kind, txt, Some(att), Some(at), Some(AlertSite::City(cid)));
+                } else if self.live_player() == Some(att) {
+                    self.push_alert(
+                        AlertKind::SiteCaptured,
+                        format!("Your armies take {name} from {on}."),
+                        Some(old),
+                        Some(at),
+                        Some(AlertSite::City(cid)),
+                    );
+                }
                 if was_capital {
                     self.history.push_milestone(
                         self.sim_days as f32,
@@ -10146,6 +10199,24 @@ impl Campaign {
                 let name = self.ports[i].name.clone();
                 let (on, an) = (self.polity_name(old).to_string(), self.polity_name(att).to_string());
                 self.push_log(Some(att), format!("{an} seizes the port of {name} from {on}!"));
+                let (pid, at) = (self.ports[i].id, (self.ports[i].land_lat, self.ports[i].land_lon));
+                if self.live_player() == Some(old) {
+                    self.push_alert(
+                        AlertKind::SiteLost,
+                        format!("{an} has seized the port of {name}!"),
+                        Some(att),
+                        Some(at),
+                        Some(AlertSite::Port(pid)),
+                    );
+                } else if self.live_player() == Some(att) {
+                    self.push_alert(
+                        AlertKind::SiteCaptured,
+                        format!("Your forces seize the port of {name} from {on}."),
+                        Some(old),
+                        Some(at),
+                        Some(AlertSite::Port(pid)),
+                    );
+                }
             }
         }
         // Eliminations.
@@ -16123,6 +16194,98 @@ mod tests {
             c.roads[0].throughput < 0.35,
             "Enemy army raiding a domestic railway should choke throughput (got {:.2})",
             c.roads[0].throughput
+        );
+    }
+
+    #[test]
+    fn player_alerts_cover_war_march_siege_and_loss() {
+        use crate::alerts::{AlertKind, AlertSite, ThreatKind};
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        c.fog_enabled = false;
+        let me = c.player_id();
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        assert_ne!(me, rus);
+        let ti = c.cities.iter().position(|x| x.owner == me && !x.is_capital).unwrap();
+        c.cities[ti].buildings.clear();
+        let (tlat, tlon, tid) = (c.cities[ti].lat, c.cities[ti].lon, c.cities[ti].id);
+        let snap = fake_snapshot(&c);
+        c.armies.clear();
+        c.scan_player_threats(&snap);
+        let kinds = |c: &Campaign| c.alerts.iter().map(|a| a.kind).collect::<Vec<_>>();
+        assert!(kinds(&c).is_empty(), "no alerts in quiet peacetime");
+
+        // Russia declares war: one critical alert, not repeated.
+        c.set_relation_state(rus, me, DipState::War, 0.0);
+        c.scan_player_threats(&snap);
+        c.scan_player_threats(&snap);
+        assert_eq!(kinds(&c), vec![AlertKind::WarDeclared]);
+
+        // A Russian corps ~180 km out marching on the city: one grouped invasion warning.
+        c.seed_army(w, rus, "Russian Guard", (tlat, tlon));
+        let aid = c.armies.last().unwrap().id;
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.lat = tlat + 0.028;
+            a.lon = tlon;
+            a.waypoints = vec![(tlat, tlon, false)];
+        }
+        c.scan_player_threats(&snap);
+        c.scan_player_threats(&snap);
+        let approach: Vec<_> = c.alerts.iter().filter(|a| a.kind == AlertKind::EnemyApproaching).collect();
+        assert_eq!(approach.len(), 1, "invasion warned exactly once: {:?}", kinds(&c));
+        assert_eq!(approach[0].site, Some(AlertSite::City(tid)));
+        assert!(c
+            .player_threats(&snap)
+            .iter()
+            .any(|t| t.site == AlertSite::City(tid) && matches!(t.kind, ThreatKind::Approach { .. })));
+
+        // A parked army far off is not a threat.
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.waypoints.clear();
+        }
+        assert!(!c.player_threats(&snap).iter().any(|t| t.site == AlertSite::City(tid)));
+
+        // It arrives: siege begins, then the city is about to fall, then it is lost.
+        {
+            let a = c.armies.iter_mut().find(|a| a.id == aid).unwrap();
+            a.lat = tlat;
+            a.lon = tlon;
+        }
+        for _ in 0..((CAPTURE_DAYS as usize) * 4 + 4) {
+            c.resolve_captures(&snap, 0.5);
+            c.scan_player_threats(&snap);
+            if c.cities[ti].owner != me {
+                break;
+            }
+        }
+        assert_eq!(c.cities[ti].owner, rus, "undefended city falls");
+        let k = kinds(&c);
+        let pos = |want: AlertKind| k.iter().position(|&x| x == want).unwrap_or_else(|| panic!("missing {want:?} in {k:?}"));
+        assert!(pos(AlertKind::SiegeBegun) < pos(AlertKind::SiegeCritical));
+        assert!(pos(AlertKind::SiegeCritical) < pos(AlertKind::SiteLost));
+        assert!(!k.contains(&AlertKind::SiegeLifted), "a capture is not a lifted siege");
+        assert_eq!(k.iter().filter(|&&x| x == AlertKind::SiegeBegun).count(), 1);
+        let seq: Vec<u64> = c.alerts.iter().map(|a| a.seq).collect();
+        assert!(seq.windows(2).all(|w| w[1] == w[0] + 1));
+        assert_eq!(c.alert_seq(), *seq.last().unwrap());
+    }
+
+    #[test]
+    fn player_declared_war_raises_no_war_alert() {
+        use crate::alerts::AlertKind;
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        let me = c.player_id();
+        let snap = fake_snapshot(&c);
+        c.scan_player_threats(&snap);
+        let target = (0..c.polities.len()).find(|&p| p != me && c.declare_war(me, p).is_ok()).expect("some legal war");
+        assert!(c.are_at_war(me, target));
+        c.scan_player_threats(&snap);
+        assert!(
+            !c.alerts.iter().any(|a| a.kind == AlertKind::WarDeclared && a.other == Some(target)),
+            "player's own declaration must not raise a war alert"
         );
     }
 

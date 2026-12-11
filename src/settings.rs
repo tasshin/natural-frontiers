@@ -82,6 +82,12 @@ pub struct Settings {
     /// HUD panels.
     pub show_outliner: bool,
     pub show_event_ticker: bool,
+    /// Danger alerts: live threat board (sieges / invasions) in the top-left.
+    pub show_threat_board: bool,
+    /// Auto-pause when a siege begins, a city falls, or a realm declares war on you.
+    pub pause_on_siege: bool,
+    /// Auto-pause when a visible hostile army starts marching on one of your sites.
+    pub pause_on_invasion: bool,
 }
 
 impl Default for Settings {
@@ -101,6 +107,9 @@ impl Default for Settings {
             show_place_names: false,
             show_outliner: true,
             show_event_ticker: true,
+            show_threat_board: true,
+            pause_on_siege: true,
+            pause_on_invasion: true,
         }
     }
 }

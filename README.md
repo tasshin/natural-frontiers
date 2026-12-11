@@ -33,7 +33,9 @@ The prototype that used an H3 hex grid is preserved at the git tag `hex-v1`.
 | **F12 / F9** | Save bug-report bundle to `runs/latest/reports/` (`F12`), live GPU pixel debug inspector (`F9`) |
 | **Esc** | Back to Command, close modals, or clear selection |
 
-The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with budget/levy breakdowns on hover), clickable Siege/Choke/Dispatch alerts, clock controls, Ledger (`L`), and the Menu dropdown (Theater, Era, Restart, Save/Load, F12 Report, F9 Debug). The bottom-right strip toggles Fog, Sea Control, Shipping Lanes, Place Names, Map lines, and the Chronicle ticker. In **Custom Start**, click any land on Earth to found your capital; regional AI rivals rise around it.
+The app opens on a **Start Screen** with a live 3D globe preview where you pick a scenario (**Europe & Med**, **Eurasia**, **Americas**, **Ancient Med**, **World Powers**, or **Custom Start**), a starting epoch, and which nation to lead (from the list or directly on the globe), or load a saved campaign. New games begin **paused** at Day 0 so you can survey your frontier and issue opening orders before pressing `Space` or clicking `▶`.
+
+The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with budget/levy breakdowns on hover), clickable Siege/Choke/Dispatch alerts, clock controls, Ledger (`L`), and the Menu dropdown (Scenario & Nation Select, Theater, Era, Restart, Save/Load, F12 Report, F9 Debug). The bottom-right strip toggles Fog, Sea Control, Shipping Lanes, Roads, Place Names, Map lines, and the Chronicle ticker. In **Custom Start**, click any land on Earth to found your capital; regional AI rivals rise around it.
 
 ## How it plays
 
@@ -72,4 +74,4 @@ cargo run --release --example continuum_smoke       # real-GPU PDE calibration +
 
 `continuum_smoke` measures how far influence blooms on open plains in every era, down the Nile, Danube and Mississippi, and against the Alps, Himalaya and Sahara. It then runs the Europe & Med preset for 200 days, checks who holds which capital and sea, and writes `continuum_smoke.ppm`.
 
-To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, and `NF_DEMO_SCOUT=lat,lon`. See `PLAN.md` for the full living roadmap and phase notes.
+To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, and `NF_DEMO_SCOUT=lat,lon`. See `PLAN.md` for the full living roadmap and phase notes.

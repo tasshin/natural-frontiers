@@ -313,7 +313,135 @@ pub const AI_ESCORT_MIN_NET: f32 = 0.45;
 /// AI realms only defend (no offensives) during the opening days.
 pub const AI_CALM_DAYS: f32 = 30.0;
 
-pub const THEATERS: [&str; 4] = ["Europe & Med", "Eurasia", "Americas", "Custom Start"];
+pub const THEATERS: [&str; 6] = [
+    "Europe & Med",
+    "Eurasia",
+    "Americas",
+    "Ancient Med",
+    "World Powers",
+    "Custom Start",
+];
+
+/// Summary of one playable nation inside a preset scenario (for the start screen).
+#[derive(Clone, Debug)]
+pub struct NationPreview {
+    pub index: usize,
+    pub name: &'static str,
+    pub color: [f32; 3],
+    pub capital: &'static str,
+    pub capital_lat_deg: f32,
+    pub capital_lon_deg: f32,
+    pub cities: usize,
+    pub ports: usize,
+    pub armies: usize,
+    pub fleets: usize,
+}
+
+/// Metadata for a selectable scenario / theater.
+#[derive(Clone, Debug)]
+pub struct ScenarioInfo {
+    pub id: &'static str,
+    pub subtitle: &'static str,
+    pub description: &'static str,
+    /// Overview camera `(lat_deg, lon_deg, distance)`.
+    pub camera: (f32, f32, f32),
+    pub is_custom: bool,
+    pub nations: Vec<NationPreview>,
+}
+
+/// All curated scenarios plus Custom Start, in menu order.
+pub fn scenarios() -> Vec<ScenarioInfo> {
+    THEATERS.iter().map(|&t| scenario_info(t)).collect()
+}
+
+/// Metadata and playable nation roster for `theater` (falls back to `"Europe & Med"`).
+pub fn scenario_info(theater: &str) -> ScenarioInfo {
+    let (id, subtitle, description, camera, is_custom, seeds): (
+        &'static str,
+        &'static str,
+        &'static str,
+        (f32, f32, f32),
+        bool,
+        &[PolitySeed],
+    ) = match theater {
+        "Eurasia" => (
+            "Eurasia",
+            "Steppe, Silk Road & Orient",
+            "Seven great empires span the Eurasian landmass from the Baltic and Anatolia to Hindustan, Edo, and the Gulf of Siam.",
+            (36.0, 82.0, 2.35),
+            false,
+            EURASIA,
+        ),
+        "Americas" => (
+            "Americas",
+            "Atlantic & Pacific Republics",
+            "Seven New World powers contest river basins, Andean passes, and twin-ocean shipping lanes across North and South America.",
+            (8.0, -76.0, 2.45),
+            false,
+            AMERICAS,
+        ),
+        "Ancient Med" => (
+            "Ancient Med",
+            "Classical Mare Nostrum",
+            "Rome, Carthage, Egypt, Macedon, the Seleucids, Gaul, and Iberia vie for mastery of the ancient Mediterranean world.",
+            (38.0, 14.0, 2.00),
+            false,
+            ANCIENT_MED,
+        ),
+        "World Powers" => (
+            "World Powers",
+            "Global Contest of Empires",
+            "Eight empires span five continents in a global struggle over oceanic trade arteries, colonies, and continental heartlands.",
+            (28.0, 18.0, 2.55),
+            false,
+            WORLD_POWERS,
+        ),
+        "Custom Start" => (
+            "Custom Start",
+            "Free Capital Placement",
+            "Found your capital on any coastline, valley, or plain on Earth. Four to five regional AI rivals rise around your frontier.",
+            (24.0, 15.0, 2.55),
+            true,
+            &[],
+        ),
+        _ => (
+            "Europe & Med",
+            "European Balance of Power",
+            "Seven powers clash over the Rhine, Alps, Danube, Channel, and Mediterranean sea lanes.",
+            (45.0, 13.0, 2.02),
+            false,
+            EUROPE,
+        ),
+    };
+    let nations = seeds
+        .iter()
+        .enumerate()
+        .take(MAX_POLITIES)
+        .map(|(index, s)| {
+            let (capital, capital_lat_deg, capital_lon_deg) = s.cities.first().copied().unwrap_or((s.name, 0.0, 0.0));
+            NationPreview {
+                index,
+                name: s.name,
+                color: s.color,
+                capital,
+                capital_lat_deg,
+                capital_lon_deg,
+                cities: s.cities.len(),
+                ports: s.ports.len(),
+                armies: s.armies.len(),
+                fleets: s.fleets.len(),
+            }
+        })
+        .collect();
+    ScenarioInfo {
+        id,
+        subtitle,
+        description,
+        camera,
+        is_custom,
+        nations,
+    }
+}
 
 /// Day length of a battle pulse animation.
 const PULSE_DAYS: f32 = 2.5;
@@ -1717,6 +1845,132 @@ const AMERICAS: &[PolitySeed] = &[
     },
 ];
 
+const ANCIENT_MED: &[PolitySeed] = &[
+    PolitySeed {
+        name: "Rome",
+        color: C_RED,
+        cities: &[("Rome", 41.90, 12.50), ("Naples", 40.85, 14.27), ("Ravenna", 44.42, 12.20), ("Syracuse", 37.08, 15.29)],
+        ports: &[("Ostia", 41.73, 12.28), ("Brundisium", 40.63, 17.94)],
+        armies: &[("Legio I Italica", 42.50, 12.60), ("Legio II Gallica", 44.30, 11.40)],
+        fleets: &[("Classis Misenensis", 40.60, 13.80)],
+    },
+    PolitySeed {
+        name: "Carthage",
+        color: C_PURPLE,
+        cities: &[("Carthage", 36.85, 10.32), ("Cirta", 36.36, 6.61), ("Leptis Magna", 32.64, 14.29), ("Palermo", 38.12, 13.36)],
+        ports: &[("Carthage", 36.85, 10.35), ("Cartagena", 37.60, -0.99)],
+        armies: &[("Sacred Band", 36.60, 9.80)],
+        fleets: &[("Punic War Fleet", 37.20, 10.60), ("Western Squadron", 37.30, -0.60)],
+    },
+    PolitySeed {
+        name: "Ptolemaic Egypt",
+        color: C_GOLD,
+        cities: &[("Alexandria", 31.20, 29.92), ("Memphis", 29.85, 31.25), ("Thebes", 25.69, 32.64), ("Cyrene", 32.82, 21.86)],
+        ports: &[("Alexandria", 31.22, 29.90), ("Pelusium", 31.04, 32.55)],
+        armies: &[("Royal Phalanx", 30.40, 31.40)],
+        fleets: &[("Alexandrian Fleet", 31.60, 29.80)],
+    },
+    PolitySeed {
+        name: "Macedon",
+        color: C_BLUE,
+        cities: &[("Pella", 40.76, 22.52), ("Larissa", 39.64, 22.42), ("Athens", 37.98, 23.73), ("Byzantium", 41.01, 28.98)],
+        ports: &[("Piraeus", 37.94, 23.64), ("Thessaloniki", 40.60, 22.94)],
+        armies: &[("Companion Host", 40.50, 22.20)],
+        fleets: &[("Aegean Fleet", 38.30, 24.40)],
+    },
+    PolitySeed {
+        name: "Seleucid Empire",
+        color: C_TEAL,
+        cities: &[("Antioch", 36.20, 36.16), ("Damascus", 33.51, 36.29), ("Pergamon", 39.12, 27.18), ("Tarsus", 36.92, 34.90), ("Babylon", 32.54, 44.42)],
+        ports: &[("Seleucia", 36.12, 35.92), ("Ephesus", 37.94, 27.34)],
+        armies: &[("Syrian Phalanx", 36.40, 36.80), ("Anatolian Host", 38.80, 29.50)],
+        fleets: &[("Levantine Squadron", 35.80, 35.50)],
+    },
+    PolitySeed {
+        name: "Gaul",
+        color: C_GREEN,
+        cities: &[("Lutetia", 48.86, 2.35), ("Lugdunum", 45.76, 4.84), ("Burdigala", 44.84, -0.58), ("Gergovia", 45.71, 3.12)],
+        ports: &[("Massalia", 43.30, 5.37)],
+        armies: &[("Arverni Host", 46.20, 3.80), ("Cisalpine Warband", 45.60, 6.20)],
+        fleets: &[],
+    },
+    PolitySeed {
+        name: "Iberia",
+        color: C_ORANGE,
+        cities: &[("Toletum", 39.86, -4.02), ("Corduba", 37.88, -4.78), ("Numantia", 41.81, -2.44), ("Tarraco", 41.12, 1.24)],
+        ports: &[("Gades", 36.53, -6.29), ("Tarraco", 41.10, 1.26)],
+        armies: &[("Celtiberian Host", 40.50, -3.20)],
+        fleets: &[("Gades Flotilla", 36.30, -6.50)],
+    },
+];
+
+const WORLD_POWERS: &[PolitySeed] = &[
+    PolitySeed {
+        name: "Britain",
+        color: C_RED,
+        cities: &[("London", 51.51, -0.13), ("Edinburgh", 55.95, -3.19), ("Dublin", 53.35, -6.26), ("Montreal", 45.50, -73.57)],
+        ports: &[("Portsmouth", 50.80, -1.09), ("Gibraltar", 36.14, -5.35), ("Halifax", 44.65, -63.58), ("Cape Town", -33.92, 18.42)],
+        armies: &[("Home Army", 51.80, -1.00)],
+        fleets: &[("Home Fleet", 50.30, -1.40), ("Atlantic Fleet", 43.80, -62.80)],
+    },
+    PolitySeed {
+        name: "France",
+        color: C_BLUE,
+        cities: &[("Paris", 48.86, 2.35), ("Lyon", 45.76, 4.84), ("Bordeaux", 44.84, -0.58), ("Algiers", 36.75, 3.06)],
+        ports: &[("Brest", 48.39, -4.49), ("Marseille", 43.30, 5.37), ("Algiers", 36.77, 3.06)],
+        armies: &[("Grande Armée", 48.60, 5.40), ("Armée d'Afrique", 36.50, 3.20)],
+        fleets: &[("Toulon Squadron", 43.00, 5.80)],
+    },
+    PolitySeed {
+        name: "Russia",
+        color: C_PURPLE,
+        cities: &[("St. Petersburg", 59.94, 30.31), ("Moscow", 55.76, 37.62), ("Kiev", 50.45, 30.52), ("Kazan", 55.79, 49.12), ("Irkutsk", 52.29, 104.28)],
+        ports: &[("Kronstadt", 59.99, 29.77), ("Sevastopol", 44.62, 33.53), ("Vladivostok", 43.12, 131.89)],
+        armies: &[("Imperial Guard", 55.40, 36.20), ("Siberian Corps", 53.00, 83.00)],
+        fleets: &[("Baltic Fleet", 59.95, 29.00)],
+    },
+    PolitySeed {
+        name: "Ottomans",
+        color: C_GREEN,
+        cities: &[("Istanbul", 41.01, 28.98), ("Ankara", 39.93, 32.86), ("Cairo", 30.04, 31.24), ("Baghdad", 33.31, 44.37)],
+        ports: &[("Istanbul", 41.00, 28.97), ("Alexandria", 31.20, 29.92), ("Basra", 30.51, 47.81)],
+        armies: &[("Army of Anatolia", 39.40, 35.00), ("Army of the Nile", 30.20, 31.80)],
+        fleets: &[("Mediterranean Squadron", 36.50, 27.50)],
+    },
+    PolitySeed {
+        name: "Qing China",
+        color: C_GOLD,
+        cities: &[("Beijing", 39.90, 116.40), ("Nanjing", 32.06, 118.80), ("Xi'an", 34.34, 108.94), ("Chengdu", 30.57, 104.07)],
+        ports: &[("Shanghai", 31.23, 121.47), ("Guangzhou", 23.13, 113.26), ("Tianjin", 39.08, 117.70)],
+        armies: &[("Banner Army", 38.80, 114.50), ("Southern Host", 26.50, 113.00)],
+        fleets: &[("Beiyang Fleet", 38.60, 119.20)],
+    },
+    PolitySeed {
+        name: "Mughal India",
+        color: C_ORANGE,
+        cities: &[("Delhi", 28.61, 77.21), ("Lahore", 31.55, 74.34), ("Kolkata", 22.57, 88.36), ("Hyderabad", 17.39, 78.49)],
+        ports: &[("Mumbai", 18.94, 72.84), ("Madras", 13.08, 80.27), ("Kolkata", 22.00, 88.10)],
+        armies: &[("Army of Hindustan", 27.80, 77.50), ("Deccan Corps", 18.80, 76.50)],
+        fleets: &[("Indian Ocean Fleet", 18.60, 72.20)],
+    },
+    PolitySeed {
+        name: "United States",
+        color: C_TEAL,
+        cities: &[("Washington", 38.90, -77.04), ("New York", 40.71, -74.00), ("St. Louis", 38.63, -90.20), ("San Francisco", 37.77, -122.42)],
+        ports: &[("New York", 40.60, -74.00), ("New Orleans", 29.95, -90.07), ("San Francisco", 37.78, -122.50)],
+        armies: &[("Continental Army", 39.20, -79.50), ("Western Army", 38.50, -93.00)],
+        fleets: &[("Atlantic Squadron", 40.20, -73.40), ("Pacific Squadron", 37.60, -123.00)],
+    },
+    PolitySeed {
+        name: "Brazil",
+        color: C_PINK,
+        cities: &[("Rio de Janeiro", -22.91, -43.17), ("Salvador", -12.97, -38.50), ("Sao Paulo", -23.55, -46.63), ("Recife", -8.05, -34.88)],
+        ports: &[("Rio de Janeiro", -22.95, -43.10), ("Salvador", -12.97, -38.52)],
+        armies: &[("Imperial Army", -21.50, -45.00)],
+        fleets: &[("South Atlantic Fleet", -23.20, -42.50)],
+    },
+];
+
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -2191,13 +2445,22 @@ impl Campaign {
         }
     }
 
-    /// Start a preset theater (`THEATERS`); "Custom Start" waits for
-    /// [`Campaign::found_custom_capital`].
+    /// Start a preset theater (`THEATERS`) playing as its first polity;
+    /// "Custom Start" waits for [`Campaign::found_custom_capital`].
     pub fn new(world: &ContinuumWorld, era: Era, theater: &str) -> Self {
+        Self::new_for_player(world, era, theater, 0)
+    }
+
+    /// Start a preset theater (`THEATERS`) playing as `player_idx` (clamped to
+    /// the theater's polity roster); "Custom Start" waits for
+    /// [`Campaign::found_custom_capital`].
+    pub fn new_for_player(world: &ContinuumWorld, era: Era, theater: &str, player_idx: usize) -> Self {
         let mut c = Self::empty(world, era, theater);
         let seeds = match theater {
             "Eurasia" => EURASIA,
             "Americas" => AMERICAS,
+            "Ancient Med" => ANCIENT_MED,
+            "World Powers" => WORLD_POWERS,
             "Custom Start" => {
                 c.awaiting_capital = true;
                 c.push_log(None, "Custom Start: click any land on Earth to found your capital.".into());
@@ -2205,8 +2468,10 @@ impl Campaign {
             }
             _ => EUROPE,
         };
+        let count = seeds.len().min(MAX_POLITIES);
+        let chosen = if player_idx < count { player_idx } else { 0 };
         for (i, seed) in seeds.iter().enumerate().take(MAX_POLITIES) {
-            c.add_polity(seed.name, seed.color, i == 0);
+            c.add_polity(seed.name, seed.color, i == chosen);
             for (k, &(name, la, lo)) in seed.cities.iter().enumerate() {
                 c.seed_city(world, i, name, ll(la, lo), k == 0);
             }
@@ -2221,9 +2486,9 @@ impl Campaign {
             }
         }
         c.ensure_relations(DipState::Peace);
-        let player = &c.polities[0].name;
+        let player = &c.polities[chosen].name;
         c.push_log(
-            Some(0),
+            Some(chosen),
             format!("{theater}: you lead {player}. All realms begin at peace — open Diplomacy [D] to forge alliances or declare war."),
         );
         c.refresh_vision();
@@ -2691,6 +2956,20 @@ impl Campaign {
 
     pub fn player_id(&self) -> usize {
         self.polities.iter().position(|p| p.is_player).unwrap_or(0)
+    }
+
+    /// Reassign which polity is controlled by the human player (clamped to valid
+    /// polities) and rebuild live vision around the newly selected realm.
+    pub fn set_player(&mut self, player_idx: usize) {
+        if self.polities.is_empty() {
+            return;
+        }
+        let chosen = if player_idx < self.polities.len() { player_idx } else { 0 };
+        for (i, p) in self.polities.iter_mut().enumerate() {
+            p.is_player = i == chosen;
+        }
+        self.vision_base.fill(0.0);
+        self.refresh_vision();
     }
 
     pub fn polity_name(&self, pid: usize) -> &str {
@@ -5567,6 +5846,7 @@ impl Campaign {
                 p.stats.peak_sea_mass = p.stats.peak_sea_mass.max(p.sea_mass);
             }
         }
+        self.refresh_budgets();
         self.rebuild_vision_base(snap);
         self.refresh_vision();
         if !self.awaiting_capital && !self.polities.is_empty() {
@@ -9494,7 +9774,14 @@ impl Campaign {
         }
     }
 
-    fn economy(&mut self, dt: f32) {
+    /// Recompute each realm's daily upkeep, net income, and active military manpower
+    /// without advancing treasuries (used both during `economy` ticks and on snapshots
+    /// so paused Day-0 budgets display accurately).
+    fn refresh_budgets(&mut self) {
+        self.update_budgets(0.0);
+    }
+
+    fn update_budgets(&mut self, dt: f32) {
         for p in &mut self.polities {
             if !p.alive {
                 p.net_income = 0.0;
@@ -9533,16 +9820,22 @@ impl Campaign {
             }
             p.upkeep = upkeep;
             p.net_income = p.harvest_income + p.trade_income + market_tax - upkeep;
-            p.treasury += p.net_income * dt;
-            let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
-            p.stats.total_harvest_gold += p.harvest_income.max(0.0) * dt;
-            p.stats.total_sea_trade_gold += sea_trade * dt;
-            p.stats.total_land_trade_gold += p.overland_trade_income.max(0.0) * dt;
-            p.stats.total_market_gold += market_tax.max(0.0) * dt;
-            p.stats.total_upkeep_gold += upkeep.max(0.0) * dt;
-            p.stats.peak_net_income = p.stats.peak_net_income.max(p.net_income);
-            p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
+            if dt > 0.0 {
+                p.treasury += p.net_income * dt;
+                let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
+                p.stats.total_harvest_gold += p.harvest_income.max(0.0) * dt;
+                p.stats.total_sea_trade_gold += sea_trade * dt;
+                p.stats.total_land_trade_gold += p.overland_trade_income.max(0.0) * dt;
+                p.stats.total_market_gold += market_tax.max(0.0) * dt;
+                p.stats.total_upkeep_gold += upkeep.max(0.0) * dt;
+                p.stats.peak_net_income = p.stats.peak_net_income.max(p.net_income);
+                p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
+            }
         }
+    }
+
+    fn economy(&mut self, dt: f32) {
+        self.update_budgets(dt);
         for c in &mut self.cities {
             if c.siege > 0.0 {
                 continue;
@@ -12258,12 +12551,47 @@ mod tests {
     #[test]
     fn every_theater_seeds() {
         let w = world();
-        for t in ["Eurasia", "Americas"] {
-            let mut c = Campaign::new(w, Era::Napoleonic, t);
-            assert!(c.polities.len() >= 6, "{t}");
-            assert!(c.cities.len() >= 20 && c.ports.len() >= 10 && c.fleets.len() >= 5, "{t}");
+        let catalog = scenarios();
+        assert_eq!(catalog.len(), THEATERS.len());
+        for info in &catalog {
+            if info.is_custom {
+                continue;
+            }
+            let mut c = Campaign::new(w, Era::Napoleonic, info.id);
+            assert_eq!(c.polities.len(), info.nations.len(), "{}", info.id);
+            assert!(c.polities.len() >= 6 && c.polities.len() <= MAX_POLITIES, "{}", info.id);
+            assert!(c.cities.len() >= 20 && c.ports.len() >= 10 && c.fleets.len() >= 5, "{}", info.id);
+            for city in &c.cities {
+                assert!(w.is_land(city.lat, city.lon, c.era), "{}: {} not on land", info.id, city.name);
+            }
+            for p in &c.ports {
+                assert!(w.is_navigable_water(p.water_lat, p.water_lon, c.era), "{}: {} water anchor dry", info.id, p.name);
+                assert!(
+                    great_circle_km(p.land_lat, p.land_lon, p.water_lat, p.water_lon) < 180.0,
+                    "{}: {}",
+                    info.id,
+                    p.name
+                );
+            }
+            for f in &c.fleets {
+                assert!(w.is_navigable_water(f.lat, f.lon, c.era), "{}: {} not at sea", info.id, f.name);
+            }
+            for a in &c.armies {
+                assert!(w.is_land(a.lat, a.lon, c.era), "{}: {} not on land", info.id, a.name);
+            }
+            for pid in 0..c.polities.len() {
+                assert_eq!(
+                    c.cities.iter().filter(|x| x.owner == pid && x.is_capital).count(),
+                    1,
+                    "{}: polity {} capital count",
+                    info.id,
+                    c.polities[pid].name
+                );
+            }
+            let (land, sea) = c.build_gpu_sources();
+            assert!(land.len() <= crate::gpu_sim::MAX_SOURCES && sea.len() <= crate::gpu_sim::MAX_SOURCES);
             c.rebuild_lanes(w);
-            assert!(c.lanes.len() >= 4, "{t}: {} lanes", c.lanes.len());
+            assert!(c.lanes.len() >= 4, "{}: {} lanes", info.id, c.lanes.len());
         }
         let mut c = Campaign::new(w, Era::Napoleonic, "Custom Start");
         assert!(c.awaiting_capital && c.polities.is_empty());
@@ -12272,6 +12600,29 @@ mod tests {
         assert!(!c.awaiting_capital);
         assert!(c.polities.len() >= 4, "{} polities", c.polities.len());
         assert!(c.polities[0].is_player);
+    }
+
+    #[test]
+    fn scenario_player_selection_sets_player_and_vision() {
+        let w = world();
+        let c = Campaign::new_for_player(w, Era::Ancient, "Europe & Med", 3);
+        assert_eq!(c.player_id(), 3);
+        assert_eq!(c.player().unwrap().name, "Ottomans");
+        assert!(!c.polities[0].is_player);
+        assert!(c.polities[3].is_player);
+        let istanbul = c.cities.iter().find(|x| x.name == "Istanbul").unwrap();
+        let paris = c.cities.iter().find(|x| x.name == "Paris").unwrap();
+        assert!(c.is_visible_to_player(istanbul.lat, istanbul.lon), "chosen capital must be visible");
+        assert!(!c.is_visible_to_player(paris.lat, paris.lon), "distant rival capital must sit in fog");
+        assert!(
+            c.log.iter().any(|e| e.text.contains("you lead Ottomans")),
+            "opening log should name the chosen nation"
+        );
+
+        // Out-of-range player index falls back cleanly to 0.
+        let fallback = Campaign::new_for_player(w, Era::Ancient, "Ancient Med", 99);
+        assert_eq!(fallback.player_id(), 0);
+        assert_eq!(fallback.player().unwrap().name, "Rome");
     }
 
     #[test]

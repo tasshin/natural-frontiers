@@ -10,10 +10,10 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    destination, fmt_men, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, OverlandTrunk, ProposalKind, PursuitTarget,
-    SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS,
-    LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM,
-    TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    destination, fmt_men, scenarios, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
+    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST,
+    FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST,
+    SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -303,6 +303,47 @@ enum MenuSection {
     Conclude,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Start,
+    Playing,
+}
+
+struct StartMenuState {
+    scenarios: Vec<ScenarioInfo>,
+    scenario_idx: usize,
+    nation_idx: usize,
+    era: Era,
+    load_open: bool,
+    cached_saves: Vec<PathBuf>,
+}
+
+impl StartMenuState {
+    fn new(era: Era) -> Self {
+        Self {
+            scenarios: scenarios(),
+            scenario_idx: 0,
+            nation_idx: 0,
+            era,
+            load_open: false,
+            cached_saves: Vec::new(),
+        }
+    }
+
+    fn current_scenario(&self) -> &ScenarioInfo {
+        &self.scenarios[self.scenario_idx.min(self.scenarios.len().saturating_sub(1))]
+    }
+
+    fn current_nation(&self) -> Option<&NationPreview> {
+        let s = self.current_scenario();
+        if s.nations.is_empty() {
+            None
+        } else {
+            s.nations.get(self.nation_idx).or_else(|| s.nations.first())
+        }
+    }
+}
+
 struct HudState {
     outliner_open: bool,
     outliner_armies: bool,
@@ -315,6 +356,7 @@ struct HudState {
     road_from: Option<SiteRef>,
     ticker_open: bool,
     camera_target: Option<(f32, f32)>,
+    camera_dist_target: Option<f32>,
     menu_section: Option<MenuSection>,
     cached_saves: Vec<PathBuf>,
     summary: summary_ui::SummaryUiState,
@@ -334,6 +376,7 @@ impl Default for HudState {
             road_from: None,
             ticker_open: true,
             camera_target: None,
+            camera_dist_target: None,
             menu_section: None,
             cached_saves: Vec::new(),
             summary: summary_ui::SummaryUiState::default(),
@@ -344,11 +387,14 @@ impl Default for HudState {
 struct App {
     world: ContinuumWorld,
     gpu: Arc<Mutex<Gpu>>,
+    screen: Screen,
+    start_menu: StartMenuState,
     campaign: Campaign,
     snapshot: FieldSnapshot,
     camera: Camera,
     era: Era,
     theater: String,
+    player_idx: usize,
     paused: bool,
     speed: f32,
     tool: Tool,
@@ -685,17 +731,26 @@ impl App {
         drop(visual);
         let era = Era::Ancient;
         let theater = THEATERS[0].to_string();
-        let campaign = Campaign::new(&world, era, &theater);
+        let start_menu = StartMenuState::new(era);
+        let init_cam = start_menu.current_scenario().camera;
+        let mut camera = Camera::default();
+        camera.lat = init_cam.0.to_radians().clamp(-1.48, 1.48);
+        camera.lon = init_cam.1.to_radians();
+        camera.distance = init_cam.2;
+        let campaign = Campaign::new_for_player(&world, era, &theater, 0);
         apply_strategy_theme(&cc.egui_ctx);
         Ok(Self {
             world,
             gpu: Arc::new(Mutex::new(Gpu { sim, globe })),
+            screen: Screen::Start,
+            start_menu,
             campaign,
             snapshot: FieldSnapshot::new(),
-            camera: Camera::default(),
+            camera,
             era,
             theater,
-            paused: false,
+            player_idx: 0,
+            paused: true,
             speed: 1.0,
             tool: Tool::Command,
             selection: Selection::None,
@@ -731,7 +786,7 @@ impl App {
             recorder: None,
             telemetry_enabled: std::env::var("NF_NO_TELEMETRY").map_or(true, |v| v.is_empty() || v == "0"),
             last_state_day: 0.0,
-            prev_paused: false,
+            prev_paused: true,
             prev_speed: 1.0,
             pending_report: None,
             pending_seed: None,
@@ -742,16 +797,72 @@ impl App {
             auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
         })
         .map(|mut app: Self| {
-            if let Some(s) = std::env::var("NF_SPEED").ok().and_then(|v| v.parse::<f32>().ok()) {
+            let force_start_screen = std::env::var("NF_START_SCREEN").is_ok_and(|v| !v.is_empty() && v != "0");
+            let env_speed = std::env::var("NF_SPEED").ok().and_then(|v| v.parse::<f32>().ok());
+            if let Some(s) = env_speed {
                 app.speed = s;
             }
             if let Some(era) = std::env::var("NF_ERA").ok().and_then(|v| Era::ALL.into_iter().find(|e| format!("{e:?}").eq_ignore_ascii_case(&v))) {
                 app.era = era;
-                app.campaign = Campaign::new(&app.world, era, &app.theater);
+                app.start_menu.era = era;
             }
-            if let Some(t) = std::env::var("NF_THEATER").ok().and_then(|v| THEATERS.into_iter().find(|t| t.eq_ignore_ascii_case(&v))) {
-                app.start_campaign(t);
+            let env_theater = std::env::var("NF_THEATER")
+                .ok()
+                .and_then(|v| THEATERS.into_iter().find(|t| t.eq_ignore_ascii_case(&v)));
+            if let Some(t) = env_theater {
+                if let Some(idx) = app.start_menu.scenarios.iter().position(|s| s.id == t) {
+                    app.start_menu.scenario_idx = idx;
+                }
+                app.theater = t.to_string();
             }
+            let env_nation = std::env::var("NF_NATION").ok().and_then(|v| {
+                let s = app.start_menu.current_scenario();
+                s.nations
+                    .iter()
+                    .find(|n| n.name.eq_ignore_ascii_case(&v))
+                    .map(|n| n.index)
+            });
+            if let Some(nidx) = env_nation {
+                app.start_menu.nation_idx = nidx;
+                app.player_idx = nidx;
+            }
+
+            let direct_play = load.is_some()
+                || (!force_start_screen
+                    && (app.autoshot.is_some()
+                        || app.auto_report.is_some()
+                        || env_theater.is_some()
+                        || env_nation.is_some()
+                        || std::env::var("NF_DEMO_SUMMARY").is_ok()));
+
+            if direct_play {
+                let t = app.theater.clone();
+                let pidx = app.player_idx;
+                app.start_campaign_as(&t, pidx);
+                // Preserve headless screenshot runs that explicitly pass NF_SPEED to advance time.
+                if app.autoshot.is_some() && env_speed.is_some() {
+                    app.paused = false;
+                }
+            } else {
+                app.screen = Screen::Start;
+                let s_id = app.start_menu.current_scenario().id;
+                let s_cam = app.start_menu.current_scenario().camera;
+                app.campaign = Campaign::new_for_player(&app.world, app.start_menu.era, s_id, app.start_menu.nation_idx);
+                if env_nation.is_some() {
+                    if let Some(n) = app.start_menu.current_nation() {
+                        app.camera.lat = n.capital_lat_deg.to_radians().clamp(-1.48, 1.48);
+                        app.camera.lon = n.capital_lon_deg.to_radians();
+                        app.camera.distance = s_cam.2.min(2.05);
+                    }
+                } else {
+                    app.camera.lat = s_cam.0.to_radians().clamp(-1.48, 1.48);
+                    app.camera.lon = s_cam.1.to_radians();
+                    app.camera.distance = s_cam.2;
+                }
+                app.needs_warmup = true;
+                app.ribbons_dirty = true;
+            }
+
             if std::env::var("NF_OPEN_TECH").is_ok() {
                 app.hud.tech_open = true;
             }
@@ -799,9 +910,6 @@ impl App {
                     app.camera.distance = d.clamp(1.0 + natural_frontiers::continuum_globe::MIN_CAMERA_ALT, 3.8);
                 }
             }
-            if app.recorder.is_none() {
-                app.start_session();
-            }
             if let Some(path) = load {
                 if let Err(e) = app.load_from(&path) {
                     eprintln!("--load {}: {e}", path.display());
@@ -841,7 +949,8 @@ impl App {
             Ok(rec) => {
                 self.recorder = Some(rec);
                 let (era, theater) = (self.era, self.theater.clone());
-                self.log_event("campaign_start", json!({ "theater": theater, "era": era }));
+                let nation = self.campaign.player().map(|p| p.name.clone());
+                self.log_event("campaign_start", json!({ "theater": theater, "era": era, "nation": nation }));
             }
             Err(e) => {
                 eprintln!("telemetry disabled: {e}");
@@ -941,9 +1050,14 @@ impl App {
         let (state, snap) = telemetry::load_game(path)?;
         let mut campaign = state.campaign;
         campaign.restore_after_load(&self.world);
+        self.screen = Screen::Playing;
         self.era = campaign.era;
         self.theater = state.theater;
+        self.player_idx = campaign.player_id();
         self.campaign = campaign;
+        self.hud.camera_target = None;
+        self.hud.camera_dist_target = None;
+        self.hud.menu_section = None;
         self.camera.lat = state.camera.lat_rad.clamp(-1.48, 1.48);
         self.camera.lon = state.camera.lon_rad;
         if state.camera.distance.is_finite() && state.camera.distance > 1.0 {
@@ -965,6 +1079,9 @@ impl App {
         self.sources_dirty = true;
         self.ribbons_dirty = true;
         self.last_state_day = self.campaign.sim_days;
+        if self.recorder.is_none() {
+            self.start_session();
+        }
         let seq = self.campaign.log_seq();
         if let Some(rec) = self.recorder.as_mut() {
             rec.flushed_log_seq = seq;
@@ -1150,22 +1267,122 @@ impl App {
     }
 
     fn start_campaign(&mut self, theater: &str) {
+        self.start_campaign_as(theater, 0);
+    }
+
+    fn start_campaign_as(&mut self, theater: &str, player_idx: usize) {
+        self.screen = Screen::Playing;
         self.theater = theater.to_string();
-        self.campaign = Campaign::new(&self.world, self.era, theater);
+        self.campaign = Campaign::new_for_player(&self.world, self.era, theater, player_idx);
+        self.player_idx = self.campaign.player_id();
+        self.paused = true;
+        self.prev_paused = true;
         self.selection = Selection::None;
+        self.box_select = None;
         self.tool = Tool::Command;
         self.hud.summary.reset_for_campaign(theater);
+        self.hud.road_from = None;
+        self.hud.ledger_open = false;
+        self.hud.tech_open = false;
+        self.hud.menu_section = None;
+        self.hud.camera_target = None;
+        self.hud.camera_dist_target = None;
         self.needs_warmup = true;
+        self.sources_dirty = true;
         self.ribbons_dirty = true;
         let me = self.player();
         if let Some(cap) = self.campaign.cities.iter().find(|c| c.owner == me && c.is_capital) {
             self.camera.lat = cap.lat.clamp(-1.2, 1.2);
             self.camera.lon = cap.lon;
-            self.camera.distance = self.camera.distance.min(2.2);
+            self.camera.distance = 1.85;
+        } else {
+            let cam = natural_frontiers::campaign::scenario_info(theater).camera;
+            self.camera.lat = cam.0.to_radians().clamp(-1.48, 1.48);
+            self.camera.lon = cam.1.to_radians();
+            self.camera.distance = cam.2;
         }
-        self.set_toast(format!("New campaign: {theater}"), true);
+        if self.campaign.awaiting_capital {
+            self.set_toast("Custom Start — click any land on Earth to found your capital", true);
+        } else {
+            let nation = self.campaign.player().map_or("your realm", |p| p.name.as_str());
+            self.set_toast(format!("{theater} ({nation}) — paused, Space or ▶ resumes"), true);
+        }
         // A restart is a new session folder (the old one keeps its final events).
         self.start_session();
+    }
+
+    fn open_start_screen(&mut self) {
+        self.screen = Screen::Start;
+        self.paused = true;
+        self.prev_paused = true;
+        self.selection = Selection::None;
+        self.box_select = None;
+        self.tool = Tool::Command;
+        self.hud.ledger_open = false;
+        self.hud.tech_open = false;
+        self.hud.summary.open = false;
+        self.hud.menu_section = None;
+        self.hud.road_from = None;
+        self.start_menu.era = self.era;
+        self.start_menu.load_open = false;
+        if let Some(idx) = self.start_menu.scenarios.iter().position(|s| s.id == self.theater) {
+            self.start_menu.scenario_idx = idx;
+        }
+        let max_n = self.start_menu.current_scenario().nations.len();
+        self.start_menu.nation_idx = if max_n == 0 { 0 } else { self.player_idx.min(max_n - 1) };
+        self.rebuild_start_preview(true);
+    }
+
+    fn select_start_scenario(&mut self, idx: usize) {
+        if idx >= self.start_menu.scenarios.len() {
+            return;
+        }
+        if self.start_menu.scenario_idx == idx {
+            return;
+        }
+        self.start_menu.scenario_idx = idx;
+        self.start_menu.nation_idx = 0;
+        self.rebuild_start_preview(true);
+    }
+
+    fn select_start_era(&mut self, era: Era) {
+        if self.start_menu.era == era {
+            return;
+        }
+        self.start_menu.era = era;
+        self.era = era;
+        self.rebuild_start_preview(false);
+    }
+
+    fn select_start_nation(&mut self, nation_idx: usize) {
+        let Some(n) = self.start_menu.current_scenario().nations.get(nation_idx).cloned() else {
+            return;
+        };
+        self.start_menu.nation_idx = nation_idx;
+        self.campaign.set_player(nation_idx);
+        let target_dist = self.start_menu.current_scenario().camera.2.min(2.05);
+        self.focus_on_with_dist(n.capital_lat_deg.to_radians(), n.capital_lon_deg.to_radians(), target_dist);
+    }
+
+    fn rebuild_start_preview(&mut self, focus_overview: bool) {
+        let info = self.start_menu.current_scenario().clone();
+        let era = self.start_menu.era;
+        self.era = era;
+        self.campaign = Campaign::new_for_player(&self.world, era, info.id, self.start_menu.nation_idx);
+        self.needs_warmup = true;
+        self.sources_dirty = true;
+        self.ribbons_dirty = true;
+        if focus_overview {
+            let (lat, lon, dist) = info.camera;
+            self.focus_on_with_dist(lat.to_radians(), lon.to_radians(), dist);
+        }
+    }
+
+    fn begin_selected_campaign(&mut self) {
+        let info = self.start_menu.current_scenario().clone();
+        self.era = self.start_menu.era;
+        let pidx = if info.is_custom { 0 } else { self.start_menu.nation_idx };
+        self.start_campaign_as(info.id, pidx);
     }
 
     fn set_era(&mut self, era: Era) {
@@ -1240,7 +1457,8 @@ impl App {
             }
         }
 
-        let running = !self.paused
+        let running = self.screen == Screen::Playing
+            && !self.paused
             && self.bloom_left == 0
             && !self.campaign.awaiting_capital
             && self.campaign.game_over.is_none();
@@ -1305,12 +1523,18 @@ impl App {
         if self.ribbons_dirty {
             self.ribbons_dirty = false;
             self.since_ribbons = 0.0;
-            let roads: Vec<RibbonPath> = if self.overlays.roads { self.road_ribbons() } else { Vec::new() };
-            gpu.globe.update_roads(gl, &roads);
-            let lanes: Vec<RibbonPath> = if self.overlays.lanes { self.lane_ribbons() } else { Vec::new() };
-            gpu.globe.update_shipping_lanes(gl, &lanes);
-            let paths = self.unit_paths();
-            gpu.globe.update_unit_paths(gl, &paths);
+            if self.screen == Screen::Start {
+                gpu.globe.update_roads(gl, &[]);
+                gpu.globe.update_shipping_lanes(gl, &[]);
+                gpu.globe.update_unit_paths(gl, &[]);
+            } else {
+                let roads: Vec<RibbonPath> = if self.overlays.roads { self.road_ribbons() } else { Vec::new() };
+                gpu.globe.update_roads(gl, &roads);
+                let lanes: Vec<RibbonPath> = if self.overlays.lanes { self.lane_ribbons() } else { Vec::new() };
+                gpu.globe.update_shipping_lanes(gl, &lanes);
+                let paths = self.unit_paths();
+                gpu.globe.update_unit_paths(gl, &paths);
+            }
         }
     }
 
@@ -1458,6 +1682,34 @@ impl App {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
+            return;
+        }
+        if self.screen == Screen::Start {
+            let mut begin = false;
+            let mut step_nation: i32 = 0;
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::F9) {
+                    self.debug = !self.debug;
+                }
+                if i.key_pressed(egui::Key::Enter) {
+                    begin = true;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    step_nation = 1;
+                } else if i.key_pressed(egui::Key::ArrowUp) {
+                    step_nation = -1;
+                }
+            });
+            if step_nation != 0 {
+                let count = self.start_menu.current_scenario().nations.len();
+                if count > 0 {
+                    let next = (self.start_menu.nation_idx as i32 + step_nation).rem_euclid(count as i32) as usize;
+                    self.select_start_nation(next);
+                }
+            }
+            if begin {
+                self.begin_selected_campaign();
+            }
             return;
         }
         let mut deselect = false;
@@ -1886,9 +2138,11 @@ impl App {
                 self.log_action("found_capital", Some((lat, lon)), &r);
                 match r {
                     Ok(_) => {
+                        self.paused = true;
+                        self.prev_paused = true;
                         self.needs_warmup = true;
                         self.ribbons_dirty = true;
-                        self.set_toast("Your capital is founded. Rivals rise around you!", true);
+                        self.set_toast("Capital founded — paused, press Space or ▶ to begin", true);
                     }
                     Err(e) => self.set_toast(e, false),
                 }
@@ -2471,27 +2725,42 @@ impl App {
         self.hud.camera_target = Some((lat.clamp(-1.45, 1.45), lon));
     }
 
+    fn focus_on_with_dist(&mut self, lat: f32, lon: f32, dist: f32) {
+        self.hud.camera_target = Some((lat.clamp(-1.45, 1.45), lon));
+        self.hud.camera_dist_target = Some(dist.clamp(1.0 + natural_frontiers::continuum_globe::MIN_CAMERA_ALT, 3.8));
+    }
+
     fn step_camera_focus(&mut self, dt: f32) {
-        let Some((tlat, tlon)) = self.hud.camera_target else { return };
-        let k = 1.0 - (-10.0 * dt).exp();
-        let dlat = tlat - self.camera.lat;
-        let mut dlon = tlon - self.camera.lon;
-        if dlon > std::f32::consts::PI {
-            dlon -= std::f32::consts::TAU;
-        } else if dlon < -std::f32::consts::PI {
-            dlon += std::f32::consts::TAU;
+        let k = 1.0 - (-8.5 * dt).exp();
+        if let Some((tlat, tlon)) = self.hud.camera_target {
+            let dlat = tlat - self.camera.lat;
+            let mut dlon = tlon - self.camera.lon;
+            if dlon > std::f32::consts::PI {
+                dlon -= std::f32::consts::TAU;
+            } else if dlon < -std::f32::consts::PI {
+                dlon += std::f32::consts::TAU;
+            }
+            if dlat.abs() < 0.002 && dlon.abs() < 0.002 {
+                self.camera.lat = tlat;
+                self.camera.lon = tlon;
+                self.hud.camera_target = None;
+            } else {
+                self.camera.lat = (self.camera.lat + dlat * k).clamp(-1.48, 1.48);
+                self.camera.lon += dlon * k;
+                if self.camera.lon > std::f32::consts::PI {
+                    self.camera.lon -= std::f32::consts::TAU;
+                } else if self.camera.lon < -std::f32::consts::PI {
+                    self.camera.lon += std::f32::consts::TAU;
+                }
+            }
         }
-        if dlat.abs() < 0.002 && dlon.abs() < 0.002 {
-            self.camera.lat = tlat;
-            self.camera.lon = tlon;
-            self.hud.camera_target = None;
-        } else {
-            self.camera.lat = (self.camera.lat + dlat * k).clamp(-1.48, 1.48);
-            self.camera.lon += dlon * k;
-            if self.camera.lon > std::f32::consts::PI {
-                self.camera.lon -= std::f32::consts::TAU;
-            } else if self.camera.lon < -std::f32::consts::PI {
-                self.camera.lon += std::f32::consts::TAU;
+        if let Some(tdist) = self.hud.camera_dist_target {
+            let dd = tdist - self.camera.distance;
+            if dd.abs() < 0.004 {
+                self.camera.distance = tdist;
+                self.hud.camera_dist_target = None;
+            } else {
+                self.camera.distance += dd * k;
             }
         }
     }
@@ -2502,6 +2771,8 @@ impl App {
         let mut do_save = false;
         let mut do_report = false;
         let mut do_resign = false;
+        let mut open_scenarios = false;
+        let mut restart_same = false;
         let mut load_path: Option<PathBuf> = None;
         let mut start_theater: Option<&'static str> = None;
         let mut next_era: Option<Era> = None;
@@ -2847,6 +3118,15 @@ impl App {
                             ui.set_width(270.0);
                             ui.label(RichText::new("CAMPAIGN").small().strong().color(BRASS));
 
+                            if ui
+                                .button(RichText::new("Scenario & Nation Select...").strong().color(TEXT_HEAD))
+                                .on_hover_text("Return to the Start Screen to pick any scenario, epoch, and playable nation")
+                                .clicked()
+                            {
+                                open_scenarios = true;
+                                ui.close_menu();
+                            }
+
                             let theater_open = self.hud.menu_section == Some(MenuSection::Theater);
                             let theater_lbl = format!("{} Theater: {}", if theater_open { "v" } else { ">" }, self.theater);
                             if ui.button(theater_lbl).clicked() {
@@ -2880,7 +3160,7 @@ impl App {
                             }
 
                             if ui.button("Restart Campaign").clicked() {
-                                start_theater = Some(THEATERS.iter().copied().find(|t| *t == self.theater).unwrap_or(THEATERS[0]));
+                                restart_same = true;
                                 ui.close_menu();
                             }
                             if self.campaign.game_over.is_some() {
@@ -3089,8 +3369,13 @@ impl App {
                         {
                             self.paused = !self.paused;
                         }
+                        let day_txt = if self.paused && !self.campaign.awaiting_capital {
+                            format!("PAUSED · Day {:.0}", self.campaign.sim_days)
+                        } else {
+                            format!("Day {:.0}", self.campaign.sim_days)
+                        };
                         ui.label(
-                            RichText::new(format!("Day {:.0}", self.campaign.sim_days))
+                            RichText::new(day_txt)
                                 .strong()
                                 .monospace()
                                 .size(13.5)
@@ -3100,7 +3385,15 @@ impl App {
                 });
             });
 
-        if let Some(t) = start_theater {
+        if open_scenarios {
+            self.open_start_screen();
+            return;
+        }
+        if restart_same {
+            let t = self.theater.clone();
+            let pidx = self.player_idx;
+            self.start_campaign_as(&t, pidx);
+        } else if let Some(t) = start_theater {
             self.start_campaign(t);
         }
         if let Some(era) = next_era {
@@ -5698,12 +5991,14 @@ impl App {
                     }
                 } else if response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle) {
                     self.hud.camera_target = None;
+                    self.hud.camera_dist_target = None;
                     let d = response.drag_delta();
                     self.camera.orbit_drag(d.x, d.y, rect.height());
                 }
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
+                        self.hud.camera_dist_target = None;
                         self.camera.zoom(scroll);
                     }
                 }
@@ -6967,6 +7262,702 @@ fn contact_summary(c: &Campaign, g: &IntelContact) -> String {
     format!("Last seen {:.0}d ago — {size} ({})", g.age_days(c.sim_days).floor(), c.polity_name(g.owner))
 }
 
+fn epoch_short_label(era: Era) -> &'static str {
+    match era {
+        Era::Ancient => "Ancient",
+        Era::Napoleonic => "Napoleonic",
+        Era::Rail => "Railway",
+        Era::Modern => "Modern",
+    }
+}
+
+fn epoch_tooltip(era: Era) -> &'static str {
+    match era {
+        Era::Ancient => "Antiquity: start at the root of the tech tree and evolve organically through the ages.",
+        Era::Napoleonic => "Napoleonic Age: early-modern doctrines unlocked; Suez & Panama isthmuses closed.",
+        Era::Rail => "Railway Age: steam ships, rail corridors, and the Suez Canal open.",
+        Era::Modern => "Modern Era: full tech tree unlocked; Suez & Panama Canals open.",
+    }
+}
+
+fn fmt_forces_short(n: &NationPreview) -> String {
+    format!("{}C · {}P · {}A · {}F", n.cities, n.ports, n.armies, n.fleets)
+}
+
+fn fmt_forces_long(n: &NationPreview) -> String {
+    let p = |count: usize, sg: &str, pl: &str| format!("{count} {}", if count == 1 { sg } else { pl });
+    format!(
+        "{}  ·  {}  ·  {}  ·  {}",
+        p(n.cities, "City", "Cities"),
+        p(n.ports, "Port", "Ports"),
+        p(n.armies, "Army", "Armies"),
+        p(n.fleets, "Fleet", "Fleets"),
+    )
+}
+
+impl App {
+    // ---- Start Screen -------------------------------------------------------
+
+    fn start_screen_panel(&mut self, ctx: &egui::Context) {
+        let mut pick_scenario: Option<usize> = None;
+        let mut pick_nation: Option<usize> = None;
+        let mut pick_era: Option<Era> = None;
+        let mut begin_game = false;
+        let mut load_path: Option<PathBuf> = None;
+
+        egui::SidePanel::left("start_screen_panel")
+            .resizable(false)
+            .exact_width(392.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BAR_BG)
+                    .stroke(Stroke::new(1.0, BRASS_DIM))
+                    .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                // Masthead
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("NATURAL FRONTIERS").size(22.0).strong().color(TEXT_HEAD));
+                    ui.label(
+                        RichText::new("Geopolitical Continuum Campaign")
+                            .size(11.5)
+                            .color(BRASS),
+                    );
+                });
+                ui.add_space(8.0);
+                let sep_rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_rect.left(), sep_rect.top()),
+                        Pos2::new(sep_rect.right(), sep_rect.top()),
+                    ],
+                    Stroke::new(1.0, BRASS_DIM),
+                );
+                ui.add_space(10.0);
+
+                // Reserve space for the pinned Start CTA footer at the bottom.
+                let footer_h = 74.0;
+                let scroll_h = (ui.available_height() - footer_h).max(160.0);
+                egui::ScrollArea::vertical()
+                    .id_source("start_screen_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // 1. Scenarios (2-column grid of cards)
+                        ui.label(RichText::new("SCENARIO").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        let scen_idx = self.start_menu.scenario_idx;
+                        let card_w = ((ui.available_width() - 8.0) * 0.5).floor().max(120.0);
+                        let card_h = 46.0;
+                        egui::Grid::new("start_scenarios_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 7.0])
+                            .show(ui, |ui| {
+                                for (idx, scen) in self.start_menu.scenarios.iter().enumerate() {
+                                    let active = idx == scen_idx;
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
+                                    if ui.is_rect_visible(rect) {
+                                        let hovered = resp.hovered();
+                                        let fill = if active {
+                                            Color32::from_rgba_unmultiplied(146, 118, 58, 72)
+                                        } else if hovered {
+                                            Color32::from_rgba_unmultiplied(32, 42, 60, 220)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(19, 25, 37, 210)
+                                        };
+                                        let stroke = if active {
+                                            Stroke::new(1.4, BRASS)
+                                        } else if hovered {
+                                            Stroke::new(1.0, BRASS_DIM)
+                                        } else {
+                                            Stroke::new(1.0, EDGE_DIM)
+                                        };
+                                        let p = ui.painter();
+                                        p.rect(rect, egui::Rounding::same(5.0), fill, stroke);
+                                        if active {
+                                            p.rect_filled(
+                                                Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                                                egui::Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 },
+                                                BRASS,
+                                            );
+                                        }
+                                        let tx = rect.left() + 10.0;
+                                        p.text(
+                                            Pos2::new(tx, rect.top() + 8.0),
+                                            Align2::LEFT_TOP,
+                                            scen.id,
+                                            FontId::proportional(13.0),
+                                            if active { TEXT_HEAD } else { TEXT_BODY },
+                                        );
+                                        let badge = if scen.is_custom {
+                                            "Free Placement".to_string()
+                                        } else {
+                                            format!("{} Powers", scen.nations.len())
+                                        };
+                                        p.text(
+                                            Pos2::new(tx, rect.bottom() - 8.0),
+                                            Align2::LEFT_BOTTOM,
+                                            badge,
+                                            FontId::proportional(10.5),
+                                            if active { BRASS } else { TEXT_DIM },
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        pick_scenario = Some(idx);
+                                    }
+                                    if idx % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+
+                        // Selected scenario briefing box
+                        ui.add_space(7.0);
+                        let scen = self.start_menu.current_scenario();
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(17, 23, 34, 210))
+                            .stroke(Stroke::new(1.0, EDGE_DIM))
+                            .rounding(egui::Rounding::same(5.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 2.0).max(100.0));
+                                ui.label(RichText::new(scen.subtitle).small().strong().color(BRASS));
+                                ui.label(RichText::new(scen.description).small().color(TEXT_BODY));
+                            });
+
+                        // 2. Starting Epoch selector
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("STARTING EPOCH").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        let era_cur = self.start_menu.era;
+                        let btn_w = ((ui.available_width() - 18.0) / 4.0).floor().max(64.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for era in Era::ALL {
+                                let active = era == era_cur;
+                                let resp = ui
+                                    .add_sized(
+                                        [btn_w, 26.0],
+                                        egui::Button::new(
+                                            RichText::new(epoch_short_label(era))
+                                                .small()
+                                                .strong()
+                                                .color(if active { TEXT_HEAD } else { TEXT_BODY }),
+                                        )
+                                        .fill(if active {
+                                            Color32::from_rgba_unmultiplied(150, 122, 62, 115)
+                                        } else {
+                                            PILL_BG
+                                        })
+                                        .stroke(Stroke::new(if active { 1.3 } else { 1.0 }, if active { BRASS } else { EDGE_DIM })),
+                                    )
+                                    .on_hover_text(epoch_tooltip(era));
+                                if resp.clicked() {
+                                    pick_era = Some(era);
+                                }
+                            }
+                        });
+
+                        // 3. Playable Nation Selector
+                        ui.add_space(12.0);
+                        let scen = self.start_menu.current_scenario();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("CHOOSE NATION").small().strong().color(BRASS));
+                            if !scen.is_custom {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new("click list or globe").small().color(TEXT_DIM));
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+
+                        if scen.is_custom {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgba_unmultiplied(20, 28, 42, 200))
+                                .stroke(Stroke::new(1.0, BRASS_DIM))
+                                .rounding(egui::Rounding::same(5.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 2.0).max(100.0));
+                                    ui.label(RichText::new("Your Realm — Custom Placement").strong().color(TEXT_HEAD));
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Begin the campaign, then click any land on Earth to found your capital. Four to five regional AI powers will rise around your frontier.",
+                                        )
+                                        .small()
+                                        .color(TEXT_BODY),
+                                    );
+                                });
+                        } else {
+                            let cur_n = self.start_menu.nation_idx;
+                            let row_w = ui.available_width().max(120.0);
+                            for nation in &scen.nations {
+                                let active = nation.index == cur_n;
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), egui::Sense::click());
+                                if ui.is_rect_visible(rect) {
+                                    let hovered = resp.hovered();
+                                    let ncol = c32(nation.color, 1.0);
+                                    let fill = if active {
+                                        Color32::from_rgba_unmultiplied(
+                                            ((nation.color[0] * 75.0) as u8).saturating_add(28),
+                                            ((nation.color[1] * 75.0) as u8).saturating_add(26),
+                                            ((nation.color[2] * 75.0) as u8).saturating_add(28),
+                                            165,
+                                        )
+                                    } else if hovered {
+                                        Color32::from_rgba_unmultiplied(32, 42, 60, 215)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(18, 24, 36, 195)
+                                    };
+                                    let stroke = if active {
+                                        Stroke::new(1.3, BRASS)
+                                    } else if hovered {
+                                        Stroke::new(1.0, BRASS_DIM)
+                                    } else {
+                                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(68, 82, 108, 95))
+                                    };
+                                    let p = ui.painter();
+                                    p.rect(rect, egui::Rounding::same(4.5), fill, stroke);
+                                    let cy = rect.center().y;
+                                    let dot_c = Pos2::new(rect.left() + 14.0, cy);
+                                    p.circle_filled(dot_c, 5.2, ncol);
+                                    p.circle_stroke(
+                                        dot_c,
+                                        5.2,
+                                        Stroke::new(1.1, if active { TEXT_HEAD } else { Color32::from_black_alpha(180) }),
+                                    );
+                                    let name_galley = p.layout_no_wrap(
+                                        nation.name.to_string(),
+                                        FontId::proportional(13.0),
+                                        if active { TEXT_HEAD } else { TEXT_BODY },
+                                    );
+                                    let name_pos = Pos2::new(rect.left() + 26.0, cy - name_galley.size().y * 0.5);
+                                    let name_w = name_galley.size().x;
+                                    p.galley(name_pos, name_galley, if active { TEXT_HEAD } else { TEXT_BODY });
+
+                                    let cap_txt = format!("· {}", nation.capital);
+                                    p.text(
+                                        Pos2::new(rect.left() + 31.0 + name_w, cy),
+                                        Align2::LEFT_CENTER,
+                                        cap_txt,
+                                        FontId::proportional(11.0),
+                                        if active { Color32::from_rgb(218, 212, 196) } else { TEXT_DIM },
+                                    );
+
+                                    p.text(
+                                        Pos2::new(rect.right() - 8.0, cy),
+                                        Align2::RIGHT_CENTER,
+                                        fmt_forces_short(nation),
+                                        FontId::monospace(10.0),
+                                        if active { BRASS } else { TEXT_DIM },
+                                    );
+                                }
+                                let tip = format!("{} — Capital: {}\n{}", nation.name, nation.capital, fmt_forces_long(nation));
+                                if resp.on_hover_text(tip).clicked() {
+                                    pick_nation = Some(nation.index);
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+
+                        // 4. Collapsible Load Saved Game drawer
+                        ui.add_space(10.0);
+                        let load_lbl = if self.start_menu.load_open {
+                            "v Load Saved Game"
+                        } else {
+                            "> Load Saved Game"
+                        };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 24.0],
+                                egui::Button::new(RichText::new(load_lbl).small().color(TEXT_BODY))
+                                    .fill(Color32::from_rgba_unmultiplied(18, 24, 36, 175))
+                                    .stroke(Stroke::new(1.0, EDGE_DIM)),
+                            )
+                            .clicked()
+                        {
+                            self.start_menu.load_open = !self.start_menu.load_open;
+                            if self.start_menu.load_open {
+                                self.start_menu.cached_saves = telemetry::list_saves();
+                            }
+                        }
+                        if self.start_menu.load_open {
+                            ui.add_space(4.0);
+                            if self.start_menu.cached_saves.is_empty() {
+                                ui.label(RichText::new("No saved campaigns in saves/ yet.").small().color(TEXT_DIM));
+                            } else {
+                                for p in self.start_menu.cached_saves.iter().take(12) {
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 22.0],
+                                            egui::Button::new(RichText::new(telemetry::save_label(p)).small()).truncate(),
+                                        )
+                                        .on_hover_text(p.display().to_string())
+                                        .clicked()
+                                    {
+                                        load_path = Some(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                // Pinned bottom Begin Campaign CTA
+                ui.add_space(6.0);
+                let bot_sep = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(bot_sep.left(), bot_sep.top()),
+                        Pos2::new(bot_sep.right(), bot_sep.top()),
+                    ],
+                    Stroke::new(1.0, BRASS_DIM),
+                );
+                ui.add_space(9.0);
+
+                let cta_text = if let Some(n) = self.start_menu.current_nation() {
+                    format!("▶  Begin Campaign as {}", n.name)
+                } else {
+                    "▶  Begin Custom Start".to_string()
+                };
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 38.0],
+                        egui::Button::new(RichText::new(cta_text).size(14.5).strong().color(TEXT_HEAD))
+                            .fill(Color32::from_rgba_unmultiplied(148, 118, 56, 155))
+                            .stroke(Stroke::new(1.5, BRASS)),
+                    )
+                    .on_hover_text("Start campaign paused at Day 0 (Enter)")
+                    .clicked()
+                {
+                    begin_game = true;
+                }
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("New campaigns begin paused — press Space or ▶ when ready")
+                            .size(10.5)
+                            .color(TEXT_DIM),
+                    );
+                });
+            });
+
+        if let Some(idx) = pick_scenario {
+            self.select_start_scenario(idx);
+        }
+        if let Some(era) = pick_era {
+            self.select_start_era(era);
+        }
+        if let Some(nidx) = pick_nation {
+            self.select_start_nation(nidx);
+        }
+        if begin_game {
+            self.begin_selected_campaign();
+        }
+        if let Some(p) = load_path {
+            if let Err(e) = self.load_from(&p) {
+                self.set_toast(format!("Load failed: {e}"), false);
+            }
+        }
+    }
+
+    /// Hit-test a nation on the Start Screen globe preview (capitals first, then territory wash, then nearby cities).
+    fn pick_start_nation_on_globe(&self, screen_pos: Pos2, latlon: Option<(f32, f32)>, rect: Rect) -> Option<usize> {
+        let scen = self.start_menu.current_scenario();
+        if scen.is_custom || scen.nations.is_empty() {
+            return None;
+        }
+        // 1. Capital marker screen-space pick.
+        let mut best_cap: Option<(usize, f32)> = None;
+        for n in &scen.nations {
+            if let Some(sp) = self.screen(n.capital_lat_deg.to_radians(), n.capital_lon_deg.to_radians(), rect) {
+                let d = sp.distance(screen_pos);
+                if d <= 28.0 && best_cap.map_or(true, |b| d < b.1) {
+                    best_cap = Some((n.index, d));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_cap {
+            return Some(idx);
+        }
+        let (lat, lon) = latlon?;
+        // 2. Dominant land influence in the live GPU fluid preview.
+        if let Some((pid, val, _)) = self.snapshot.dominant_land(lat, lon) {
+            if val >= 0.08 && pid < scen.nations.len() {
+                return Some(pid);
+            }
+        }
+        // 3. Fallback: nearest seeded city within 320 km (useful during the first frames of bloom).
+        let mut best_city: Option<(usize, f32)> = None;
+        for ci in &self.campaign.cities {
+            let d = great_circle_km(lat, lon, ci.lat, ci.lon);
+            if d <= 320.0 && ci.owner < scen.nations.len() && best_city.map_or(true, |b| d < b.1) {
+                best_city = Some((ci.owner, d));
+            }
+        }
+        best_city.map(|(pid, _)| pid)
+    }
+
+    fn central_start_preview(&mut self, ctx: &egui::Context) {
+        let mut clicked_nation: Option<usize> = None;
+        let mut hovered_nation: Option<usize> = None;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(6, 9, 15)))
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                if response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Middle) {
+                    self.hud.camera_target = None;
+                    self.hud.camera_dist_target = None;
+                    let d = response.drag_delta();
+                    self.camera.orbit_drag(d.x, d.y, rect.height());
+                }
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.01 {
+                        self.hud.camera_dist_target = None;
+                        self.camera.zoom(scroll);
+                    }
+                }
+                let aspect = rect.width() / rect.height().max(1.0);
+                self.hover = response.hover_pos().and_then(|pos| {
+                    let ndc_x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+                    let ndc_y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+                    self.camera.pick_sphere(ndc_x, ndc_y, aspect)
+                });
+                if let Some(pos) = response.hover_pos() {
+                    hovered_nation = self.pick_start_nation_on_globe(pos, self.hover, rect);
+                }
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        clicked_nation = self.pick_start_nation_on_globe(pos, self.hover, rect);
+                    }
+                }
+
+                let gpu = Arc::clone(&self.gpu);
+                let camera = self.camera;
+                let p = self.start_menu.era.params();
+                let opts = GlobePaintOptions {
+                    show_coasts: true,
+                    show_rivers: true,
+                    show_borders: false,
+                    land_alpha: 0.78,
+                    sea_overlay_alpha: 0.50,
+                    time: self.start.elapsed().as_secs_f32(),
+                    polity_colors: self.campaign.polity_colors(),
+                    suez_open: p.suez_open,
+                    panama_open: p.panama_open,
+                    fog_enabled: false,
+                };
+                ui.painter().add(egui::PaintCallback {
+                    rect,
+                    callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                        if let Ok(g) = gpu.lock() {
+                            g.globe.paint(painter.gl(), &g.sim, &camera, aspect, &opts);
+                        }
+                    })),
+                });
+
+                let painter = ui.painter_at(rect);
+                self.paint_start_preview_markers(&painter, rect, response.hover_pos(), hovered_nation);
+            });
+
+        // Floating top-right selected realm card on the globe pane.
+        let scen = self.start_menu.current_scenario().clone();
+        let era = self.start_menu.era;
+        egui::Area::new(egui::Id::new("start_selected_card"))
+            .anchor(Align2::RIGHT_TOP, [-18.0, 18.0])
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                card_frame(CARD_BG, BRASS_DIM, egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+                    ui.set_min_width(240.0);
+                    if let Some(n) = self.start_menu.current_nation() {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 5.5, c32(n.color, 1.0));
+                            ui.painter().circle_stroke(r.center(), 5.5, Stroke::new(1.2, TEXT_HEAD));
+                            ui.label(RichText::new(n.name).size(15.0).strong().color(TEXT_HEAD));
+                        });
+                        ui.label(
+                            RichText::new(format!("Capital: {}  ·  {}  ·  {}", n.capital, scen.id, era.label()))
+                                .small()
+                                .color(BRASS),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(fmt_forces_long(n)).small().color(TEXT_BODY));
+                    } else {
+                        ui.label(RichText::new("Custom Start").size(15.0).strong().color(TEXT_HEAD));
+                        ui.label(RichText::new(format!("Free Placement  ·  {}", era.label())).small().color(BRASS));
+                        ui.add_space(3.0);
+                        ui.label(RichText::new("Pick any coastline or river valley once you begin").small().color(TEXT_BODY));
+                    }
+                });
+            });
+
+        // Subtle bottom-center interaction hint inside the globe pane (offset right by half the sidebar width).
+        let hint_txt = if scen.is_custom {
+            "Drag to orbit  ·  Scroll to zoom  ·  Press Enter or click Begin to place your capital"
+        } else {
+            "Drag to orbit  ·  Scroll to zoom  ·  Click any realm on the globe to play as it"
+        };
+        egui::Area::new(egui::Id::new("start_globe_hint"))
+            .anchor(Align2::CENTER_BOTTOM, [196.0, -16.0])
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                card_frame(CARD_BG_SOFT, EDGE_DIM, egui::Margin::symmetric(12.0, 5.0)).show(ui, |ui| {
+                    ui.label(RichText::new(hint_txt).small().color(TEXT_DIM));
+                });
+            });
+
+        if let Some(nidx) = clicked_nation {
+            self.select_start_nation(nidx);
+        }
+    }
+
+    fn paint_start_preview_markers(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        hover_pos: Option<Pos2>,
+        hovered_nation: Option<usize>,
+    ) {
+        let scen = self.start_menu.current_scenario();
+        if scen.is_custom {
+            return;
+        }
+        let selected_idx = self.start_menu.nation_idx;
+        let t_anim = self.start.elapsed().as_secs_f32();
+        let c = &self.campaign;
+
+        // 1. Secondary cities & ports as subtle geographic anchors.
+        for ci in &c.cities {
+            if ci.is_capital {
+                continue;
+            }
+            if let Some(sp) = self.screen(ci.lat, ci.lon, rect) {
+                let col = c.polities.get(ci.owner).map_or(TEXT_BODY, |p| c32(lighten(p.color, 0.25), 0.92));
+                let r = if ci.owner == selected_idx { 3.3 } else { 2.4 };
+                painter.circle_filled(sp, r, col);
+                painter.circle_stroke(sp, r, Stroke::new(0.8, Color32::from_black_alpha(170)));
+            }
+        }
+        for pt in &c.ports {
+            if let Some(sp) = self.screen(pt.land_lat, pt.land_lon, rect) {
+                let col = c.polities.get(pt.owner).map_or(TEXT_BODY, |p| c32(lighten(p.color, 0.35), 0.85));
+                painter.circle_stroke(sp, 2.8, Stroke::new(1.1, col));
+            }
+        }
+
+        // 2. Capital stars & nation nameplates (draw selected last so it always sits on top).
+        let mut order: Vec<usize> = (0..scen.nations.len()).collect();
+        order.sort_by_key(|&i| (i == selected_idx, Some(i) == hovered_nation));
+        let mut placed_labels: Vec<Rect> = Vec::new();
+
+        for idx in order {
+            let n = &scen.nations[idx];
+            let Some(sp) = self.screen(n.capital_lat_deg.to_radians(), n.capital_lon_deg.to_radians(), rect) else {
+                continue;
+            };
+            let is_sel = idx == selected_idx;
+            let is_hov = hovered_nation == Some(idx);
+            let ncol = c32(n.color, 1.0);
+            let bright = c32(lighten(n.color, 0.45), 1.0);
+
+            if is_sel {
+                let pulse = 0.5 + 0.5 * (t_anim * 3.0).sin();
+                painter.circle_stroke(
+                    sp,
+                    12.5 + 4.5 * pulse,
+                    Stroke::new(1.6, Color32::from_rgba_unmultiplied(212, 178, 108, (185.0 - 75.0 * pulse) as u8)),
+                );
+                painter.circle_stroke(sp, 9.5, Stroke::new(1.8, BRASS));
+            } else if is_hov {
+                painter.circle_stroke(sp, 9.5, Stroke::new(1.4, bright));
+            }
+
+            let star_pts = star(sp, if is_sel { 7.8 } else { 6.2 }, if is_sel { 3.5 } else { 2.8 });
+            painter.add(egui::Shape::convex_polygon(
+                star_pts,
+                if is_sel { BRASS } else { bright },
+                Stroke::new(1.1, Color32::from_black_alpha(220)),
+            ));
+            painter.circle_filled(sp, 2.2, ncol);
+
+            // Nation pill label with simple vertical collision avoidance.
+            let label = if is_sel {
+                format!("★ {}", n.name)
+            } else {
+                n.name.to_string()
+            };
+            let font = FontId::proportional(if is_sel { 12.5 } else { 11.5 });
+            let galley = painter.layout_no_wrap(label, font, if is_sel { TEXT_HEAD } else { TEXT_BODY });
+            let pad = egui::vec2(7.0, 3.0);
+            let pill_size = galley.size() + pad * 2.0;
+            let mut pill_min = Pos2::new(sp.x - pill_size.x * 0.5, sp.y - 12.0 - pill_size.y);
+            let mut pill_rect = Rect::from_min_size(pill_min, pill_size);
+            if placed_labels.iter().any(|r| r.intersects(pill_rect)) {
+                pill_min = Pos2::new(sp.x - pill_size.x * 0.5, sp.y + 12.0);
+                pill_rect = Rect::from_min_size(pill_min, pill_size);
+            }
+            for _ in 0..4 {
+                if let Some(hit) = placed_labels.iter().find(|r| r.intersects(pill_rect)) {
+                    pill_rect = pill_rect.translate(egui::vec2(0.0, hit.bottom() - pill_rect.top() + 3.0));
+                } else {
+                    break;
+                }
+            }
+            let bg = if is_sel {
+                Color32::from_rgba_unmultiplied(24, 28, 38, 238)
+            } else if is_hov {
+                Color32::from_rgba_unmultiplied(20, 26, 38, 228)
+            } else {
+                Color32::from_rgba_unmultiplied(12, 16, 24, 210)
+            };
+            let border = if is_sel {
+                Stroke::new(1.4, BRASS)
+            } else if is_hov {
+                Stroke::new(1.2, bright)
+            } else {
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(ncol.r(), ncol.g(), ncol.b(), 170))
+            };
+            painter.rect(pill_rect, egui::Rounding::same(4.0), bg, border);
+            painter.galley(pill_rect.min + pad, galley, if is_sel { TEXT_HEAD } else { TEXT_BODY });
+            placed_labels.push(pill_rect);
+        }
+
+        // 3. Hover tooltip near cursor when hovering a nation on the globe.
+        if let (Some(hp), Some(hidx)) = (hover_pos, hovered_nation) {
+            if let Some(n) = scen.nations.get(hidx) {
+                let txt = if hidx == selected_idx {
+                    format!("{} (Selected)  ·  Capital: {}", n.name, n.capital)
+                } else {
+                    format!("Click to play as {}  ·  Capital: {}", n.name, n.capital)
+                };
+                let galley = painter.layout_no_wrap(txt, FontId::proportional(11.5), TEXT_HEAD);
+                let pad = egui::vec2(8.0, 4.0);
+                let size = galley.size() + pad * 2.0;
+                let mut pos = hp + egui::vec2(14.0, 14.0);
+                if pos.x + size.x > rect.right() - 10.0 {
+                    pos.x = hp.x - size.x - 10.0;
+                }
+                if pos.y + size.y > rect.bottom() - 10.0 {
+                    pos.y = hp.y - size.y - 10.0;
+                }
+                let tip_rect = Rect::from_min_size(pos, size);
+                painter.rect(
+                    tip_rect,
+                    egui::Rounding::same(4.0),
+                    CARD_BG,
+                    Stroke::new(1.0, c32(lighten(n.color, 0.35), 0.9)),
+                );
+                painter.galley(tip_rect.min + pad, galley, TEXT_HEAD);
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -6981,6 +7972,21 @@ impl eframe::App for App {
             self.gpu_frame(&gl, real_dt);
             self.gpu_ms += (t.elapsed().as_secs_f32() * 1000.0 - self.gpu_ms) * 0.1;
         }
+        self.step_camera_focus(real_dt);
+
+        if self.screen == Screen::Start {
+            self.start_screen_panel(ctx);
+            self.central_start_preview(ctx);
+            self.debug_panel(ctx);
+            self.autoshot(ctx);
+            if self.bloom_left == 0 && self.hud.camera_target.is_none() && self.hud.camera_dist_target.is_none() {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         // Keep the selection valid (units die, merge, cities flip).
         let me = self.player();
         match &self.selection {
@@ -7008,7 +8014,6 @@ impl eframe::App for App {
                 self.ribbons_dirty = true;
             }
         }
-        self.step_camera_focus(real_dt);
         self.top_bar(ctx);
         self.central(ctx);
         if !self.hud.summary.open {

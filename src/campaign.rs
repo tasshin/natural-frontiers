@@ -1451,6 +1451,26 @@ pub const PROACTIVE_SUBSIDY_LOYALTY_DAYS: f64 = 45.0;
 pub const GOODWILL_DECAY_PER_DAY: f32 = 0.15;
 /// Maximum absolute diplomatic goodwill modifier.
 pub const GOODWILL_MAX: f32 = 50.0;
+/// Cap on the opinion penalty from foreign peacetime armies on a realm's soil.
+pub const TRESPASS_MAX: f32 = 40.0;
+/// A peacetime foreign army this close (km) to a City / Port is on the realm's doorstep.
+pub const TRESPASS_SITE_KM: f32 = 150.0;
+/// Grievance per sim-day from one standard corps parked on a realm's doorstep.
+pub const TRESPASS_GAIN_PER_DAY: f32 = 1.0;
+/// Grievance multiplier for an army inside a realm's territory but away from its sites.
+pub const TRESPASS_TERRITORY_MULT: f32 = 0.4;
+/// Grievance multiplier for an army merely marching through (has waypoints).
+pub const TRESPASS_TRANSIT_MULT: f32 = 0.35;
+/// Grievance fade per sim-day once no foreign troops remain.
+pub const TRESPASS_DECAY_PER_DAY: f32 = 0.25;
+/// Grievance level at which a realm formally protests foreign troops.
+pub const TRESPASS_PROTEST_LEVEL: f32 = 10.0;
+/// Weight of a peaceful foreign army near our sites relative to a wartime enemy (AI defense).
+pub const TRESPASS_WATCH_WEIGHT: f32 = 0.4;
+/// Grievance at which an AI starts garrisoning against a peacetime realm's armies.
+pub const TRESPASS_WATCH_GRIEVANCE: f32 = 3.0;
+/// AI watches peaceful foreign armies within this distance (km) of its sites.
+pub const TRESPASS_WATCH_KM: f32 = 250.0;
 /// Goodwill boost granted by satisfying a strained ally's subsidy demand.
 pub const SUBSIDY_DEMAND_GOODWILL: f32 = 25.0;
 /// Goodwill boost granted by sending a proactive subsidy gift.
@@ -1503,6 +1523,10 @@ pub struct DipRelation {
     /// Sim-day until which proactive subsidies between this pair are on cooldown.
     #[serde(default)]
     pub subsidy_cd_until: f64,
+    /// Directional grievance (`0..TRESPASS_MAX`) held by the row realm against the
+    /// column realm for parking peacetime armies on its soil or beside its sites.
+    #[serde(default)]
+    pub trespass: f32,
 }
 
 impl DipRelation {
@@ -1520,6 +1544,7 @@ impl DipRelation {
             goodwill: 0.0,
             loyalty_until: 0.0,
             subsidy_cd_until: 0.0,
+            trespass: 0.0,
         }
     }
 }
@@ -1563,6 +1588,8 @@ pub struct OpinionBreakdown {
     pub hegemon_mod: f32,
     pub state_mod: f32,
     pub goodwill_mod: f32,
+    /// Grievance from peacetime armies parked on either realm's soil (`<= 0`).
+    pub trespass_mod: f32,
     pub total: f32,
 }
 
@@ -4000,6 +4027,14 @@ impl Campaign {
             .map_or(0.0, |rel| rel.goodwill)
     }
 
+    /// Grievance realm `victim` holds against `intruder` for peacetime troops on its soil.
+    pub fn trespass_grievance(&self, victim: usize, intruder: usize) -> f32 {
+        self.relations
+            .get(victim)
+            .and_then(|r| r.get(intruder))
+            .map_or(0.0, |rel| rel.trespass)
+    }
+
     fn adjust_goodwill(&mut self, a: usize, b: usize, delta: f32) {
         if a == b || a >= self.polities.len() || b >= self.polities.len() {
             return;
@@ -4317,7 +4352,9 @@ impl Campaign {
             DipState::War => -45.0,
         };
         let goodwill_mod = self.relation_goodwill(a, b);
-        let total = (base + friction_pen + shared_enemies + hegemon_mod + state_mod + goodwill_mod).clamp(-100.0, 100.0);
+        let trespass_mod = -(self.trespass_grievance(a, b) + self.trespass_grievance(b, a)).min(TRESPASS_MAX);
+        let total =
+            (base + friction_pen + shared_enemies + hegemon_mod + state_mod + goodwill_mod + trespass_mod).clamp(-100.0, 100.0);
         OpinionBreakdown {
             base,
             friction_pen,
@@ -4325,6 +4362,7 @@ impl Campaign {
             hegemon_mod,
             state_mod,
             goodwill_mod,
+            trespass_mod,
             total,
         }
     }
@@ -10345,6 +10383,85 @@ impl Campaign {
 
     // ---- Regional AI ------------------------------------------------------
 
+    /// Build (or fade) each realm's grievance against peacetime foreign armies
+    /// parked beside its Cities / Ports or inside its territory. Allies and
+    /// realms already at war are exempt; the resulting `trespass` feeds opinion.
+    fn update_trespass(&mut self, snap: &FieldSnapshot, dt: f32) {
+        let n = self.polities.len();
+        if n == 0 || self.relations.len() != n {
+            return;
+        }
+        let mut pressure = vec![vec![0.0f32; n]; n];
+        for a in self.armies.iter().filter(|a| !a.embarked && a.men_k > 0.2 && a.owner < n) {
+            let o = a.owner;
+            let field = snap.sample_land(a.lat, a.lon);
+            let mut hit = vec![0.0f32; n];
+            let mut at_home = false;
+            for (owner, lat, lon) in self
+                .cities
+                .iter()
+                .map(|c| (c.owner, c.lat, c.lon))
+                .chain(self.ports.iter().map(|p| (p.owner, p.land_lat, p.land_lon)))
+            {
+                if owner < n && great_circle_km(a.lat, a.lon, lat, lon) < TRESPASS_SITE_KM {
+                    if owner == o || self.dip_state(owner, o) == DipState::Alliance {
+                        at_home = true;
+                    } else {
+                        hit[owner] = 1.0;
+                    }
+                }
+            }
+            // A garrison standing at its own (or an ally's) frontier site is not trespassing.
+            if at_home {
+                continue;
+            }
+            for (v, h) in hit.iter_mut().enumerate() {
+                if v == o || *h > 0.0 {
+                    continue;
+                }
+                let ours = field[v.min(MAX_POLITIES - 1)];
+                let theirs = field[o.min(MAX_POLITIES - 1)];
+                if v < MAX_POLITIES && ours >= SUPPLIED_LEVEL && ours > theirs {
+                    *h = TRESPASS_TERRITORY_MULT;
+                }
+            }
+            let transit = if a.waypoints.is_empty() { 1.0 } else { TRESPASS_TRANSIT_MULT };
+            let power = army_power(a);
+            for (v, h) in hit.into_iter().enumerate() {
+                if h > 0.0 && self.dip_state(v, o) == DipState::Peace {
+                    pressure[v][o] += h * transit * power;
+                }
+            }
+        }
+        let player = self.live_player();
+        let mut protests: Vec<(usize, usize)> = Vec::new();
+        for v in 0..n {
+            for o in 0..n {
+                if v == o {
+                    continue;
+                }
+                let rel = &mut self.relations[v][o];
+                let before = rel.trespass;
+                let p = pressure[v][o];
+                rel.trespass = if p > 0.0 {
+                    (before + TRESPASS_GAIN_PER_DAY * p * dt).min(TRESPASS_MAX)
+                } else {
+                    (before - TRESPASS_DECAY_PER_DAY * dt).max(0.0)
+                };
+                if before < TRESPASS_PROTEST_LEVEL && rel.trespass >= TRESPASS_PROTEST_LEVEL && player == Some(o) {
+                    protests.push((v, o));
+                }
+            }
+        }
+        for (v, o) in protests {
+            let vn = self.polity_name(v).to_string();
+            self.push_log(
+                Some(o),
+                format!("{vn} protests your troops on its soil (opinion falling while they stay)."),
+            );
+        }
+    }
+
     fn run_ai(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, dt: f32) {
         let n = self.polities.len();
         if n == 0 {
@@ -10363,6 +10480,7 @@ impl Campaign {
                 }
             }
         }
+        self.update_trespass(snap, dt);
         // Expire stale diplomatic proposals (unanswered subsidy demands break the alliance).
         let now = self.sim_days;
         let mut expired_demands: Vec<(usize, usize, u32)> = Vec::new();
@@ -11638,6 +11756,51 @@ impl Campaign {
         }
         threats.sort_by(|a, b| b.score.total_cmp(&a.score));
 
+        // Peacetime foreign armies parked near our sites: not enemies (never sallied
+        // against), but worth garrisoning the threatened site at reduced weight.
+        let mut watch: Vec<SiteThreat> = Vec::new();
+        {
+            // Only realms we already hold a real grievance against (not passing columns
+            // or frontier garrisons standing at their own sites).
+            let intruders: Vec<(f32, f32, f32)> = self
+                .armies
+                .iter()
+                .filter(|a| {
+                    a.owner != pid
+                        && !a.embarked
+                        && self.dip_state(pid, a.owner) == DipState::Peace
+                        && self.trespass_grievance(pid, a.owner) >= TRESPASS_WATCH_GRIEVANCE
+                        && self.polity_sees_point(snap, pid, a.lat, a.lon)
+                })
+                .map(|a| (a.lat, a.lon, a.men_k))
+                .collect();
+            for &(sl, so, _) in &all_my_sites {
+                let mut score = 0.0_f32;
+                let mut men = 0.0_f32;
+                for &(al, ao, m) in &intruders {
+                    let d = great_circle_km(sl, so, al, ao);
+                    if d < TRESPASS_WATCH_KM {
+                        score += TRESPASS_WATCH_WEIGHT * (m / TARGET_ARMY_LEVY_K) * (1.0 - d / TRESPASS_WATCH_KM);
+                        men += m;
+                    }
+                }
+                if score > 0.05 && !threats.iter().any(|t| great_circle_km(t.lat, t.lon, sl, so) < 100.0) {
+                    watch.push(SiteThreat {
+                        lat: sl,
+                        lon: so,
+                        siege: 0.0,
+                        score,
+                        // Cover most of their strength: enough to hold the walls, not to start a war.
+                        enemy_men: men * 0.75,
+                        enemy_id: None,
+                        enemy_pos: None,
+                    });
+                }
+            }
+            watch.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+        let watch_men: f32 = watch.iter().map(|t| t.enemy_men).fold(0.0, f32::max);
+
         // ---- 0. Housekeeping: research patronage, consolidate remnants, shed units when broke ----
         self.ai_manage_research(pid, !threats.is_empty());
         for _ in 0..2 {
@@ -11705,12 +11868,13 @@ impl Campaign {
             || war_emergency
             || (under_threat && my_armies < war_army_cap && (my_armies < 2 || health >= 0.22))
             || (at_war && !holding_for_econ && my_armies < war_army_cap && (my_armies < 2 || health >= 0.24))
-            || (!at_war && !holding_for_econ && my_armies < peace_army_cap);
+            || (!at_war && !holding_for_econ && my_armies < peace_army_cap)
+            || (watch_men > 0.0 && watch_men > my_total_men && my_armies < peace_army_cap);
         let army_headroom = net >= AI_ARMY_MIN_NET;
         let want_army = allow_more_armies
             && treasury > ARMY_COST + reserve
             && (army_headroom || existential || war_emergency)
-            && (war_emergency || under_threat || at_war || roll < 0.55);
+            && (war_emergency || under_threat || at_war || watch_men > my_total_men || roll < 0.55);
         let fleet_funds = treasury > FLEET_COST + 0.4 * reserve;
         let allow_more_fleets = (escort && my_fleets < war_fleet_cap)
             || (at_war && !holding_for_econ && my_fleets < war_fleet_cap)
@@ -12016,8 +12180,9 @@ impl Campaign {
         // AI armies stay in `Hold` posture by default so garrisons keep city walls and trenches;
         // 2b/2c issue explicit pursuit orders whenever the AI decides to sally or intercept.
 
-        // 2b. Coordinated multi-corps defense of EVERY under-covered threatened site.
-        for t in &threats {
+        // 2b. Coordinated multi-corps defense of EVERY under-covered threatened site
+        // (wartime threats first, then peacetime foreign armies on our doorstep).
+        for t in threats.iter().chain(watch.iter()) {
             if routes_used >= AI_ROUTE_BUDGET {
                 break;
             }
@@ -16671,5 +16836,104 @@ mod tests {
         c.on_snapshot(&snap);
         c.tick(1.0, w, &snap);
         assert_eq!(c.relations.len(), MAX_POLITIES);
+    }
+
+    #[test]
+    fn peacetime_troops_on_doorstep_build_trespass_grievance_that_fades() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        c.fog_enabled = false;
+        let me = c.player_id();
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        c.set_relation_state(me, rus, DipState::Peace, 0.0);
+        let ti = c.cities.iter().position(|x| x.owner == rus).unwrap();
+        let (tlat, tlon) = (c.cities[ti].lat, c.cities[ti].lon);
+        let snap = fake_snapshot(&c);
+        c.armies.clear();
+        let op0 = c.opinion(me, rus);
+
+        c.seed_army(w, me, "Uninvited Guests", (tlat, tlon));
+        for _ in 0..12 {
+            c.update_trespass(&snap, 1.0);
+        }
+        let g = c.trespass_grievance(rus, me);
+        assert!(g > 8.0, "a parked corps should anger its host (grievance {g:.1})");
+        assert_eq!(c.trespass_grievance(me, rus), 0.0, "grievance is held by the host only");
+        assert!(c.opinion(me, rus) < op0 - 8.0, "opinion falls with the grievance");
+        assert!(
+            c.log.iter().any(|l| l.polity == Some(me) && l.text.contains("protests your troops")),
+            "player is told the host is protesting"
+        );
+
+        for _ in 0..200 {
+            c.update_trespass(&snap, 1.0);
+        }
+        assert_eq!(c.trespass_grievance(rus, me), TRESPASS_MAX, "grievance is capped");
+        assert!(c.opinion_breakdown(me, rus).trespass_mod >= -TRESPASS_MAX);
+
+        // Allies may garrison each other; wars already count as hostility.
+        for state in [DipState::Alliance, DipState::War] {
+            c.relations[rus][me].trespass = 5.0;
+            c.set_relation_state(me, rus, state, 0.0);
+            c.update_trespass(&snap, 1.0);
+            assert!(c.trespass_grievance(rus, me) < 5.0, "{state:?}: no new grievance, only fading");
+        }
+
+        // Withdrawn troops: the grievance fades over a few months.
+        c.set_relation_state(me, rus, DipState::Peace, 0.0);
+        c.relations[rus][me].trespass = TRESPASS_MAX;
+        c.armies.clear();
+        for _ in 0..30 {
+            c.update_trespass(&snap, 1.0);
+        }
+        let g = c.trespass_grievance(rus, me);
+        assert!(g < TRESPASS_MAX && g > 0.0, "fades gradually ({g:.1})");
+        for _ in 0..200 {
+            c.update_trespass(&snap, 1.0);
+        }
+        assert_eq!(c.trespass_grievance(rus, me), 0.0);
+    }
+
+    #[test]
+    fn ai_garrisons_site_against_peacetime_foreign_army_without_attacking() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        c.fog_enabled = false;
+        let me = c.player_id();
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        c.set_relation_state(me, rus, DipState::Peace, 0.0);
+        // A Russian city far from where its own corps stands.
+        let cap = c.cities.iter().find(|x| x.owner == rus && x.is_capital).map(|x| (x.lat, x.lon)).unwrap();
+        let ti = c
+            .cities
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.owner == rus)
+            .max_by(|a, b| {
+                great_circle_km(a.1.lat, a.1.lon, cap.0, cap.1).total_cmp(&great_circle_km(b.1.lat, b.1.lon, cap.0, cap.1))
+            })
+            .map(|(k, _)| k)
+            .unwrap();
+        let (tlat, tlon) = (c.cities[ti].lat, c.cities[ti].lon);
+        assert!(great_circle_km(tlat, tlon, cap.0, cap.1) > 300.0);
+        let snap = fake_snapshot(&c);
+        c.armies.clear();
+        c.seed_army(w, rus, "Home Guard", cap);
+        c.seed_army(w, me, "Uninvited Guests", (tlat, tlon));
+        let rid = c.armies.iter().find(|a| a.owner == rus).unwrap().id;
+        c.armies.iter_mut().for_each(|a| a.order_cooldown = 0.0);
+        c.polities[rus].treasury = 0.0; // no fresh levies: the existing corps must respond
+        // Freshly arrived: no grievance yet, so no reaction.
+        c.ai_act(w, &snap, rus);
+        assert!(c.army(rid).unwrap().waypoints.is_empty(), "a passing column is not yet a threat");
+        for _ in 0..6 {
+            c.update_trespass(&snap, 1.0);
+        }
+        c.ai_act(w, &snap, rus);
+        let a = c.army(rid).unwrap();
+        assert!(a.pursue.is_none(), "never sally against a realm we are at peace with");
+        let dest = a.waypoints.last().map(|w| (w.0, w.1)).expect("corps marches to cover the threatened city");
+        assert!(great_circle_km(dest.0, dest.1, tlat, tlon) < 160.0, "garrisons the city the foreigners sit beside");
+        assert_eq!(c.dip_state(me, rus), DipState::Peace);
     }
 }

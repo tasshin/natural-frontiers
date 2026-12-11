@@ -5150,6 +5150,19 @@ impl App {
                                                             .color(if bd.goodwill_mod > 0.0 { GOOD } else { BAD }),
                                                     );
                                                 }
+                                                if bd.trespass_mod < -0.5 {
+                                                    let lbl = if c.trespass_grievance(i, me) >= c.trespass_grievance(me, i) {
+                                                        "Our troops on their soil: "
+                                                    } else {
+                                                        "Their troops on our soil: "
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!("{lbl}{:+.0}", bd.trespass_mod))
+                                                            .small()
+                                                            .monospace()
+                                                            .color(BAD),
+                                                    );
+                                                }
                                             });
 
                                         let fr = c.border_friction(me, i);

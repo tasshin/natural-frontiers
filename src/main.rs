@@ -8,9 +8,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::campaign::{
-    destination, fmt_men, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, ProposalKind, PursuitTarget, SupplyStatus,
-    TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM,
-    MAX_CORPS_MEN_K, MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM,
+    destination, fmt_men, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, OverlandTrunk, ProposalKind, PursuitTarget,
+    SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS,
+    LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM,
     TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
@@ -76,7 +76,7 @@ impl Tool {
             Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
             Tool::BuildFleet => "Click near your Port (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
             Tool::RaiseScout => "Click near your City or Port (120 km). 1k fast riders, wide sight (+35% on high ground); no influence, fragile if caught.",
-            Tool::BuildRoad => "Click your City/Port as origin, then a friendly/allied City or Port to lay a Stone Highway or Railway (boosts speed, supply & influence flow).",
+            Tool::BuildRoad => "Click your City/Port as origin, then a domestic, allied, or peaceful City/Port to lay a Stone Highway or Railway (boosts overland trade, march speed & influence).",
         }
     }
 }
@@ -417,6 +417,21 @@ fn trunk_chain(c: &Campaign, t: &TradeTrunk) -> String {
         .map(name)
         .collect::<Vec<_>>()
         .join(" > ")
+}
+
+fn overland_trunk_chain(c: &Campaign, t: &OverlandTrunk) -> String {
+    let name = |s: SiteRef| c.site_info(s).map_or_else(|| "?".to_string(), |x| x.3);
+    std::iter::once(t.from)
+        .chain(t.via.iter().copied())
+        .chain(std::iter::once(t.to))
+        .map(name)
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
+/// Overland road/rail cargo (gold/day) mapped to a 0..1 ribbon volume.
+fn road_volume(cargo_value: f32) -> f32 {
+    (cargo_value.max(0.0) / 0.9).sqrt().min(1.0)
 }
 
 fn lighten(c: [f32; 3], t: f32) -> [f32; 3] {
@@ -1156,7 +1171,7 @@ impl App {
         }
     }
 
-    /// Overland road & railway ribbons for the globe renderer.
+    /// Overland road & railway ribbons for the globe renderer, scaled crisply by overland cargo.
     fn road_ribbons(&self) -> Vec<RibbonPath> {
         let mut out = Vec::new();
         for r in &self.campaign.roads {
@@ -1164,9 +1179,27 @@ impl App {
             if pts.len() < 2 {
                 continue;
             }
+            let vol = road_volume(r.cargo_value);
+            let h = r.throughput.clamp(0.0, 1.0);
             let (col, thr, w) = match r.tier {
-                RoadTier::Road => ([0.86, 0.74, 0.48, 0.85], 0.2, 0.85),
-                RoadTier::Rail => ([0.88, 0.86, 0.80, 0.94], 0.85, 1.10),
+                RoadTier::Road => {
+                    let c = [
+                        0.78 + 0.18 * vol,
+                        0.66 + 0.18 * vol,
+                        0.44 + 0.12 * vol,
+                        0.86 + 0.12 * vol,
+                    ];
+                    (c, 0.05 + 0.40 * h, 0.64 + 0.68 * vol)
+                }
+                RoadTier::Rail => {
+                    let c = [
+                        0.78 + 0.18 * vol,
+                        0.80 + 0.17 * vol,
+                        0.82 + 0.16 * vol,
+                        0.92 + 0.08 * vol,
+                    ];
+                    (c, 0.55 + 0.45 * h, 0.86 + 0.74 * vol)
+                }
             };
             out.push(RibbonPath {
                 points: pts,
@@ -1871,10 +1904,18 @@ impl App {
                     self.set_toast("Research Imperial Highways [T] to build Roads", false);
                     return;
                 };
-                // Pick nearest friendly/allied City or Port within 120 km of the click.
+                // Pick nearest non-hostile City or Port within 120 km of the click.
+                // Starting a new corridor prefers your own site; completing one allows domestic, allied, or peaceful targets.
                 let mut best: Option<(f32, SiteRef, String)> = None;
+                let eligible = |owner: usize| -> bool {
+                    if self.hud.road_from.is_none() {
+                        owner == me
+                    } else {
+                        !self.campaign.are_at_war(me, owner)
+                    }
+                };
                 for ci in &self.campaign.cities {
-                    if self.campaign.is_friendly(me, ci.owner) {
+                    if eligible(ci.owner) {
                         let d = great_circle_km(lat, lon, ci.lat, ci.lon);
                         if d <= 120.0 && best.as_ref().map_or(true, |b| d < b.0) {
                             best = Some((d, SiteRef::City(ci.id), ci.name.clone()));
@@ -1882,7 +1923,7 @@ impl App {
                     }
                 }
                 for pt in &self.campaign.ports {
-                    if self.campaign.is_friendly(me, pt.owner) {
+                    if eligible(pt.owner) {
                         let d = great_circle_km(lat, lon, pt.land_lat, pt.land_lon);
                         if d <= 120.0 && best.as_ref().map_or(true, |b| d < b.0) {
                             best = Some((d, SiteRef::Port(pt.id), pt.name.clone()));
@@ -1890,7 +1931,12 @@ impl App {
                     }
                 }
                 let Some((_, clicked, cname)) = best else {
-                    self.set_toast("Click a friendly City or Port to connect with a Road/Rail", false);
+                    let msg = if self.hud.road_from.is_none() {
+                        "Click one of your own Cities or Ports to start a Road/Rail"
+                    } else {
+                        "Click a domestic, allied, or peaceful City or Port to connect"
+                    };
+                    self.set_toast(msg, false);
                     return;
                 };
                 if let Some(from) = self.hud.road_from {
@@ -4615,6 +4661,14 @@ impl App {
                     ))
                     .small(),
                 );
+                if ci.road_trade > 0.005 || ci.road_transit > 0.005 {
+                    let txt = if ci.road_transit > 0.005 {
+                        format!("Overland trade +{:.2}/d  •  Transit +{:.2}/d", ci.road_trade, ci.road_transit)
+                    } else {
+                        format!("Overland trade +{:.2}/d", ci.road_trade)
+                    };
+                    ui.label(RichText::new(txt).small().color(GOOD));
+                }
                 if let Some((ref hub, hub_owner)) = c.city_shadow(ci.id) {
                     let who = if hub_owner == ci.owner {
                         hub.clone()
@@ -4687,10 +4741,14 @@ impl App {
                             ui.add_space(4.0);
                             ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
                             ui.horizontal_wrapped(|ui| {
-                                for (to, name, cost, km, is_upg) in cands.into_iter().take(4) {
+                                for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
                                     let afford = c.polities[me].treasury >= cost;
                                     let verb = if is_upg { "Upgrade >" } else { ">" };
-                                    let lbl = format!("{verb} {name} (~{cost:.0}g)");
+                                    let lbl = if est_tr >= 0.02 {
+                                        format!("{verb} {name} (~{cost:.0}g, +{est_tr:.2}/d)")
+                                    } else {
+                                        format!("{verb} {name} (~{cost:.0}g)")
+                                    };
                                     let btn = ui.add_enabled(
                                         afford,
                                         egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
@@ -4699,7 +4757,11 @@ impl App {
                                         RoadTier::Road => "2x march for all realms",
                                         RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
                                     };
-                                    let tip = format!("{} to {name} (~{km:.0} km)  •  {spd_note}  •  Upkeep -{:.2}/d", tier.label(), tier.upkeep());
+                                    let tip = format!(
+                                        "{} to {name} (~{km:.0} km)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
+                                        tier.label(),
+                                        tier.upkeep()
+                                    );
                                     if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                                         build_road_link = Some((from, to, tier));
                                     }
@@ -4772,13 +4834,15 @@ impl App {
                         .small()
                         .color(wealth_col),
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Own trade +{:.2}/d  •  Transit cargo +{:.2}/d",
-                        p.own_trade, p.transit_cargo
-                    ))
-                    .small(),
-                );
+                let trade_line = if p.road_trade > 0.005 {
+                    format!(
+                        "Sea trade +{:.2}/d  •  Transit +{:.2}/d  •  Overland +{:.2}/d",
+                        p.own_trade, p.transit_cargo, p.road_trade
+                    )
+                } else {
+                    format!("Own trade +{:.2}/d  •  Transit cargo +{:.2}/d", p.own_trade, p.transit_cargo)
+                };
+                ui.label(RichText::new(trade_line).small());
                 ui.label(
                     RichText::new(format!("Lane feed {:.2}  •  Blockade {:.0}%", p.incoming_lane_feed, p.blockade * 100.0))
                         .small(),
@@ -4846,10 +4910,14 @@ impl App {
                             ui.add_space(4.0);
                             ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
                             ui.horizontal_wrapped(|ui| {
-                                for (to, name, cost, km, is_upg) in cands.into_iter().take(4) {
+                                for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
                                     let afford = c.polities[me].treasury >= cost;
                                     let verb = if is_upg { "Upgrade >" } else { ">" };
-                                    let lbl = format!("{verb} {name} (~{cost:.0}g)");
+                                    let lbl = if est_tr >= 0.02 {
+                                        format!("{verb} {name} (~{cost:.0}g, +{est_tr:.2}/d)")
+                                    } else {
+                                        format!("{verb} {name} (~{cost:.0}g)")
+                                    };
                                     let btn = ui.add_enabled(
                                         afford,
                                         egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
@@ -4858,7 +4926,11 @@ impl App {
                                         RoadTier::Road => "2x march for all realms",
                                         RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
                                     };
-                                    let tip = format!("{} to {name} (~{km:.0} km)  •  {spd_note}  •  Upkeep -{:.2}/d", tier.label(), tier.upkeep());
+                                    let tip = format!(
+                                        "{} to {name} (~{km:.0} km)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
+                                        tier.label(),
+                                        tier.upkeep()
+                                    );
                                     if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                                         build_road_link = Some((from, to, tier));
                                     }
@@ -5351,6 +5423,90 @@ impl App {
             }
             if let Some((la, lo)) = l.min_security_pos {
                 detail.push_str(&format!("  •  choke {}", fmt_latlon(la, lo, 1)));
+            }
+            ui.label(RichText::new(detail).small().color(TEXT_DIM));
+        }
+
+        // Overland trade trunks & road/rail corridors.
+        let mut my_roads: Vec<_> = c
+            .roads
+            .iter()
+            .filter(|r| {
+                r.owner == me
+                    || c.site_info(r.from).is_some_and(|x| x.0 == me)
+                    || c.site_info(r.to).is_some_and(|x| x.0 == me)
+            })
+            .collect();
+        my_roads.sort_by(|a, b| b.cargo_value.total_cmp(&a.cargo_value));
+        let my_overland: Vec<&OverlandTrunk> = c
+            .overland_trunks
+            .iter()
+            .filter(|t| t.from_owner == me || t.to_owner == me)
+            .collect();
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "OVERLAND ROADS & RAIL ({})  •  +{:.2}/d",
+                my_roads.len(),
+                c.polities.get(me).map_or(0.0, |p| p.overland_trade_income)
+            ))
+            .small()
+            .strong()
+            .color(TEXT_DIM),
+        );
+        if my_roads.is_empty() {
+            ui.label(
+                RichText::new("Build Stone Highways or Railways [7] between cities/ports (domestic, allied, or peaceful) to earn overland trade.")
+                    .small()
+                    .color(TEXT_DIM),
+            );
+        }
+        if !my_overland.is_empty() {
+            ui.label(RichText::new("Overland trunks").small().color(TEXT_DIM));
+            for t in my_overland.iter().take(5) {
+                let col = if t.throughput > 0.6 { TEXT_HEAD } else if t.throughput > 0.2 { WARN } else { BAD };
+                let my_share = if t.from_owner == me && t.to_owner == me { t.value } else { 0.5 * t.value };
+                let tag = if t.all_rail { "[Rail]" } else { "[Road]" };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{tag} {}", overland_trunk_chain(c, t))).small().color(col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("+{my_share:.2}/d")).small().strong().color(GOOD));
+                    });
+                });
+            }
+            if my_overland.len() > 5 {
+                let rest: f32 = my_overland[5..]
+                    .iter()
+                    .map(|t| if t.from_owner == me && t.to_owner == me { t.value } else { 0.5 * t.value })
+                    .sum();
+                ui.label(RichText::new(format!("…{} more  +{rest:.2}/d", my_overland.len() - 5)).small().color(TEXT_DIM));
+            }
+            ui.add_space(2.0);
+        }
+        let sname = |s: SiteRef| c.site_info(s).map_or_else(|| "?".to_string(), |x| x.3);
+        for r in my_roads {
+            let col = if r.throughput > 0.6 {
+                GOOD
+            } else if r.throughput > 0.2 {
+                WARN
+            } else {
+                BAD
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} - {}", sname(r.from), sname(r.to))).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:.0}%", r.throughput * 100.0)).small().strong().color(col));
+                    let cargo_col = if r.cargo_value > 0.005 { GOOD } else { TEXT_DIM };
+                    ui.label(RichText::new(format!("+{:.2}/d", r.cargo_value)).small().color(cargo_col));
+                });
+            });
+            let mut detail = format!("{}  •  {:.0} km", r.tier.label(), r.length_km);
+            if r.trunk_count > 0 {
+                detail.push_str(&format!("  •  {} trunk{}", r.trunk_count, if r.trunk_count == 1 { "" } else { "s" }));
+            } else {
+                detail.push_str("  •  local link");
             }
             ui.label(RichText::new(detail).small().color(TEXT_DIM));
         }
@@ -6403,9 +6559,16 @@ impl App {
                     let Some(tier) = tier else {
                         return;
                     };
+                    let eligible = |owner: usize| -> bool {
+                        if self.hud.road_from.is_none() {
+                            owner == me
+                        } else {
+                            !c.are_at_war(me, owner)
+                        }
+                    };
                     let mut nearest: Option<(f32, SiteRef, String)> = None;
                     for ci in &c.cities {
-                        if c.is_friendly(me, ci.owner) {
+                        if eligible(ci.owner) {
                             let d = great_circle_km(lat, lon, ci.lat, ci.lon);
                             if d <= 120.0 && nearest.as_ref().map_or(true, |b| d < b.0) {
                                 nearest = Some((d, SiteRef::City(ci.id), ci.name.clone()));
@@ -6413,7 +6576,7 @@ impl App {
                         }
                     }
                     for pt in &c.ports {
-                        if c.is_friendly(me, pt.owner) {
+                        if eligible(pt.owner) {
                             let d = great_circle_km(lat, lon, pt.land_lat, pt.land_lon);
                             if d <= 120.0 && nearest.as_ref().map_or(true, |b| d < b.0) {
                                 nearest = Some((d, SiteRef::Port(pt.id), pt.name.clone()));
@@ -6422,17 +6585,29 @@ impl App {
                     }
                     Some(match (self.hud.road_from, nearest) {
                         (None, Some((_, _, name))) => (format!("✔ Click to start {} from {name}", tier.label()), true),
-                        (None, None) => ("Click a friendly City or Port to start a corridor".into(), false),
+                        (None, None) => ("Click one of your Cities or Ports to start a corridor".into(), false),
                         (Some(from), Some((_, to, name))) if from != to => {
                             let d = c
                                 .site_info(from)
                                 .zip(c.site_info(to))
                                 .map_or(0.0, |(a, b)| great_circle_km(a.1, a.2, b.1, b.2));
-                            let est_cost = tier.build_cost(d * 1.12);
-                            let ok = d <= tier.max_length_km() && c.polities[me].treasury >= est_cost;
-                            (format!("{} to {name} (~{d:.0} km, ~{est_cost:.0}g)", tier.label()), ok)
+                            let existing = c.roads.iter().find(|r| r.connects(from, to));
+                            let (est_cost, is_upg, est_km) = if let Some(ex) = existing {
+                                let upg = (tier.build_cost(ex.length_km) - ex.tier.build_cost(ex.length_km) * 0.65).max(25.0).round();
+                                (upg, true, ex.length_km)
+                            } else {
+                                (tier.build_cost(d * 1.12), false, d * 1.12)
+                            };
+                            let est_tr = c.estimate_road_trade_delta(me, from, to, tier, est_km, is_upg);
+                            let ok = d <= tier.max_length_km()
+                                && c.polities[me].treasury >= est_cost
+                                && existing.map_or(true, |ex| ex.tier < tier);
+                            (
+                                format!("{} to {name} (~{d:.0} km, ~{est_cost:.0}g, +{est_tr:.2}/d)", tier.label()),
+                                ok,
+                            )
                         }
-                        (Some(_), _) => ("Click a different friendly/allied City or Port (Esc to cancel)".into(), true),
+                        (Some(_), _) => ("Click a domestic, allied, or peaceful City/Port (Esc to cancel)".into(), true),
                     })
                 }
                 Tool::Command => None,

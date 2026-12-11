@@ -67,6 +67,8 @@ fn calib_city(owner: usize, lat: f32, lon: f32, world: &ContinuumWorld) -> City 
         buildings: Vec::new(),
         basin_wealth: 2.5,
         target_size: 1.7,
+        road_trade: 0.0,
+        road_transit: 0.0,
     }
 }
 

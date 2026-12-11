@@ -256,6 +256,26 @@ const ENTREPOT_MAX_VIAS: usize = 2;
 const FEED_PER_GOLD: f32 = 0.8;
 /// Feed of a port with at least one open lane, even before trade flows.
 const FEED_LIFELINE: f32 = 0.15;
+/// Minimum overland site economic base required to anchor a road/rail trunk.
+pub const OVERLAND_MIN_WEALTH: f32 = 0.15;
+/// Minimum straight-line span (km) for an overland trade trunk.
+pub const OVERLAND_MIN_SPAN_KM: f32 = 110.0;
+/// Sites within this span (km) share one overland basin budget (prevents village spam).
+const OVERLAND_SISTER_KM: f32 = 160.0;
+/// Max road/rail hops per overland trade trunk.
+pub const OVERLAND_MAX_HOPS: usize = 4;
+/// Top overland trunks kept per site.
+const OVERLAND_TRUNKS_PER_SITE: usize = 3;
+/// Gold/day an overland-connected site earns per unit of economic base at full saturation.
+pub const OVERLAND_TRADE_SHARE: f32 = 0.16;
+/// Partner reach*wealth multiple at which a site's overland trade budget saturates.
+const OVERLAND_SATURATION: f32 = 1.4;
+/// Characteristic reach (km) for Stone Highway vs Railway overland freight.
+const OVERLAND_ROAD_REACH_KM: f32 = 900.0;
+const OVERLAND_RAIL_REACH_KM: f32 = 2600.0;
+/// Extra entrepôt margin per intermediate road/rail transit hub (max 2).
+const OVERLAND_TRANSIT_BONUS: f32 = 0.12;
+const OVERLAND_MAX_TRANSIT_VIAS: usize = 2;
 /// Treasury per day per unit of (area-weighted arable land x labor x control
 /// share). Raised from 0.16 with Phase 1 to offset the labor penalty of
 /// mobilized basins and the heavier per-man army / naval upkeep.
@@ -465,6 +485,12 @@ pub struct City {
     /// Carrying-capacity equilibrium size supported by `basin_wealth` and local hold.
     #[serde(default)]
     pub target_size: f32,
+    /// Daily overland trade earned by trunks originating or terminating here (derived each snapshot).
+    #[serde(skip)]
+    pub road_trade: f32,
+    /// Daily overland cargo passing through this city as a road/rail junction (derived each snapshot).
+    #[serde(skip)]
+    pub road_transit: f32,
 }
 
 /// Human-readable settlement tier for a given `size`.
@@ -623,6 +649,9 @@ pub struct Port {
     /// Gold/day of trunk trade originating or terminating here.
     #[serde(default)]
     pub own_trade: f32,
+    /// Gold/day of overland road/rail trade anchored at this port (derived each snapshot).
+    #[serde(skip)]
+    pub road_trade: f32,
     /// Constructed port upgrades (Drydock, Coastal Battery, Custom House).
     #[serde(default)]
     pub buildings: Vec<PortBuilding>,
@@ -647,6 +676,7 @@ impl Port {
             export_wealth: 0.0,
             transit_cargo: 0.0,
             own_trade: 0.0,
+            road_trade: 0.0,
             buildings: Vec::new(),
         }
     }
@@ -712,6 +742,23 @@ pub struct TradeTrunk {
     pub throughput: f32,
     /// Gold/day this trunk earns its owner.
     pub value: f32,
+}
+
+/// An overland road/rail trade trunk between two sites (domestic, allied, or peaceful
+/// cross-border; 1..=4 road/rail legs). Rebuilt on every snapshot.
+#[derive(Clone, Debug)]
+pub struct OverlandTrunk {
+    pub from_owner: usize,
+    pub to_owner: usize,
+    pub from: SiteRef,
+    pub to: SiteRef,
+    pub via: Vec<SiteRef>,
+    pub total_km: f32,
+    pub throughput: f32,
+    /// Gross daily gold value of the trunk (split 50/50 when cross-realm).
+    pub value: f32,
+    /// True when every leg is a Railway operated by rail-capable endpoints.
+    pub all_rail: bool,
 }
 
 /// Standing rules of engagement for an [`Army`] or [`Fleet`].
@@ -1048,6 +1095,9 @@ pub struct Polity {
     pub treasury: f32,
     pub harvest_income: f32,
     pub trade_income: f32,
+    /// Overland road/rail share of `trade_income` (derived each snapshot).
+    #[serde(skip)]
+    pub overland_trade_income: f32,
     pub upkeep: f32,
     pub net_income: f32,
     /// Controlled land area, thousand km^2 (influence-share weighted).
@@ -1351,6 +1401,9 @@ pub struct Campaign {
     /// Active trade trunks over the lane graph (derived each snapshot).
     #[serde(default)]
     pub trunks: Vec<TradeTrunk>,
+    /// Active overland trade trunks over the road/rail graph (derived each snapshot).
+    #[serde(skip)]
+    pub overland_trunks: Vec<OverlandTrunk>,
     pub armies: Vec<Army>,
     pub fleets: Vec<Fleet>,
     pub pulses: Vec<BattlePulse>,
@@ -2036,6 +2089,7 @@ impl Campaign {
             ports: Vec::new(),
             lanes: Vec::new(),
             trunks: Vec::new(),
+            overland_trunks: Vec::new(),
             armies: Vec::new(),
             fleets: Vec::new(),
             pulses: Vec::new(),
@@ -2198,6 +2252,7 @@ impl Campaign {
             treasury: START_TREASURY,
             harvest_income: 0.0,
             trade_income: 0.0,
+            overland_trade_income: 0.0,
             upkeep: 0.0,
             net_income: 0.0,
             land_mass: 0.0,
@@ -2269,6 +2324,8 @@ impl Campaign {
             buildings: Vec::new(),
             basin_wealth: 0.0,
             target_size: size,
+            road_trade: 0.0,
+            road_transit: 0.0,
         };
         city.basin_wealth = city.estimate_initial_basin();
         city.target_size = city_target_size(city.basin_wealth, 1.0, capital, false, false);
@@ -2730,7 +2787,8 @@ impl Campaign {
         }
     }
 
-    /// Validate laying or upgrading a road/railway between two friendly/allied sites.
+    /// Validate laying or upgrading a road/railway between two non-hostile sites
+    /// (at least one owned by `pid`; the other may be domestic, allied, or peaceful).
     /// Returns `(gold_cost, length_km, is_upgrade, waypoints)`.
     pub fn can_build_road(
         &self,
@@ -2753,8 +2811,8 @@ impl Campaign {
         }
         let (o1, la1, lo1, _) = self.site_info(from).ok_or("Origin site missing")?;
         let (o2, la2, lo2, _) = self.site_info(to).ok_or("Destination site missing")?;
-        if !self.is_friendly(pid, o1) || !self.is_friendly(pid, o2) || (o1 != pid && o2 != pid) {
-            return Err("Connect at least one of your own sites to a friendly or allied site".into());
+        if (o1 != pid && o2 != pid) || self.are_at_war(pid, o1) || self.are_at_war(pid, o2) {
+            return Err("Connect one of your own sites to a friendly, allied, or peaceful site".into());
         }
         let existing = self.roads.iter().find(|r| r.connects(from, to));
         if let Some(ex) = existing {
@@ -2811,6 +2869,9 @@ impl Campaign {
                 tier,
                 waypoints: wps,
                 length_km,
+                throughput: 1.0,
+                cargo_value: 0.0,
+                trunk_count: 0,
             });
         }
         self.rebuild_road_grid(world);
@@ -2821,18 +2882,114 @@ impl Campaign {
         Ok(format!("{} built: {n1} - {n2}", tier.label()))
     }
 
-    /// Nearby sites eligible for a new/upgraded road from `from`: `(to, name, approx_cost, straight_km, is_upgrade)`.
-    pub fn road_candidates_from(&self, world: &ContinuumWorld, pid: usize, from: SiteRef, tier: RoadTier) -> Vec<(SiteRef, String, f32, f32, bool)> {
+    /// Economic base of a City or Port for overland road/rail trade pricing.
+    fn site_overland_wealth(&self, site: SiteRef, city_land_basin: Option<&[f32]>) -> f32 {
+        match site {
+            SiteRef::City(id) => {
+                let Some((idx, c)) = self.cities.iter().enumerate().find(|(_, c)| c.id == id) else {
+                    return 0.0;
+                };
+                let basin = city_land_basin
+                    .and_then(|lb| lb.get(idx).copied())
+                    .unwrap_or_else(|| if c.basin_wealth > 0.0 { c.basin_wealth } else { c.estimate_initial_basin() });
+                let mut bmult = 1.0f32;
+                if c.has_building(CityBuilding::Market) {
+                    bmult *= 1.35;
+                }
+                if c.has_building(CityBuilding::Granary) {
+                    bmult *= 1.12;
+                }
+                let size_fac = (0.45 + 0.35 * c.size).min(1.5);
+                (basin.max(0.0) * bmult * size_fac).max(0.0)
+            }
+            SiteRef::Port(id) => {
+                let Some(p) = self.ports.iter().find(|p| p.id == id) else {
+                    return 0.0;
+                };
+                let custom = if p.has_building(PortBuilding::CustomHouse) { 1.25 } else { 1.0 };
+                let base = p.export_wealth * 0.70 + p.own_trade * 0.55 + p.transit_cargo * 0.25;
+                (base.max(0.18) * custom).max(0.0)
+            }
+        }
+    }
+
+    /// Quick estimate of daily overland trade revenue (`pid`'s share, gold/day) earned by a
+    /// direct road/rail link `(from, to)` at `tier` (or the incremental gain when upgrading).
+    pub fn estimate_road_trade_delta(
+        &self,
+        pid: usize,
+        from: SiteRef,
+        to: SiteRef,
+        tier: RoadTier,
+        est_km: f32,
+        is_upgrade: bool,
+    ) -> f32 {
+        let Some((o1, la1, lo1, _)) = self.site_info(from) else { return 0.0 };
+        let Some((o2, la2, lo2, _)) = self.site_info(to) else { return 0.0 };
+        if self.are_at_war(o1, o2) {
+            return 0.0;
+        }
+        let span = great_circle_km(la1, lo1, la2, lo2);
+        if span < OVERLAND_MIN_SPAN_KM {
+            return 0.0;
+        }
+        let wa = self.site_overland_wealth(from, None);
+        let wb = self.site_overland_wealth(to, None);
+        if wa < OVERLAND_MIN_WEALTH || wb < OVERLAND_MIN_WEALTH {
+            return 0.0;
+        }
+        let dip_mult = if o1 == o2 {
+            1.0
+        } else if self.is_friendly(o1, o2) {
+            1.15
+        } else {
+            0.85
+        };
+        let split = if o1 == o2 && o1 == pid { 1.0 } else { 0.5 };
+        let lat_diff = (la1 - la2).abs().to_degrees();
+        let climate = 1.0 + 0.40 * (lat_diff / 22.0).min(1.0) + 0.30 * (est_km / 1800.0).min(1.0);
+        let can_rail = self.polities.get(o1).is_some_and(|p| p.tech.has(TechId::Railways))
+            || self.polities.get(o2).is_some_and(|p| p.tech.has(TechId::Railways));
+        let eval_tier = |t: RoadTier| -> f32 {
+            let rail_eff = if t == RoadTier::Rail && can_rail { 1.0 } else { 0.0 };
+            let reach_km = OVERLAND_ROAD_REACH_KM + (OVERLAND_RAIL_REACH_KM - OVERLAND_ROAD_REACH_KM) * rail_eff;
+            let decay = 1.0 / (1.0 + (est_km / (1.35 * reach_km)).powf(1.4));
+            let tier_mult = 1.0 + 0.85 * rail_eff;
+            let reach = climate * decay * tier_mult * dip_mult;
+            let fill_a = (wb.min(wa) / wa.max(1e-6)) * reach;
+            let fill_b = (wa.min(wb) / wb.max(1e-6)) * reach;
+            let share_a = OVERLAND_TRADE_SHARE * wa * (fill_a / OVERLAND_SATURATION).min(1.0);
+            let share_b = OVERLAND_TRADE_SHARE * wb * (fill_b / OVERLAND_SATURATION).min(1.0);
+            let rail_cap = 1.0 + 0.65 * rail_eff;
+            (share_a + share_b) * rail_cap * dip_mult * split
+        };
+        let new_val = eval_tier(tier);
+        if is_upgrade {
+            (new_val - eval_tier(RoadTier::Road)).max(0.0)
+        } else {
+            new_val
+        }
+    }
+
+    /// Nearby sites eligible for a new/upgraded road from `from`:
+    /// `(to, name, approx_cost, straight_km, is_upgrade, est_trade_delta)`.
+    pub fn road_candidates_from(
+        &self,
+        world: &ContinuumWorld,
+        pid: usize,
+        from: SiteRef,
+        tier: RoadTier,
+    ) -> Vec<(SiteRef, String, f32, f32, bool, f32)> {
         let Some((o1, la1, lo1, _)) = self.site_info(from) else { return Vec::new() };
-        if !self.is_friendly(pid, o1) {
+        if self.are_at_war(pid, o1) {
             return Vec::new();
         }
         let (sx, sy) = world.latlon_to_px(la1, lo1);
         let c1 = world.land_component(sx, sy, self.era);
         let max_km = tier.max_length_km();
-        let mut cands: Vec<(SiteRef, String, f32, f32, bool)> = Vec::new();
+        let mut cands: Vec<(SiteRef, String, f32, f32, bool, f32)> = Vec::new();
         let mut consider = |to: SiteRef, o2: usize, la2: f32, lo2: f32, name: &str| {
-            if to == from || !self.is_friendly(pid, o2) || (o1 != pid && o2 != pid) {
+            if to == from || (o1 != pid && o2 != pid) || self.are_at_war(pid, o2) {
                 return;
             }
             let d = great_circle_km(la1, lo1, la2, lo2);
@@ -2843,16 +3000,23 @@ impl Campaign {
             if world.land_component(gx, gy, self.era) != c1 {
                 return;
             }
+            let label = if o2 != pid {
+                format!("{name} ({})", self.polity_name(o2))
+            } else {
+                name.to_string()
+            };
             if let Some(ex) = self.roads.iter().find(|r| r.connects(from, to)) {
                 if ex.tier >= tier {
                     return;
                 }
                 let upg = (tier.build_cost(ex.length_km) - ex.tier.build_cost(ex.length_km) * 0.65).max(25.0).round();
-                cands.push((to, name.to_string(), upg, ex.length_km, true));
+                let est_tr = self.estimate_road_trade_delta(pid, from, to, tier, ex.length_km, true);
+                cands.push((to, label, upg, ex.length_km, true, est_tr));
             } else {
                 // Estimate ~1.12x overland detour factor for quick preview.
                 let est_km = d * 1.12;
-                cands.push((to, name.to_string(), tier.build_cost(est_km), d, false));
+                let est_tr = self.estimate_road_trade_delta(pid, from, to, tier, est_km, false);
+                cands.push((to, label, tier.build_cost(est_km), d, false, est_tr));
             }
         };
         for c in &self.cities {
@@ -4833,6 +4997,70 @@ impl Campaign {
             lane.min_security_pos = if worst > 0.05 { worst_pos } else { None };
         }
 
+        // Road & railway corridor security: war between endpoints shuts a cross-border
+        // corridor; hostile land influence or raiding enemy armies choke its throughput.
+        let land_armies: Vec<(usize, f32, f32, f32)> = self
+            .armies
+            .iter()
+            .filter(|a| !a.embarked && a.men_k > 0.5)
+            .map(|a| (a.owner, a.lat, a.lon, a.men_k))
+            .collect();
+        let site_owners: Vec<(Option<usize>, Option<usize>)> = self
+            .roads
+            .iter()
+            .map(|r| (self.site_info(r.from).map(|x| x.0), self.site_info(r.to).map(|x| x.0)))
+            .collect();
+        for (road, (o_from, o_to)) in self.roads.iter_mut().zip(site_owners) {
+            let (Some(oa), Some(ob)) = (o_from, o_to) else {
+                road.throughput = 0.0;
+                continue;
+            };
+            let oa_i = oa.min(n.saturating_sub(1));
+            let ob_i = ob.min(n.saturating_sub(1));
+            if war_mat[oa_i][ob_i] {
+                road.throughput = 0.0;
+                continue;
+            }
+            let mut worst = 0.0f32;
+            let samples = resample(&road.waypoints, 60.0);
+            for (la, lo) in samples {
+                let l = snap.sample_land(la, lo);
+                let safe: f32 = (0..n)
+                    .filter(|&p| friend_mat[oa_i][p] || friend_mat[ob_i][p])
+                    .map(|p| l[p])
+                    .sum();
+                let hostile: f32 = (0..n)
+                    .filter(|&p| war_mat[oa_i][p] || war_mat[ob_i][p])
+                    .map(|p| l[p])
+                    .fold(0.0, f32::max);
+                let risk_inf = smoothstep(0.22, 0.75, hostile - safe);
+                let mut risk_army = 0.0f32;
+                let mut hostile_men = 0.0f32;
+                let mut guard_men = 0.0f32;
+                for &(ao, ala, alo, men) in &land_armies {
+                    let ao_i = ao.min(n.saturating_sub(1));
+                    let is_hostile = war_mat[oa_i][ao_i] || war_mat[ob_i][ao_i];
+                    let is_guard = friend_mat[oa_i][ao_i] || friend_mat[ob_i][ao_i];
+                    if !is_hostile && !is_guard {
+                        continue;
+                    }
+                    let d = great_circle_km(la, lo, ala, alo);
+                    if is_hostile && d < 90.0 {
+                        hostile_men += men * ((90.0 - d) / 50.0).clamp(0.0, 1.0);
+                    } else if is_guard && d < 65.0 {
+                        guard_men += men;
+                    }
+                }
+                if hostile_men > guard_men * 0.75 && hostile_men > 0.5 {
+                    let dom = ((hostile_men - guard_men * 0.5) / (hostile_men + 6.0)).clamp(0.0, 1.0);
+                    risk_army = (0.35 + 0.60 * dom).min(0.95);
+                }
+                worst = worst.max(risk_inf).max(risk_army);
+            }
+            let target = (0.02 + 0.98 * (1.0 - worst).powf(1.4)).clamp(0.0, 1.0);
+            road.throughput = (road.throughput + (target - road.throughput) * rate).clamp(0.0, 1.0);
+        }
+
         // Cities.
         for c in &mut self.cities {
             c.local_influence = snap.sample_land(c.lat, c.lon)[c.owner.min(MAX_POLITIES - 1)];
@@ -4957,13 +5185,38 @@ impl Campaign {
             let lb = land_basin.get(k).copied().unwrap_or(0.0);
             let prod = EXPORT_CITY_RATE * lb * (0.25 + 0.30 * c.size) * (bmult + road_bonus);
             hinterland.spread(c.owner, latlon_to_unit(c.lat, c.lon), prod, &mut wealth);
+            // Direct City <-> Port road/rail corridors channel inland export wealth straight to that harbour.
+            for r in &self.roads {
+                let port_id = if r.from == site {
+                    match r.to { SiteRef::Port(pid_p) => Some(pid_p), _ => None }
+                } else if r.to == site {
+                    match r.from { SiteRef::Port(pid_p) => Some(pid_p), _ => None }
+                } else {
+                    None
+                };
+                if let Some(pid_p) = port_id {
+                    if r.throughput > 0.05 {
+                        if let Some(pi) = self.ports.iter().position(|p| p.id == pid_p) {
+                            let po = self.ports[pi].owner;
+                            if po == c.owner || friend_mat[c.owner.min(n - 1)][po.min(n - 1)] {
+                                let feed_frac = match r.tier {
+                                    RoadTier::Road => 0.25,
+                                    RoadTier::Rail => 0.50,
+                                };
+                                wealth[pi] += prod * feed_frac * r.throughput;
+                            }
+                        }
+                    }
+                }
+            }
         }
         for (port, w) in self.ports.iter_mut().zip(wealth) {
             let custom_mult = if port.has_building(PortBuilding::CustomHouse) { 1.35 } else { 1.0 };
             port.export_wealth = w * custom_mult;
         }
 
-        let trade = self.route_trade();
+        let sea_trade = self.route_trade();
+        let overland_trade = self.route_overland_trade(&land_basin, &war_mat, &friend_mat);
 
         // Maritime commerce feeds nearby friendly cities (coastal metropolises
         // thrive on sea trade even with water on half their perimeter, while
@@ -4981,7 +5234,8 @@ impl Campaign {
             }
         }
         for (k, c) in self.cities.iter_mut().enumerate() {
-            c.basin_wealth = land_basin[k] + sea_basin[k];
+            let road_basin = 0.45 * (c.road_trade + 0.30 * c.road_transit);
+            c.basin_wealth = land_basin[k] + sea_basin[k] + road_basin;
             c.target_size = city_target_size(
                 c.basin_wealth,
                 c.local_influence,
@@ -5041,8 +5295,11 @@ impl Campaign {
         }
 
         for p in self.polities.iter_mut().take(MAX_POLITIES) {
+            let sea_inc = sea_trade.get(p.id).copied().unwrap_or(0.0);
+            let land_inc = overland_trade.get(p.id).copied().unwrap_or(0.0);
             p.harvest_income = HARVEST_RATE * harvest[p.id];
-            p.trade_income = trade.get(p.id).copied().unwrap_or(0.0);
+            p.overland_trade_income = land_inc;
+            p.trade_income = sea_inc + land_inc;
             p.land_mass = land_mass[p.id] * SNAP_CELL_KKM2;
             p.sea_mass = sea_mass[p.id] * SNAP_CELL_KKM2;
             p.manpower_avail_k = levy_avail[p.id];
@@ -5268,6 +5525,342 @@ impl Campaign {
         }
         trunks.sort_by(|a, b| b.value.total_cmp(&a.value));
         self.trunks = trunks;
+        income
+    }
+
+    /// Route city-to-city and city-to-port overland trade trunks over the constructed
+    /// road/rail graph (domestic, allied, and peaceful cross-border). Fills
+    /// `overland_trunks`, road `cargo_value` / `trunk_count`, and city/port overland
+    /// trade stats; returns overland trade income per polity.
+    fn route_overland_trade(
+        &mut self,
+        land_basin: &[f32],
+        war_mat: &[Vec<bool>],
+        friend_mat: &[Vec<bool>],
+    ) -> Vec<f32> {
+        let n_pol = self.polities.len();
+        let mut income = vec![0.0f32; n_pol];
+        for r in &mut self.roads {
+            r.cargo_value = 0.0;
+            r.trunk_count = 0;
+        }
+        for c in &mut self.cities {
+            c.road_trade = 0.0;
+            c.road_transit = 0.0;
+        }
+        for p in &mut self.ports {
+            p.road_trade = 0.0;
+        }
+        self.overland_trunks.clear();
+        if self.roads.is_empty() {
+            return income;
+        }
+
+        // Collect every active site touched by at least one road/rail leg.
+        let mut site_map: HashMap<SiteRef, usize> = HashMap::new();
+        let mut sites: Vec<SiteRef> = Vec::new();
+        let mut site_owner: Vec<usize> = Vec::new();
+        let mut site_pos: Vec<(f32, f32)> = Vec::new();
+        let mut site_wealth: Vec<f32> = Vec::new();
+        let mut register = |s: SiteRef, camp: &Campaign| -> Option<usize> {
+            if let Some(&idx) = site_map.get(&s) {
+                return Some(idx);
+            }
+            let (owner, lat, lon, _) = camp.site_info(s)?;
+            if !camp.polities.get(owner).is_some_and(|p| p.alive) {
+                return None;
+            }
+            let idx = sites.len();
+            site_map.insert(s, idx);
+            sites.push(s);
+            site_owner.push(owner);
+            site_pos.push((lat, lon));
+            site_wealth.push(camp.site_overland_wealth(s, Some(land_basin)));
+            Some(idx)
+        };
+        let mut edge_nodes: Vec<Option<(usize, usize)>> = Vec::with_capacity(self.roads.len());
+        for r in &self.roads {
+            let a = register(r.from, self);
+            let b = register(r.to, self);
+            edge_nodes.push(a.zip(b));
+        }
+        let ns = sites.len();
+        if ns < 2 {
+            return income;
+        }
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ns];
+        for (ri, pair) in edge_nodes.into_iter().enumerate() {
+            if let Some((a, b)) = pair {
+                adj[a].push((b, ri));
+                adj[b].push((a, ri));
+            }
+        }
+
+        // Sister clusters: sites of the same polity within OVERLAND_SISTER_KM share
+        // one basin budget so packing villages never mints extra overland gold.
+        let mut cluster: Vec<usize> = (0..ns).collect();
+        for a in 0..ns {
+            for b in 0..a {
+                if site_owner[a] == site_owner[b]
+                    && great_circle_km(site_pos[a].0, site_pos[a].1, site_pos[b].0, site_pos[b].1) < OVERLAND_SISTER_KM
+                {
+                    let (ra, rb) = (cluster[a], cluster[b]);
+                    cluster.iter_mut().filter(|c| **c == ra).for_each(|c| *c = rb);
+                }
+            }
+        }
+        let mut cluster_w = vec![0.0f32; ns];
+        for (i, &cl) in cluster.iter().enumerate() {
+            cluster_w[cl] += site_wealth[i];
+        }
+
+        let wm_len = war_mat.len();
+        let at_war = |a: usize, b: usize| -> bool {
+            a < wm_len && b < wm_len && war_mat[a][b]
+        };
+        let is_allied = |a: usize, b: usize| -> bool {
+            a < wm_len && b < wm_len && friend_mat[a][b]
+        };
+
+        struct Cand {
+            a: usize,
+            b: usize,
+            nodes: Vec<usize>,
+            legs: Vec<usize>,
+            km: f32,
+            thr: f32,
+            rail_eff: f32,
+            all_rail: bool,
+            dip_mult: f32,
+            reach: f32,
+            potential: f32,
+        }
+
+        let mut cands: Vec<Cand> = Vec::new();
+        for a in 0..ns {
+            if site_wealth[a] < OVERLAND_MIN_WEALTH {
+                continue;
+            }
+            let oa = site_owner[a];
+            // Hop-limited shortest paths from `a` across open, non-hostile corridors.
+            let mut dist = vec![vec![f32::INFINITY; ns]; OVERLAND_MAX_HOPS + 1];
+            let mut pred: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; ns]; OVERLAND_MAX_HOPS + 1];
+            dist[0][a] = 0.0;
+            for k in 1..=OVERLAND_MAX_HOPS {
+                for u in 0..ns {
+                    let du = dist[k - 1][u];
+                    if !du.is_finite() {
+                        continue;
+                    }
+                    for &(v, ri) in &adj[u] {
+                        let road = &self.roads[ri];
+                        if road.throughput <= 0.05 || at_war(oa, site_owner[v]) {
+                            continue;
+                        }
+                        let tier_cost = match road.tier {
+                            RoadTier::Road => 1.0,
+                            RoadTier::Rail => 0.50,
+                        };
+                        let nd = du + road.length_km * tier_cost / road.throughput.max(0.10);
+                        if nd < dist[k][v] {
+                            dist[k][v] = nd;
+                            pred[k][v] = Some((u, ri));
+                        }
+                    }
+                }
+            }
+
+            for b in (a + 1)..ns {
+                if site_wealth[b] < OVERLAND_MIN_WEALTH {
+                    continue;
+                }
+                let ob = site_owner[b];
+                if at_war(oa, ob) {
+                    continue;
+                }
+                let span = great_circle_km(site_pos[a].0, site_pos[a].1, site_pos[b].0, site_pos[b].1);
+                if span < OVERLAND_MIN_SPAN_KM {
+                    continue;
+                }
+                let Some(best_k) = (1..=OVERLAND_MAX_HOPS)
+                    .filter(|&k| dist[k][b].is_finite())
+                    .min_by(|&x, &y| dist[x][b].total_cmp(&dist[y][b]))
+                else {
+                    continue;
+                };
+                let mut nodes = vec![b];
+                let mut legs = Vec::with_capacity(best_k);
+                let mut cur = b;
+                let mut valid = true;
+                for kk in (1..=best_k).rev() {
+                    let Some((u, ri)) = pred[kk][cur] else {
+                        valid = false;
+                        break;
+                    };
+                    if at_war(ob, site_owner[u]) {
+                        valid = false;
+                        break;
+                    }
+                    legs.push(ri);
+                    nodes.push(u);
+                    cur = u;
+                }
+                if !valid {
+                    continue;
+                }
+                nodes.reverse();
+                legs.reverse();
+                let mut uniq = nodes.clone();
+                uniq.sort_unstable();
+                uniq.dedup();
+                if uniq.len() != nodes.len() {
+                    continue;
+                }
+
+                let mut total_km = 0.0f32;
+                let mut rail_km = 0.0f32;
+                let mut thr = 1.0f32;
+                let mut all_rail_track = true;
+                for &ri in &legs {
+                    let r = &self.roads[ri];
+                    total_km += r.length_km;
+                    if r.tier == RoadTier::Rail {
+                        rail_km += r.length_km;
+                    } else {
+                        all_rail_track = false;
+                    }
+                    thr = thr.min(r.throughput);
+                }
+                let can_rail = self.polities.get(oa).is_some_and(|p| p.tech.has(TechId::Railways))
+                    || self.polities.get(ob).is_some_and(|p| p.tech.has(TechId::Railways));
+                let rail_eff = if can_rail { rail_km / total_km.max(1.0) } else { 0.0 };
+                let reach_km = OVERLAND_ROAD_REACH_KM + (OVERLAND_RAIL_REACH_KM - OVERLAND_ROAD_REACH_KM) * rail_eff;
+                if total_km > 3.0 * reach_km {
+                    continue;
+                }
+                let dip_mult = if oa == ob {
+                    1.0
+                } else if is_allied(oa, ob) {
+                    1.15
+                } else {
+                    0.85
+                };
+                let lat_diff = (site_pos[a].0 - site_pos[b].0).abs().to_degrees();
+                let climate = 1.0 + 0.40 * (lat_diff / 22.0).min(1.0) + 0.30 * (total_km / 1800.0).min(1.0);
+                let decay = 1.0 / (1.0 + (total_km / (1.35 * reach_km)).powf(1.4));
+                let hop_overhead = 0.92_f32.powi(legs.len() as i32 - 1);
+                let tier_mult = 1.0 + 0.85 * rail_eff;
+                let reach = climate * decay * hop_overhead * tier_mult * dip_mult;
+                cands.push(Cand {
+                    a,
+                    b,
+                    nodes,
+                    legs,
+                    km: total_km,
+                    thr,
+                    rail_eff,
+                    all_rail: all_rail_track && can_rail,
+                    dip_mult,
+                    reach,
+                    potential: (site_wealth[a] * site_wealth[b]).sqrt() * reach,
+                });
+            }
+        }
+
+        // Keep top trunks per site and budget each site by its own basin wealth.
+        let mut keep = vec![false; cands.len()];
+        for p in 0..ns {
+            let mut mine: Vec<usize> = (0..cands.len()).filter(|&t| cands[t].a == p || cands[t].b == p).collect();
+            mine.sort_by(|&x, &y| cands[y].potential.total_cmp(&cands[x].potential));
+            for &t in mine.iter().take(OVERLAND_TRUNKS_PER_SITE) {
+                keep[t] = true;
+            }
+        }
+
+        let mut pot_sum = vec![0.0f32; ns];
+        let mut by_cluster: BTreeMap<(usize, usize), (f32, f32)> = BTreeMap::new();
+        for c in cands.iter().zip(&keep).filter(|(_, &k)| k).map(|(c, _)| c) {
+            for (p, q) in [(c.a, c.b), (c.b, c.a)] {
+                pot_sum[p] += c.potential;
+                let e = by_cluster.entry((p, cluster[q])).or_default();
+                e.0 += site_wealth[q];
+                e.1 += site_wealth[q] * c.reach;
+            }
+        }
+        let mut fill = vec![0.0f32; ns];
+        for (&(p, _), &(wq, wr)) in &by_cluster {
+            let own = cluster_w[cluster[p]].max(1e-6);
+            fill[p] += wq.min(own) / own * (wr / wq.max(1e-6));
+        }
+        let share = |p: usize, pot: f32| {
+            OVERLAND_TRADE_SHARE * site_wealth[p] * (fill[p] / OVERLAND_SATURATION).min(1.0) * pot / pot_sum[p].max(1e-6)
+        };
+
+        let mut trunks: Vec<OverlandTrunk> = Vec::new();
+        for (t, c) in cands.into_iter().enumerate() {
+            if !keep[t] {
+                continue;
+            }
+            let rail_cap = 1.0 + 0.65 * c.rail_eff;
+            let endpoint_val = (share(c.a, c.potential) + share(c.b, c.potential)) * rail_cap * c.dip_mult * c.thr;
+            if endpoint_val <= 1e-4 {
+                continue;
+            }
+            let via_nodes = &c.nodes[1..c.nodes.len() - 1];
+            let n_vias = via_nodes.len().min(OVERLAND_MAX_TRANSIT_VIAS);
+            let transit_each = if n_vias > 0 { endpoint_val * OVERLAND_TRANSIT_BONUS } else { 0.0 };
+            let total_val = endpoint_val + transit_each * n_vias as f32;
+
+            for &ri in &c.legs {
+                self.roads[ri].cargo_value += total_val;
+                self.roads[ri].trunk_count = self.roads[ri].trunk_count.saturating_add(1);
+            }
+            let oa = site_owner[c.a];
+            let ob = site_owner[c.b];
+            if oa == ob {
+                income[oa] += endpoint_val;
+            } else {
+                income[oa] += 0.5 * endpoint_val;
+                income[ob] += 0.5 * endpoint_val;
+            }
+            for &s in &[sites[c.a], sites[c.b]] {
+                match s {
+                    SiteRef::City(id) => {
+                        if let Some(ci) = self.cities.iter_mut().find(|x| x.id == id) {
+                            ci.road_trade += 0.5 * endpoint_val;
+                        }
+                    }
+                    SiteRef::Port(id) => {
+                        if let Some(pt) = self.ports.iter_mut().find(|x| x.id == id) {
+                            pt.road_trade += 0.5 * endpoint_val;
+                        }
+                    }
+                }
+            }
+            for (vi, &node_idx) in via_nodes.iter().enumerate() {
+                if let SiteRef::City(id) = sites[node_idx] {
+                    if let Some(ci) = self.cities.iter_mut().find(|x| x.id == id) {
+                        ci.road_transit += total_val;
+                    }
+                }
+                if vi < n_vias {
+                    income[site_owner[node_idx]] += transit_each;
+                }
+            }
+            trunks.push(OverlandTrunk {
+                from_owner: oa,
+                to_owner: ob,
+                from: sites[c.a],
+                to: sites[c.b],
+                via: via_nodes.iter().map(|&idx| sites[idx]).collect(),
+                total_km: c.km,
+                throughput: c.thr,
+                value: total_val,
+                all_rail: c.all_rail,
+            });
+        }
+        trunks.sort_by(|a, b| b.value.total_cmp(&a.value));
+        self.overland_trunks = trunks;
         income
     }
 
@@ -5504,6 +6097,8 @@ impl Campaign {
             buildings: Vec::new(),
             basin_wealth,
             target_size,
+            road_trade: 0.0,
+            road_transit: 0.0,
         });
         self.push_log(Some(pid), format!("{} founds {name}.", self.polity_name(pid)));
         Ok(id)
@@ -9109,14 +9704,25 @@ impl Campaign {
             {
                 let owned_roads = self.roads.iter().filter(|r| r.owner == pid && r.tier >= tier).count();
                 if owned_roads < my_city_ids.len().max(2) + 2 {
+                    let mut best_pick: Option<(f32, SiteRef, SiteRef)> = None;
                     for &(cid, _, _) in my_city_ids.iter().take(6) {
                         let from = SiteRef::City(cid);
                         let cands = self.road_candidates_from(world, pid, from, tier);
-                        if let Some((to, _, _, _, _)) = cands.into_iter().next() {
-                            if self.build_road(world, pid, from, to, tier).is_ok() {
-                                break;
+                        for (to, _, cost, km, _, est_trade) in cands {
+                            if cost > self.polities[pid].treasury * 0.85 {
+                                continue;
+                            }
+                            let domestic_pref = self
+                                .site_info(to)
+                                .map_or(0.6, |(o2, _, _, _)| if o2 == pid { 1.35 } else if self.is_friendly(pid, o2) { 1.15 } else { 0.85 });
+                            let score = ((est_trade + 0.08) / cost.max(20.0)) * domestic_pref + 15.0 / km.max(100.0);
+                            if best_pick.as_ref().map_or(true, |b| score > b.0) {
+                                best_pick = Some((score, from, to));
                             }
                         }
+                    }
+                    if let Some((_, from, to)) = best_pick {
+                        let _ = self.build_road(world, pid, from, to, tier);
                     }
                 }
             }
@@ -13426,5 +14032,110 @@ mod tests {
         legacy.restore_after_load(w);
         let p = legacy.cities.iter().find(|x| x.name == "Paris").unwrap();
         assert!(p.basin_wealth > 1.0 && p.target_size >= CITY_SIZE_MIN);
+    }
+
+    #[test]
+    fn overland_road_and_rail_trade_supports_peaceful_borders_raiding_and_hub_growth() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Rail, "Europe & Med");
+        c.polities[0].treasury = 1000.0;
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+
+        let paris_id = c.cities.iter().find(|x| x.name == "Paris").unwrap().id;
+        let lyon_id = c.cities.iter().find(|x| x.name == "Lyon").unwrap().id;
+        let marseille_id = c.ports.iter().find(|x| x.name == "Marseille").unwrap().id;
+        // Pick a peaceful neighbor city within reach of Lyon/Paris (e.g. Madrid or Vienna or Frankfurt/Milan).
+        let neighbor = c
+            .cities
+            .iter()
+            .filter(|x| x.owner != 0)
+            .min_by(|a, b| {
+                let lyon = c.city(lyon_id).unwrap();
+                let da = great_circle_km(lyon.lat, lyon.lon, a.lat, a.lon);
+                let db = great_circle_km(lyon.lat, lyon.lon, b.lat, b.lon);
+                da.total_cmp(&db)
+            })
+            .unwrap()
+            .clone();
+        let nb_owner = neighbor.owner;
+
+        let paris_basin_before = c.city(paris_id).unwrap().basin_wealth;
+        let marseille_exp_before = c.port(marseille_id).unwrap().export_wealth;
+        assert_eq!(c.polities[0].overland_trade_income, 0.0);
+
+        // 1. Build Stone Highway Paris <-> Lyon: earns profitable overland trade & feeds city growth.
+        c.build_road(w, 0, SiteRef::City(paris_id), SiteRef::City(lyon_id), RoadTier::Road).unwrap();
+        c.on_snapshot(&snap);
+        let road_inc = c.polities[0].overland_trade_income;
+        assert!(
+            road_inc > RoadTier::Road.upkeep() * 3.0,
+            "Stone Highway Paris-Lyon should comfortably exceed upkeep (got +{road_inc:.3}/d)"
+        );
+        assert!(c.roads[0].cargo_value > 0.1 && c.roads[0].trunk_count >= 1);
+        assert!(c.city(paris_id).unwrap().road_trade > 0.05);
+        assert!(
+            c.city(paris_id).unwrap().basin_wealth > paris_basin_before + 0.03,
+            "Overland trade should lift Paris basin wealth ({paris_basin_before:.2} -> {:.2})",
+            c.city(paris_id).unwrap().basin_wealth
+        );
+
+        // 2. Upgrade Paris <-> Lyon to Railway: sharply boosts overland trade volume.
+        c.build_road(w, 0, SiteRef::City(paris_id), SiteRef::City(lyon_id), RoadTier::Rail).unwrap();
+        c.on_snapshot(&snap);
+        let rail_inc = c.polities[0].overland_trade_income;
+        assert!(
+            rail_inc > road_inc * 1.45,
+            "Upgrading to Railway should significantly increase overland trade ({road_inc:.3} -> {rail_inc:.3})"
+        );
+
+        // 3. Connect Lyon <-> Marseille (Port) by rail: channels inland export wealth straight to Marseille.
+        c.build_road(w, 0, SiteRef::City(lyon_id), SiteRef::Port(marseille_id), RoadTier::Rail).unwrap();
+        c.on_snapshot(&snap);
+        let marseille_exp_after = c.port(marseille_id).unwrap().export_wealth;
+        assert!(
+            marseille_exp_after > marseille_exp_before * 1.15,
+            "City-Port rail link should feed inland exports to Marseille ({marseille_exp_before:.2} -> {marseille_exp_after:.2})"
+        );
+
+        // 4. Peaceful cross-border link Lyon <-> neighbor works and pays both realms; war severs it.
+        assert_eq!(c.dip_state(0, nb_owner), DipState::Peace);
+        c.build_road(w, 0, SiteRef::City(lyon_id), SiteRef::City(neighbor.id), RoadTier::Road).unwrap();
+        c.on_snapshot(&snap);
+        let peace_nb_inc = c.polities[nb_owner].overland_trade_income;
+        assert!(
+            peace_nb_inc > 0.05,
+            "Peaceful cross-border road should earn overland trade for both realms (neighbor +{peace_nb_inc:.3}/d)"
+        );
+
+        // Alliance customs union earns more than plain peace on the same corridor.
+        c.set_relation_state(0, nb_owner, DipState::Alliance, 0.0);
+        c.on_snapshot(&snap);
+        let allied_nb_inc = c.polities[nb_owner].overland_trade_income;
+        assert!(
+            allied_nb_inc > peace_nb_inc * 1.10,
+            "Allied overland trade ({allied_nb_inc:.3}) should beat peaceful ({peace_nb_inc:.3})"
+        );
+
+        // War immediately severs the cross-border road corridor.
+        c.set_relation_state(0, nb_owner, DipState::War, 0.0);
+        c.on_snapshot(&snap);
+        let cross_road = c.roads.iter().find(|r| r.connects(SiteRef::City(lyon_id), SiteRef::City(neighbor.id))).unwrap();
+        assert_eq!(cross_road.throughput, 0.0, "War must shut cross-border road throughput");
+        assert_eq!(c.polities[nb_owner].overland_trade_income, 0.0, "War must halt cross-border overland trade");
+
+        // 5. Enemy army raiding the domestic Paris <-> Lyon railway chokes its throughput.
+        let mid = c.roads[0].waypoints[c.roads[0].waypoints.len() / 2];
+        c.armies.clear();
+        c.seed_army(w, nb_owner, "Raiders", mid);
+        for _ in 0..8 {
+            c.sim_days += 3.0;
+            c.on_snapshot(&snap);
+        }
+        assert!(
+            c.roads[0].throughput < 0.35,
+            "Enemy army raiding a domestic railway should choke throughput (got {:.2})",
+            c.roads[0].throughput
+        );
     }
 }

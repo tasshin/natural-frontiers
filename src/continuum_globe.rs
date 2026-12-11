@@ -1261,18 +1261,34 @@ void main() {
         col *= bright + 0.25;
         a *= mix(0.55, 0.65 + 0.35 * pulse, healthy);
     } else if (u_mode == 2) {
-        // Roads (v_thr < 0.5): warm stone highway with dark curb.
-        // Railways (v_thr >= 0.5): iron track with subtle sleeper ticks.
-        float core = 1.0 - smoothstep(0.32, 0.68, abs(v_edge));
-        if (v_thr >= 0.5) {
-            float tie = step(0.55, fract(v_along * 26.0));
-            vec3 rail_col = mix(vec3(0.16, 0.14, 0.13), col, 0.45 + 0.55 * tie);
-            col = mix(vec3(0.10, 0.09, 0.08), rail_col, core);
-            a = v_color.a * (1.0 - smoothstep(0.70, 1.0, abs(v_edge)));
+        // v_thr encodes both tier and corridor throughput:
+        //   Road: [0.05..0.45] (< 0.5), Rail: [0.55..1.00] (>= 0.5).
+        bool is_rail = v_thr >= 0.5;
+        float health = is_rail
+            ? clamp((v_thr - 0.55) / 0.45, 0.0, 1.0)
+            : clamp((v_thr - 0.05) / 0.40, 0.0, 1.0);
+        float ae = abs(v_edge);
+        float aa = max(fwidth(ae), 0.045);
+        float outer = 1.0 - smoothstep(0.92 - aa, 0.96 + aa, ae);
+        if (is_rail) {
+            // Hard dark ballast bed with crisp iron cross-ties and twin bright steel rails.
+            float tie = step(0.48, fract(v_along * 34.0));
+            vec3 bed = mix(vec3(0.08, 0.08, 0.09), vec3(0.24, 0.22, 0.20), tie * 0.75);
+            float rail_dist = abs(ae - 0.36);
+            float steel = 1.0 - smoothstep(0.11 - aa, 0.14 + aa, rail_dist);
+            col = mix(bed, col, steel);
         } else {
-            col = mix(col * 0.45, col, core);
-            a = v_color.a * (1.0 - smoothstep(0.65, 1.0, abs(v_edge)));
+            // Hard dark ink curb + crisp cut-stone highway deck + subtle paved crown.
+            float deck = 1.0 - smoothstep(0.60 - aa, 0.65 + aa, ae);
+            float crown = 1.0 - smoothstep(0.18 - aa, 0.24 + aa, ae);
+            vec3 curb = vec3(0.11, 0.09, 0.07);
+            vec3 stone = mix(col * 0.88, min(col * 1.12, vec3(1.0)), crown);
+            col = mix(curb, stone, deck);
         }
+        // Raided / war-choked corridors tint crisp warning crimson-amber.
+        float choked = 1.0 - smoothstep(0.20, 0.65, health);
+        col = mix(col, vec3(0.95, 0.26, 0.14), choked * 0.72);
+        a = v_color.a * outer;
     } else {
         float dash = step(0.42, fract(v_along * 8.0 - u_time * 1.2));
         a *= 0.45 + 0.55 * dash;

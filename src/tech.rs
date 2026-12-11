@@ -850,6 +850,10 @@ pub enum SiteRef {
     Port(u32),
 }
 
+fn default_road_throughput() -> f32 {
+    1.0
+}
+
 /// A constructed overland road or railway linking two sites.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Road {
@@ -861,6 +865,15 @@ pub struct Road {
     /// Smoothed overland waypoints `(lat_rad, lon_rad)`.
     pub waypoints: Vec<(f32, f32)>,
     pub length_km: f32,
+    /// Overland corridor security / throughput (`0..=1`), choked by war or raiding forces.
+    #[serde(default = "default_road_throughput")]
+    pub throughput: f32,
+    /// Daily overland trade cargo flowing along this corridor (gold/day, derived each snapshot).
+    #[serde(skip)]
+    pub cargo_value: f32,
+    /// Number of active overland trade trunks routed over this leg (derived each snapshot).
+    #[serde(skip)]
+    pub trunk_count: u16,
 }
 
 impl Road {

@@ -1,6 +1,6 @@
 # Natural Frontiers — Living Design & Engineering Plan
 
-> Last updated: 2026-12-10 (`main` @ `b99a9eb`, 81 passing tests; original hex prototype tagged `hex-v1` @ `5e3e70d`).
+> Last updated: 2026-12-10 (`main`, 85 passing tests; original hex prototype tagged `hex-v1` @ `5e3e70d`).
 
 ## Core Thesis
 Real Earth geography drives power projection, logistics, and conflict on a smooth continuous globe — no hexes, no scripted historical railroads. Cities radiate authority like a terrain-guided fluid (pouring down fertile valleys and rivers, pooling in basins, stalling at mountains and deserts), armies project mobile pressure wakes, ports open shipping-lane pipes across oceans, and fleets project naval sea control that protects or chokes strategic straits.
@@ -75,12 +75,13 @@ Implemented (`src/campaign.rs`, `src/main.rs`):
 - **Allied War Target coordination:** Players with allies can mark any hostile City or Port (`Mark Allied Target`) to place a pulsing beacon on the globe that allied AI armies strongly prioritize (1,800 km reach).
 - **Organic AI diplomacy & Coalitions (`ai_diplomacy`):** After calm days, AI realms organically ignite border-friction wars, sign war-exhaustion peace treaties, forge bilateral alliances, and send interactive **Diplomatic Dispatches** (Alliance, Peace, and Grand Coalition invites against a runaway hegemon) surfaced in the top bar and the `Diplomacy [D]` tab.
 
-### Phase 4b — Alliance Strain, Concessions & Endgame Betrayal *(Next Up)*
-Playtesting (Day 1261 Europe campaign) showed that a permanent AI ally feels overly powerful because `ai_diplomacy()` never calls `break_alliance()` — Britain stayed allied at `-53.7` opinion and `54.6` border friction against a 39-city French hegemon.
-- **Graduated subsidy / concession demands:** When an ally's opinion drops below ~`-15` (hegemon fear, border friction, or strapped treasury beside a wealthy partner), send a Diplomatic Dispatch demanding gold subsidies scaled to the partner's economy. Paying grants an opinion boost + loyalty cooldown; refusing or letting it expire breaks the pact.
-- **Endgame balance-of-power break:** Once a realm grows past hegemon size (~45%+ of cities) or few other powers survive, an ally's fear outgrows bribery and they dissolve the alliance (the 45-day break truce gives fair warning to redeploy fleets and fortify coasts before a final coalition war).
-- **Proactive subsidies in `Diplomacy [D]`:** Let the player send gold to prop up a struggling ally or court a neutral power.
-- **Inspector polish:** Surface a disabled `Mark Allied Target` hint (or quick `Declare War`) on peaceful foreign cities so it is obvious why targeting requires War.
+### Phase 4b — Alliance Strain, Concessions & Endgame Betrayal *(Done)*
+Implemented (`src/campaign.rs`, `src/main.rs`, `src/telemetry.rs`):
+- **Decaying diplomatic goodwill & cooldowns (`DipRelation::{goodwill, loyalty_until, subsidy_cd_until}`, `#[serde(default)]`):** Subsidies grant positive goodwill (`+25` for paid demands, `+15` for proactive gifts, clamped `−50..+50`, decaying `0.15/day`) surfaced in `OpinionBreakdown`; dissolving an alliance imposes `−25` goodwill and blocks immediate re-allying during the 45-day truce.
+- **Graduated subsidy / concession demands (`ProposalKind::SubsidyDemand(u32)`):** After 45 days of alliance and outside loyalty cooldown, strained allies (`opinion < −15` from hegemon fear or frontier friction, or a strapped treasury beside a wealthy partner) demand gold scaled to the partner's economy (`35..=500g`). Paying transfers gold, boosts goodwill `+25`, and grants a 90-day loyalty cooldown (preserving the dispatch if treasury falls short); refusing or letting the 45-day dispatch expire dissolves the pact (`45d` truce). AI-to-AI alliances resolve the same strain demands dynamically.
+- **Endgame balance-of-power break (`endgame_break_reason`):** Once a realm holds ≥ 45% of living cities (leading its ally by ≥ 4), ≥ 40% with only three living powers left, or only two living great powers remain after day 120, fear outgrows bribery and the ally dissolves the alliance regardless of goodwill or loyalty cooldown (`45d` warning truce, `ALLIED !` / `STRAINED` status warnings in `Diplomacy [D]`, and final-rivalry opinion penalty).
+- **Proactive subsidies (`send_subsidy`):** `Subsidize Xg` (`40..=150g`, 30d cooldown) on both peaceful and allied rows in `Diplomacy [D]` lets the player court neutral powers (`+15` opinion) or prop up a struggling/strained ally (`+15` opinion + 45d pact reassurance).
+- **Inspector polish:** Peaceful foreign City and Port inspectors now show a disabled `Mark Allied Target` hint (when the player has allies) plus a quick `Declare War` button alongside `Diplomacy [D]`.
 - *Optional deferred follow-up:* Formal peace borders snapping to rivers/ridges/equilibrium contours with claims on drift.
 
 ### Phase 5a — 4K Visual Relief, Coast-Masked Fluids & Real Place Names *(Done)*
@@ -121,5 +122,4 @@ Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian g
 - Soak scores use the CPU field approximation, where harvest runs lower than on the GPU field (France: ~1.2–2 vs ~4 gold/day). Export wealth and trade also come out ~2× lower there (Brest W 0.41 CPU vs ~1.0 GPU).
 - Russia (Kronstadt ↔ Sevastopol) and Egypt's Red Sea port (Suez) have no intra-realm trunk before the Railway Age: the leg exceeds 3,200 km or the canal is closed (allied international trunks now connect maritime allies).
 - Peru's CPU-field harvest (~0.09) still leaves it broke in the Americas soak. It now pays off its squadron, so the deficit is far shallower (min −152 vs −339 at `b0b6d94`).
-- AI realms currently never call `break_alliance()` once allied — queued first in Phase 4b.
 - Keep `runs/` and `saves/` gitignored so local telemetry and saves never pollute commits.

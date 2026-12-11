@@ -914,4 +914,26 @@ mod tests {
         assert_ne!(rec2.dir(), rec.dir());
         assert_eq!(fs::read_link(&latest).unwrap(), PathBuf::from(rec2.name()));
     }
+
+    #[test]
+    fn phase4a_saves_without_goodwill_fields_load() {
+        let state = live_state();
+        let mut val = serde_json::to_value(&state).unwrap();
+        if let Some(rows) = val["campaign"]["relations"].as_array_mut() {
+            for row in rows {
+                if let Some(cols) = row.as_array_mut() {
+                    for cell in cols {
+                        if let Some(obj) = cell.as_object_mut() {
+                            obj.remove("goodwill");
+                            obj.remove("loyalty_until");
+                            obj.remove("subsidy_cd_until");
+                        }
+                    }
+                }
+            }
+        }
+        let mut back: SaveState = serde_json::from_value(val).unwrap();
+        back.campaign.restore_after_load(world());
+        assert_eq!(back.campaign.relation_goodwill(0, 1), 0.0);
+    }
 }

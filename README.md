@@ -47,7 +47,7 @@ The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with b
 - **Capture**: an enemy army that overwhelms local influence, or holds an undefended City or Port for ~4 days, takes it. If a capital falls, the capital moves.
 - **Economy**: harvest is the arable land under your fluid, integrated from the GPU field; add maritime trade, subtract upkeep.
 - **Military Fog of War & Scouts**: relief and coastlines stay legible like an atlas, while enemy armies, fleets, scouts, sieges, and blockades hide outside live vision until spotted (leaving fading 45-day last-seen intel ghosts). Sight scales with elevation (+35% horizon at 2,000 m) and shadows behind mountain ridges. AI realms obey the exact same per-polity LOS fog and intel memory. Fast Scouts (`[6]`) ride overland or launch dispatch boats from any coast.
-- **Diplomacy & Alliances (`D`)**: campaigns open at Peace (`Peace`, `War`, `Alliance`), with border friction, opinion, defensive/coalition calls to arms, shared allied vision/supply/trade lanes, and Allied War Target beacons.
+- **Diplomacy & Alliances (`D`)**: campaigns open at Peace (`Peace`, `War`, `Alliance`), with border friction, decaying goodwill, defensive/coalition calls to arms, shared allied vision/supply/trade lanes, Allied War Target beacons, proactive gold subsidies, graduated subsidy demands from strained allies, and endgame balance-of-power pact breaks.
 - **Regional AI**: multi-order theater turns (up to 6 routes/turn) with tactical retreats, siege defense, frontier staging, rally-merging, wartime mobilization, naval wolfpacks, convoy hunting, and symmetric fog-of-war scouting.
 
 ## Code map
@@ -65,7 +65,7 @@ The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with b
 ## Development
 
 ```bash
-cargo test --release                                # 81 unit & integration tests
+cargo test --release                                # 85 unit & integration tests
 cargo run --release --example soak_sim -- --days 500 # headless multi-power balance soak (~125 days/s)
 cargo run --release --example continuum_smoke       # real-GPU PDE calibration + geography checks + screenshot
 ```

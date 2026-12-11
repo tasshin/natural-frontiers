@@ -64,6 +64,7 @@ fn calib_city(owner: usize, lat: f32, lon: f32, world: &ContinuumWorld) -> City 
         local_influence: 0.0,
         siege: 0.0,
         siege_by: None,
+        buildings: Vec::new(),
     }
 }
 

@@ -399,6 +399,7 @@ pub struct ContinuumGlobeRenderer {
 
     ribbon_program: glow::Program,
     lanes: DynamicRibbons,
+    roads: DynamicRibbons,
     paths: DynamicRibbons,
 
     /// Player's live vision (`VISION_W x VISION_H`, R8, linear).
@@ -511,6 +512,7 @@ impl ContinuumGlobeRenderer {
                 borders: StaticLines::new(gl, &border_data)?,
                 ribbon_program,
                 lanes: DynamicRibbons::new(gl)?,
+                roads: DynamicRibbons::new(gl)?,
                 paths: DynamicRibbons::new(gl)?,
                 vision_tex,
                 visual_4k,
@@ -531,6 +533,7 @@ impl ContinuumGlobeRenderer {
             self.rivers.destroy(gl);
             self.borders.destroy(gl);
             self.lanes.destroy(gl);
+            self.roads.destroy(gl);
             self.paths.destroy(gl);
             gl.delete_texture(self.vision_tex);
             if let Some((albedo, elev)) = self.visual_4k {
@@ -590,6 +593,19 @@ impl ContinuumGlobeRenderer {
             });
         }
         unsafe { self.lanes.upload(gl, &verts) };
+    }
+
+    /// Overland Stone Highways (`throughput < 0.5`) and Railways (`throughput >= 0.5`),
+    /// hugging the displaced land surface.
+    pub fn update_roads(&mut self, gl: &glow::Context, roads: &[RibbonPath]) {
+        let mut verts = Vec::new();
+        let grid = &self.radius_grid;
+        for r in roads {
+            build_ribbon(&mut verts, &r.points, r.color, r.throughput, r.width_scale, |dir, _s, _t| {
+                grid.surface_radius(dir) + 0.0022
+            });
+        }
+        unsafe { self.roads.upload(gl, &verts) };
     }
 
     /// Army & fleet movement paths, hugging the displaced terrain.
@@ -712,7 +728,7 @@ impl ContinuumGlobeRenderer {
             set_f32(gl, rp, "u_time", opts.time);
             // Roughly constant on-screen width: scale with altitude.
             let alt = (camera.distance - 1.0).max(0.05);
-            for (layer, mode, width) in [(&self.lanes, 0, 0.0022), (&self.paths, 1, 0.0030)] {
+            for (layer, mode, width) in [(&self.roads, 2, 0.0022), (&self.lanes, 0, 0.0022), (&self.paths, 1, 0.0030)] {
                 if layer.verts == 0 {
                     continue;
                 }
@@ -1225,7 +1241,7 @@ in float v_thr;
 in float v_edge;
 
 uniform float u_time;
-uniform int u_mode;   // 0 shipping lane (pulse), 1 unit path (marching dashes)
+uniform int u_mode;   // 0 shipping lane (pulse), 1 unit path (marching dashes), 2 roads & railways
 
 out vec4 f_color;
 
@@ -1244,6 +1260,19 @@ void main() {
         float bright = mix(0.35 + 0.45 * flicker, 0.45 + 0.75 * pulse, healthy);
         col *= bright + 0.25;
         a *= mix(0.55, 0.65 + 0.35 * pulse, healthy);
+    } else if (u_mode == 2) {
+        // Roads (v_thr < 0.5): warm stone highway with dark curb.
+        // Railways (v_thr >= 0.5): iron track with subtle sleeper ticks.
+        float core = 1.0 - smoothstep(0.32, 0.68, abs(v_edge));
+        if (v_thr >= 0.5) {
+            float tie = step(0.55, fract(v_along * 26.0));
+            vec3 rail_col = mix(vec3(0.16, 0.14, 0.13), col, 0.45 + 0.55 * tie);
+            col = mix(vec3(0.10, 0.09, 0.08), rail_col, core);
+            a = v_color.a * (1.0 - smoothstep(0.70, 1.0, abs(v_edge)));
+        } else {
+            col = mix(col * 0.45, col, core);
+            a = v_color.a * (1.0 - smoothstep(0.65, 1.0, abs(v_edge)));
+        }
     } else {
         float dash = step(0.42, fract(v_along * 8.0 - u_time * 1.2));
         a *= 0.45 + 0.55 * dash;

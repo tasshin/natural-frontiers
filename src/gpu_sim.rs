@@ -82,13 +82,26 @@ pub struct GpuSimParams {
     pub panama_open: bool,
     /// Level the sources relax toward (below `FIELD_MAX`).
     pub source_target: f32,
+    /// Per-polity overland diffusion rates (defaults to `[land_diff; 8]`).
+    pub polity_land_diff: [f32; MAX_POLITIES],
+    /// Per-polity overland decay rates (defaults to `[land_decay; 8]`).
+    pub polity_land_decay: [f32; MAX_POLITIES],
+    /// Per-polity sea diffusion scale factors (defaults to `[1.0; 8]`).
+    pub polity_sea_scale: [f32; MAX_POLITIES],
+    /// Per-polity sea decay rates (defaults to `[sea_decay; 8]`).
+    pub polity_sea_decay: [f32; MAX_POLITIES],
 }
 
 impl GpuSimParams {
     /// Largest substep (days) that keeps the semi-implicit diffusion in its
     /// accurate regime (`dt * D * sum_k <~ 1.5` on open plains), capped at 0.25.
     pub fn max_substep_days(era: Era) -> f32 {
-        (1.5 / (11.0 * era.params().land_diff_rate.max(0.05))).clamp(0.03, 0.25)
+        Self::max_substep_days_for_diff(era.params().land_diff_rate)
+    }
+
+    /// Substep cap for an arbitrary peak polity diffusion rate.
+    pub fn max_substep_days_for_diff(max_land_diff: f32) -> f32 {
+        (1.5 / (11.0 * max_land_diff.max(0.05))).clamp(0.03, 0.25)
     }
 
     pub fn from_era(era: Era, dt_days: f32) -> Self {
@@ -111,6 +124,10 @@ impl GpuSimParams {
             suez_open: p.suez_open,
             panama_open: p.panama_open,
             source_target: 1.25,
+            polity_land_diff: [p.land_diff_rate; MAX_POLITIES],
+            polity_land_decay: [p.land_decay; MAX_POLITIES],
+            polity_sea_scale: [1.0; MAX_POLITIES],
+            polity_sea_decay: [p.sea_decay; MAX_POLITIES],
         }
     }
 }
@@ -363,6 +380,12 @@ pub(crate) unsafe fn set_f32(gl: &glow::Context, program: glow::Program, name: &
     }
 }
 
+pub(crate) unsafe fn set_vec4(gl: &glow::Context, program: glow::Program, name: &str, v: [f32; 4]) {
+    if let Some(loc) = gl.get_uniform_location(program, name) {
+        gl.uniform_4_f32(Some(&loc), v[0], v[1], v[2], v[3]);
+    }
+}
+
 pub(crate) unsafe fn set_i32(gl: &glow::Context, program: glow::Program, name: &str, v: i32) {
     if let Some(loc) = gl.get_uniform_location(program, name) {
         gl.uniform_1_i32(Some(&loc), v);
@@ -511,6 +534,7 @@ pub struct GpuFieldSim {
     terrain_tex: glow::Texture,
     meta_tex: glow::Texture,
     albedo_tex: glow::Texture,
+    infra_tex: glow::Texture,
     src_data_tex: glow::Texture,
     src_field: MrtTarget,
     fields: [MrtTarget; 2],
@@ -595,6 +619,16 @@ impl GpuFieldSim {
                 glow::LINEAR,
                 Some(&albedo),
             )?;
+            let infra_tex = create_texture(
+                gl,
+                SIM_W,
+                SIM_H,
+                glow::R8,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::NEAREST,
+                Some(&vec![0u8; n]),
+            )?;
             let src_data_tex = create_texture(
                 gl,
                 SRC_TEX_W as usize,
@@ -648,6 +682,7 @@ impl GpuFieldSim {
                 ("u_srcL47", 7),
                 ("u_srcS03", 8),
                 ("u_srcS47", 9),
+                ("u_infra", 10),
             ] {
                 set_sampler(gl, sim_program, name, unit);
             }
@@ -668,6 +703,7 @@ impl GpuFieldSim {
                 terrain_tex,
                 meta_tex,
                 albedo_tex,
+                infra_tex,
                 src_data_tex,
                 src_field,
                 fields,
@@ -695,7 +731,7 @@ impl GpuFieldSim {
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            for t in [self.terrain_tex, self.meta_tex, self.albedo_tex, self.src_data_tex] {
+            for t in [self.terrain_tex, self.meta_tex, self.albedo_tex, self.infra_tex, self.src_data_tex] {
                 gl.delete_texture(t);
             }
             self.src_field.destroy(gl);
@@ -818,6 +854,33 @@ impl GpuFieldSim {
         }
     }
 
+    /// Upload the `1440 x 720` `R8` infrastructure raster (`0` = wilderness,
+    /// `~115` = stone highway, `255` = railway) into `u_infra`.
+    pub fn set_infra(&mut self, gl: &glow::Context, road_grid: &[u8]) {
+        if road_grid.len() != SIM_W * SIM_H {
+            return;
+        }
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.infra_tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                SIM_W as i32,
+                SIM_H as i32,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(road_grid),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            saved.restore(gl);
+        }
+    }
+
     /// Advance the PDE by `substeps` steps of `params.dt` days each.
     pub fn step(&mut self, gl: &glow::Context, params: &GpuSimParams, substeps: u32) {
         if substeps == 0 {
@@ -834,18 +897,23 @@ impl GpuFieldSim {
             gl.use_program(Some(p));
             gl.bind_vertex_array(Some(self.vao));
             set_f32(gl, p, "u_dt", params.dt);
-            set_f32(gl, p, "u_land_diff", params.land_diff);
+            set_vec4(gl, p, "u_land_diffA", params.polity_land_diff[0..4].try_into().unwrap());
+            set_vec4(gl, p, "u_land_diffB", params.polity_land_diff[4..8].try_into().unwrap());
             set_f32(gl, p, "u_barrier", params.mountain_barrier_m.max(1.0));
             set_f32(gl, p, "u_river_boost", params.river_boost);
             set_f32(gl, p, "u_river_advect", params.river_advect);
             set_f32(gl, p, "u_coastal_spill", params.coastal_spill);
             set_f32(gl, p, "u_shelf_decay", params.shelf_land_decay);
-            set_f32(gl, p, "u_land_decay", params.land_decay);
+            set_vec4(gl, p, "u_land_decayA", params.polity_land_decay[0..4].try_into().unwrap());
+            set_vec4(gl, p, "u_land_decayB", params.polity_land_decay[4..8].try_into().unwrap());
             set_f32(gl, p, "u_compete", params.compete);
             set_f32(gl, p, "u_sea_coast_diff", params.sea_coastal_diff);
             set_f32(gl, p, "u_sea_ocean_diff", params.sea_ocean_diff);
             set_f32(gl, p, "u_sea_ice_diff", params.sea_ice_diff);
-            set_f32(gl, p, "u_sea_decay", params.sea_decay);
+            set_vec4(gl, p, "u_sea_scaleA", params.polity_sea_scale[0..4].try_into().unwrap());
+            set_vec4(gl, p, "u_sea_scaleB", params.polity_sea_scale[4..8].try_into().unwrap());
+            set_vec4(gl, p, "u_sea_decayA", params.polity_sea_decay[0..4].try_into().unwrap());
+            set_vec4(gl, p, "u_sea_decayB", params.polity_sea_decay[4..8].try_into().unwrap());
             set_f32(gl, p, "u_sea_compete", params.sea_compete);
             set_f32(gl, p, "u_src_target", params.source_target.min(FIELD_MAX));
             set_i32(gl, p, "u_suez_open", params.suez_open as i32);
@@ -856,6 +924,7 @@ impl GpuFieldSim {
             for i in 0..4 {
                 bind_tex(gl, 6 + i as u32, Some(self.src_field.tex[i]));
             }
+            bind_tex(gl, 10, Some(self.infra_tex));
 
             for _ in 0..substeps {
                 let next = 1 - self.cur;
@@ -868,7 +937,7 @@ impl GpuFieldSim {
                 self.sim_days += params.dt as f64;
             }
 
-            for unit in 0..10 {
+            for unit in 0..11 {
                 bind_tex(gl, unit, None);
             }
             saved.restore(gl);
@@ -1184,20 +1253,26 @@ uniform sampler2D u_srcL03;
 uniform sampler2D u_srcL47;
 uniform sampler2D u_srcS03;
 uniform sampler2D u_srcS47;
+uniform sampler2D u_infra;     // R road/rail conductance weight (0..1)
 
 uniform float u_dt;
-uniform float u_land_diff;
+uniform vec4 u_land_diffA;
+uniform vec4 u_land_diffB;
 uniform float u_barrier;
 uniform float u_river_boost;
 uniform float u_river_advect;
 uniform float u_coastal_spill;
 uniform float u_shelf_decay;
-uniform float u_land_decay;
+uniform vec4 u_land_decayA;
+uniform vec4 u_land_decayB;
 uniform float u_compete;
 uniform float u_sea_coast_diff;
 uniform float u_sea_ocean_diff;
 uniform float u_sea_ice_diff;
-uniform float u_sea_decay;
+uniform vec4 u_sea_scaleA;
+uniform vec4 u_sea_scaleB;
+uniform vec4 u_sea_decayA;
+uniform vec4 u_sea_decayB;
 uniform float u_sea_compete;
 uniform float u_src_target;
 uniform int u_suez_open;
@@ -1220,6 +1295,7 @@ struct Px {
     float cond;
     float rank;
     vec2 flow;
+    float road;
 };
 
 Px fetch_px(ivec2 c) {
@@ -1232,6 +1308,7 @@ Px fetch_px(ivec2 c) {
     p.cond = t.b;
     p.rank = m.g;
     p.flow = (m.ba * 255.0 - 127.0) / 127.0;
+    p.road = texelFetch(u_infra, c, 0).r;
     p.cls = wc;
     if (wc == 5 || wc == 6) {
         bool open_ = (wc == 5) ? (u_suez_open != 0) : (u_panama_open != 0);
@@ -1272,6 +1349,12 @@ float land_k(Px c, Px n, vec2 off) {
             // Upstream neighbour whose current points at us pours in faster.
             float along = dot(normalize(-off), n.flow);
             k += u_river_advect * smoothstep(0.42, 0.95, n.rank) * max(along, 0.0) * gorge;
+        }
+        // Built stone highways and railways carve high-conductance corridors across plains and passes.
+        float road_w = min(c.road, n.road);
+        if (road_w > 0.05) {
+            float pass = exp(-max(step_m - 140.0, 0.0) / (u_barrier * (1.0 + 1.8 * road_w)));
+            k += (1.1 + 1.4 * road_w) * road_w * pass;
         }
         return k;
     }
@@ -1352,23 +1435,28 @@ void main() {
     bool is_shelf = shelf_like(C.cls);
     if (is_land || is_shelf) {
         vec4 srcA = vec4(0.0), srcB = vec4(0.0);
-        float decay;
+        vec4 decA, decB;
         if (is_land) {
             srcA = texelFetch(u_srcL03, c, 0);
             srcB = texelFetch(u_srcL47, c, 0);
-            // Barren, rough ground cannot sustain authority; fertile plains and
-            // great rivers can.
-            decay = u_land_decay * (0.45 + 2.4 * barren(C.arab)) * (1.45 - 0.6 * C.cond);
-            decay *= 1.0 - 0.6 * smoothstep(0.42, 0.95, C.rank);
+            // Barren, rough ground cannot sustain authority; fertile plains,
+            // great rivers and built highways/railways can.
+            float decay_fac = (0.45 + 2.4 * barren(C.arab)) * (1.45 - 0.6 * C.cond);
+            decay_fac *= 1.0 - 0.6 * smoothstep(0.42, 0.95, C.rank);
+            decay_fac *= 1.0 - 0.35 * C.road;
+            decA = u_land_decayA * decay_fac;
+            decB = u_land_decayB * decay_fac;
         } else {
-            decay = u_shelf_decay;   // fades within 1-3 px offshore
+            decA = vec4(u_shelf_decay);   // fades within 1-3 px offshore
+            decB = vec4(u_shelf_decay);
         }
-        float dl = u_land_diff * sum_l;
+        vec4 dlA = u_land_diffA * sum_l;
+        vec4 dlB = u_land_diffB * sum_l;
         float total = dot(LA, vec4(1.0)) + dot(LB, vec4(1.0));
-        vec4 denA = 1.0 + u_dt * (dl + srcA + decay + u_compete * (vec4(total) - LA));
-        vec4 denB = 1.0 + u_dt * (dl + srcB + decay + u_compete * (vec4(total) - LB));
-        LA = (LA + u_dt * (u_land_diff * nbLA + srcA * u_src_target)) / denA;
-        LB = (LB + u_dt * (u_land_diff * nbLB + srcB * u_src_target)) / denB;
+        vec4 denA = 1.0 + u_dt * (dlA + srcA + decA + u_compete * (vec4(total) - LA));
+        vec4 denB = 1.0 + u_dt * (dlB + srcB + decB + u_compete * (vec4(total) - LB));
+        LA = (LA + u_dt * (u_land_diffA * nbLA + srcA * u_src_target)) / denA;
+        LB = (LB + u_dt * (u_land_diffB * nbLB + srcB * u_src_target)) / denB;
         LA = clamp(LA, 0.0, FIELD_MAX);
         LB = clamp(LB, 0.0, FIELD_MAX);
     } else {
@@ -1380,12 +1468,16 @@ void main() {
     if (sea_c > 0.0) {
         vec4 srcA = texelFetch(u_srcS03, c, 0);
         vec4 srcB = texelFetch(u_srcS47, c, 0);
-        float decay = u_sea_decay * (C.cls == 3 ? 1.25 : 1.0);
+        float sea_fac = (C.cls == 3 ? 1.25 : 1.0);
+        vec4 decA = u_sea_decayA * sea_fac;
+        vec4 decB = u_sea_decayB * sea_fac;
+        vec4 dsA = u_sea_scaleA * sum_s;
+        vec4 dsB = u_sea_scaleB * sum_s;
         float total = dot(SA, vec4(1.0)) + dot(SB, vec4(1.0));
-        vec4 denA = 1.0 + u_dt * (sum_s + srcA + decay + u_sea_compete * (vec4(total) - SA));
-        vec4 denB = 1.0 + u_dt * (sum_s + srcB + decay + u_sea_compete * (vec4(total) - SB));
-        SA = clamp((SA + u_dt * (nbSA + srcA * u_src_target)) / denA, 0.0, FIELD_MAX);
-        SB = clamp((SB + u_dt * (nbSB + srcB * u_src_target)) / denB, 0.0, FIELD_MAX);
+        vec4 denA = 1.0 + u_dt * (dsA + srcA + decA + u_sea_compete * (vec4(total) - SA));
+        vec4 denB = 1.0 + u_dt * (dsB + srcB + decB + u_sea_compete * (vec4(total) - SB));
+        SA = clamp((SA + u_dt * (u_sea_scaleA * nbSA + srcA * u_src_target)) / denA, 0.0, FIELD_MAX);
+        SB = clamp((SB + u_dt * (u_sea_scaleB * nbSB + srcB * u_src_target)) / denB, 0.0, FIELD_MAX);
     } else {
         SA = vec4(0.0);
         SB = vec4(0.0);

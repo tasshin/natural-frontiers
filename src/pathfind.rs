@@ -73,7 +73,18 @@ impl ArmyRoute {
 /// Smoothed overland route, or `None` if the goal is on another landmass or
 /// beyond the search budget.
 pub fn find_land_path(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<Vec<(f32, f32)>> {
-    land_route(world, era, start, goal).map(|r| r.points)
+    find_land_path_with_roads(world, era, start, goal, None)
+}
+
+/// Smoothed overland route, discounting travel cost along constructed roads/railways.
+pub fn find_land_path_with_roads(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    roads: Option<&[u8]>,
+) -> Option<Vec<(f32, f32)>> {
+    land_route(world, era, start, goal, roads).map(|r| r.points)
 }
 
 /// Smoothed sea route between two (near-)water points plus its length in km.
@@ -82,6 +93,46 @@ pub fn find_sea_path(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: 
         let km = polyline_km(&r.points);
         (r.points, km)
     })
+}
+
+/// True when the direct great-circle arc between `a` and `b` stays entirely on
+/// navigable water (used for lag-free close-range naval intercept steering).
+pub fn sea_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f32)) -> bool {
+    let ua = latlon_to_unit(a.0, a.1);
+    let ub = latlon_to_unit(b.0, b.1);
+    let km = ua.dot(ub).clamp(-1.0, 1.0).acos() * EARTH_RADIUS_KM;
+    let n = ((km / 4.0).ceil() as usize).max(2);
+    for k in 0..=n {
+        let p = ua.lerp(ub, k as f32 / n as f32);
+        let (lat, lon) = unit_to_latlon(p);
+        let (x, y) = world.latlon_to_px(lat, lon);
+        if !world.is_navigable_water_px(x, y, era) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when the direct great-circle arc between `a` and `b` stays on passable
+/// land without crossing high mountain barriers (letting A* route around peaks
+/// and coastlines when needed).
+pub fn land_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f32)) -> bool {
+    let ua = latlon_to_unit(a.0, a.1);
+    let ub = latlon_to_unit(b.0, b.1);
+    let km = ua.dot(ub).clamp(-1.0, 1.0).acos() * EARTH_RADIUS_KM;
+    let n = ((km / 4.0).ceil() as usize).max(2);
+    for k in 0..=n {
+        let p = ua.lerp(ub, k as f32 / n as f32);
+        let (lat, lon) = unit_to_latlon(p);
+        let (x, y) = world.latlon_to_px(lat, lon);
+        if !world.is_land_px(x, y, era) {
+            return false;
+        }
+        if world.elev_m[world.idx(x, y)] > 1400.0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Best army route: direct overland march vs. land -> friendly port ->
@@ -97,8 +148,32 @@ pub fn find_army_route(
     friendly_ports: &[(f32, f32, f32, f32)],
 ) -> Option<ArmyRoute> {
     let p = era.params();
-    let army_speed = p.army_speed_km_per_day.max(1.0);
-    let convoy_speed = (p.fleet_speed_km_per_day * CONVOY_SPEED_FACTOR).max(1.0);
+    find_army_route_with_roads(
+        world,
+        era,
+        start,
+        goal,
+        friendly_ports,
+        None,
+        p.army_speed_km_per_day,
+        p.fleet_speed_km_per_day * CONVOY_SPEED_FACTOR,
+    )
+}
+
+/// Road-aware, per-polity-speed army routing.
+#[allow(clippy::too_many_arguments)]
+pub fn find_army_route_with_roads(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    friendly_ports: &[(f32, f32, f32, f32)],
+    roads: Option<&[u8]>,
+    army_speed_km_per_day: f32,
+    convoy_speed_km_per_day: f32,
+) -> Option<ArmyRoute> {
+    let army_speed = army_speed_km_per_day.max(1.0);
+    let convoy_speed = convoy_speed_km_per_day.max(1.0);
 
     let (raw_gx, raw_gy) = world.latlon_to_px(goal.0, goal.1);
     let goal_land = if world.is_land_px(raw_gx, raw_gy, era) {
@@ -134,7 +209,7 @@ pub fn find_army_route(
     });
     if let Some(s) = start_land {
         if start_comp == Some(goal_comp) {
-            if let Some(r) = land_route(world, era, s, goal_land) {
+            if let Some(r) = land_route(world, era, s, goal_land, roads) {
                 consider(
                     ArmyRoute {
                         waypoints: r.points.iter().map(|&(a, b)| (a, b, false)).collect(),
@@ -172,7 +247,7 @@ pub fn find_army_route(
             let leg = if d < 30.0 {
                 Some(RasterRoute::trivial(s, (fp.0, fp.1)))
             } else {
-                land_route(world, era, s, (fp.0, fp.1))
+                land_route(world, era, s, (fp.0, fp.1), roads)
             };
             if let Some(leg) = leg {
                 embarks.push((Some(i), Some(leg), (fp.2, fp.3)));
@@ -214,7 +289,7 @@ pub fn find_army_route(
                 let landing_leg = if great_circle_km(shore.0, shore.1, goal_land.0, goal_land.1) < 30.0 {
                     Some(RasterRoute::trivial(*shore, goal_land))
                 } else {
-                    land_route(world, era, *shore, goal_land)
+                    land_route(world, era, *shore, goal_land, roads)
                 };
                 let Some(landing_leg) = landing_leg else {
                     continue;
@@ -469,22 +544,24 @@ struct CostModel<'a> {
     era: Era,
     mode: Mode,
     open_ocean_mult: f32,
+    roads: Option<&'a [u8]>,
 }
 
 impl<'a> CostModel<'a> {
-    fn new(world: &'a ContinuumWorld, era: Era, mode: Mode) -> Self {
+    fn new(world: &'a ContinuumWorld, era: Era, mode: Mode, roads: Option<&'a [u8]>) -> Self {
         Self {
             world,
             era,
             mode,
             open_ocean_mult: if era == Era::Ancient { 2.6 } else { 1.0 },
+            roads,
         }
     }
 
     /// Cheapest possible per-km multiplier (heuristic scale).
     fn min_mult(&self) -> f32 {
         match self.mode {
-            Mode::Land => 0.65,
+            Mode::Land => if self.roads.is_some() { 0.25 } else { 0.65 },
             Mode::Sea => 1.0,
         }
     }
@@ -508,12 +585,19 @@ impl<'a> CostModel<'a> {
         let i = self.world.idx(x, y);
         match self.mode {
             Mode::Land => {
-                let cond = match self.world.water_class[i] {
+                let mut cond = match self.world.water_class[i] {
                     WATER_LAND => self.world.land_cond[i] as f32 / 255.0,
                     _ => 0.55, // closed canal isthmus
                 };
+                let road_byte = self.roads.and_then(|g| g.get(i).copied()).unwrap_or(0);
+                let road_mult = crate::tech::road_speed_mult_from_byte(road_byte);
+                if road_byte >= 200 {
+                    cond = cond.max(0.88);
+                } else if road_byte >= 60 {
+                    cond = cond.max(0.65);
+                }
                 let base = 1.0 / cond.max(0.06);
-                base * (1.0 - 0.35 * self.river(i))
+                (base * (1.0 - 0.35 * self.river(i))) / road_mult
             }
             Mode::Sea => match self.world.water_class[i] {
                 WATER_OPEN_OCEAN => self.open_ocean_mult,
@@ -754,8 +838,15 @@ fn px_to_latlon_f(world: &ContinuumWorld, fx: f32, fy: f32) -> (f32, f32) {
     crate::continuum::uv_to_latlon(u, v)
 }
 
-fn route(world: &ContinuumWorld, era: Era, mode: Mode, start: (f32, f32), goal: (f32, f32)) -> Option<RasterRoute> {
-    let model = CostModel::new(world, era, mode);
+fn route(
+    world: &ContinuumWorld,
+    era: Era,
+    mode: Mode,
+    start: (f32, f32),
+    goal: (f32, f32),
+    roads: Option<&[u8]>,
+) -> Option<RasterRoute> {
+    let model = CostModel::new(world, era, mode, roads);
     let snap = |p: (f32, f32), r: i32| -> Option<(f32, f32)> {
         match mode {
             Mode::Land => world.nearest_land_near(p.0, p.1, era, r),
@@ -810,12 +901,18 @@ fn route(world: &ContinuumWorld, era: Era, mode: Mode, start: (f32, f32), goal: 
     })
 }
 
-fn land_route(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<RasterRoute> {
-    route(world, era, Mode::Land, start, goal)
+fn land_route(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    roads: Option<&[u8]>,
+) -> Option<RasterRoute> {
+    route(world, era, Mode::Land, start, goal, roads)
 }
 
 fn sea_route(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<RasterRoute> {
-    route(world, era, Mode::Sea, start, goal)
+    route(world, era, Mode::Sea, start, goal, None)
 }
 
 // ---------------------------------------------------------------------------

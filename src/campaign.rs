@@ -9642,67 +9642,102 @@ impl Campaign {
         }
     }
 
-    /// AI tall investment: research patronage, City/Port upgrades, and Roads/Railways.
-    fn ai_invest_development(&mut self, world: &ContinuumWorld, pid: usize, under_threat: bool) {
+    /// Steer AI technology selection and research patronage funding.
+    /// Runs before spending so patronage adjusts `net_income` cleanly and never
+    /// triggers unnecessary unit disbands or deficit oscillation.
+    fn ai_manage_research(&mut self, pid: usize, under_threat: bool) {
         let Some(p) = self.polities.get(pid) else { return };
         if !p.alive {
             return;
         }
         let treasury = p.treasury;
-        let net = p.net_income;
-        let health = p.manpower_health();
+        let cur_funding = p.tech.funding;
+        let cur_cost = if treasury > 0.0 { cur_funding.gold_per_day() } else { 0.0 };
+        let base_net = p.net_income + cur_cost;
         let at_war = !self.enemies_of(pid).is_empty();
+        let my_ports = self.ports.iter().filter(|pt| pt.owner == pid).count();
+        let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
+        let maritime = my_ports >= 3 || (my_ports >= 1 && sea_trade >= p.harvest_income * 0.40);
 
-        // 1. Research target & patronage funding.
-        let want_funding = if p.tech.active.is_none() {
-            ResearchFunding::None
-        } else if treasury > 280.0 && net > 3.5 && !under_threat {
-            ResearchFunding::Generous
-        } else if treasury > 160.0 && net > 1.8 {
-            ResearchFunding::Modest
-        } else if treasury < 70.0 || net < 0.25 {
-            ResearchFunding::None
-        } else {
-            p.tech.funding
-        };
-        self.polities[pid].tech.funding = want_funding;
-        if self.polities[pid].tech.active.is_none() {
-            let pref: &[TechId] = if at_war {
-                &[
+        // 1. Actively steer tech choice at start of a new tech (or pivot to military tech early in war).
+        let can_steer = p.tech.active.is_none()
+            || p.tech.progress_rp < 15.0
+            || ((at_war || under_threat)
+                && p.tech.progress_rp < 40.0
+                && !matches!(
+                    p.tech.active,
+                    Some(TechId::Artillery | TechId::Rifling | TechId::CombinedArms)
+                ));
+        if can_steer {
+            let pref: &[TechId] = match (at_war || under_threat, maritime) {
+                (true, true) => &[
                     TechId::Artillery,
-                    TechId::Semaphore,
+                    TechId::Cartography,
                     TechId::ImperialRoads,
-                    TechId::Spyglass,
                     TechId::Rifling,
-                    TechId::Telegraph,
-                    TechId::Railways,
-                    TechId::Cartography,
                     TechId::Steamships,
-                    TechId::Rangefinders,
-                    TechId::CombinedArms,
-                    TechId::Radio,
-                    TechId::Motorization,
-                    TechId::AerialRecon,
-                    TechId::BlueWater,
-                ]
-            } else {
-                &[
-                    TechId::ImperialRoads,
-                    TechId::Cartography,
                     TechId::Semaphore,
-                    TechId::Spyglass,
-                    TechId::Artillery,
                     TechId::Railways,
                     TechId::Telegraph,
+                    TechId::Spyglass,
+                    TechId::Rangefinders,
+                    TechId::CombinedArms,
+                    TechId::Motorization,
+                    TechId::Radio,
+                    TechId::BlueWater,
+                    TechId::AerialRecon,
+                ],
+                (true, false) => &[
+                    TechId::Artillery,
+                    TechId::ImperialRoads,
+                    TechId::Rifling,
+                    TechId::Cartography,
+                    TechId::Railways,
+                    TechId::Semaphore,
+                    TechId::Telegraph,
+                    TechId::Spyglass,
+                    TechId::CombinedArms,
+                    TechId::Motorization,
                     TechId::Steamships,
+                    TechId::Rangefinders,
+                    TechId::Radio,
+                    TechId::AerialRecon,
+                    TechId::BlueWater,
+                ],
+                (false, true) => &[
+                    TechId::Cartography,
+                    TechId::ImperialRoads,
+                    TechId::Semaphore,
+                    TechId::Railways,
+                    TechId::Steamships,
+                    TechId::Telegraph,
+                    TechId::Artillery,
+                    TechId::Spyglass,
                     TechId::Rifling,
                     TechId::Rangefinders,
+                    TechId::BlueWater,
                     TechId::Motorization,
                     TechId::Radio,
                     TechId::CombinedArms,
                     TechId::AerialRecon,
+                ],
+                (false, false) => &[
+                    TechId::ImperialRoads,
+                    TechId::Cartography,
+                    TechId::Semaphore,
+                    TechId::Railways,
+                    TechId::Telegraph,
+                    TechId::Artillery,
+                    TechId::Rifling,
+                    TechId::Spyglass,
+                    TechId::Motorization,
+                    TechId::Steamships,
+                    TechId::CombinedArms,
+                    TechId::Radio,
+                    TechId::Rangefinders,
+                    TechId::AerialRecon,
                     TechId::BlueWater,
-                ]
+                ],
             };
             let pick = pref
                 .iter()
@@ -9711,106 +9746,603 @@ impl Campaign {
             self.polities[pid].tech.active = pick;
         }
 
-        // Only spend on upgrades / roads when fiscally healthy or flush with surplus cash.
-        let surplus = treasury > 95.0 && (net > 0.35 || treasury > 180.0);
-        if !surplus {
-            return;
-        }
-
-        // 2. City & Port upgrades (at most one per AI turn).
-        let unis = self
+        // 2. Research patronage evaluated against pre-funding net income (including Crash for rich realms).
+        let has_uni = self
             .cities
             .iter()
-            .filter(|c| c.owner == pid && c.has_building(CityBuilding::University))
-            .count();
-        let my_city_ids: Vec<(u32, bool, f32)> = {
-            let mut v: Vec<(u32, bool, f32)> = self
-                .cities
-                .iter()
-                .filter(|c| c.owner == pid && c.siege <= 0.0)
-                .map(|c| (c.id, c.is_capital, c.size))
-                .collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
-            v
+            .any(|c| c.owner == pid && c.has_building(CityBuilding::University));
+        let can_build_first_uni = !has_uni
+            && self.cities.iter().any(|c| {
+                c.owner == pid
+                    && c.siege <= 0.0
+                    && c.size + 1e-4 >= CityBuilding::University.min_city_size()
+            });
+        let want_funding = if self.polities[pid].tech.active.is_none() {
+            ResearchFunding::None
+        } else if under_threat && treasury < 150.0 {
+            ResearchFunding::None
+        } else if can_build_first_uni && treasury < 130.0 {
+            // Save for the first University before spending 1.5g/d on patronage: better RP/gold.
+            ResearchFunding::None
+        } else if (base_net >= 6.8 && treasury >= 220.0) || (base_net >= 5.2 && treasury >= 420.0) {
+            ResearchFunding::Crash
+        } else if (base_net >= 3.5 && treasury >= 145.0) || (base_net >= 2.5 && treasury >= 280.0) {
+            ResearchFunding::Generous
+        } else if (base_net >= 1.8 && treasury >= 95.0) || (base_net >= 1.2 && treasury >= 185.0) {
+            ResearchFunding::Modest
+        } else if treasury >= 65.0 && cur_funding != ResearchFunding::None && base_net >= cur_cost - 0.10 {
+            // Small hysteresis band so patronage does not flap turn-to-turn.
+            cur_funding
+        } else if treasury >= 75.0 && base_net >= ResearchFunding::Modest.gold_per_day() + 0.15 {
+            ResearchFunding::Modest
+        } else {
+            ResearchFunding::None
         };
-        let mut upgraded = false;
-        let try_city_b = |camp: &mut Campaign, b: CityBuilding, ids: &[(u32, bool, f32)]| -> bool {
-            for &(cid, _, _) in ids {
-                if camp.can_build_city_upgrade(pid, cid, b).is_ok() {
-                    return camp.build_city_upgrade(pid, cid, b).is_ok();
-                }
-            }
-            false
+
+        if want_funding != cur_funding {
+            let new_cost = if treasury > 0.0 { want_funding.gold_per_day() } else { 0.0 };
+            let delta = new_cost - cur_cost;
+            let pol = &mut self.polities[pid];
+            pol.tech.funding = want_funding;
+            pol.upkeep = (pol.upkeep + delta).max(0.0);
+            pol.net_income -= delta;
+        }
+    }
+
+    /// Unified AI economic & tall investment planner: competes Universities,
+    /// Grand Markets, Custom Houses, Stone Highways/Railways, Granaries,
+    /// frontline fortifications, and territorial expansion (new Cities/Ports)
+    /// on a common ROI-per-gold scale. Returns `true` when holding cash for a
+    /// high-ROI investment so peacetime unit spam does not snipe the savings.
+    fn ai_invest_development(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        pid: usize,
+        under_threat: bool,
+        at_war: bool,
+        my_cities: &[(u32, f32, f32)],
+        allow_expand: bool,
+    ) -> bool {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy)]
+        enum AiInvestment {
+            CityUpgrade(u32, CityBuilding),
+            PortUpgrade(u32, PortBuilding),
+            Road { from: SiteRef, to: SiteRef, tier: RoadTier },
+            FoundCity(f32, f32),
+            BuildPort(f32, f32),
+        }
+
+        #[derive(Clone, Copy)]
+        struct Cand {
+            roi: f32,
+            cost: f32,
+            can_save: bool,
+            kind: AiInvestment,
+        }
+
+        let Some(p) = self.polities.get(pid) else { return false };
+        if !p.alive {
+            return false;
+        }
+
+        let max_actions = if p.treasury > 240.0 { 2 } else { 1 };
+        let cash_buffer = if under_threat {
+            55.0
+        } else if at_war {
+            22.0
+        } else {
+            18.0
         };
-        if unis < 2.min(my_city_ids.len()) && self.polities[pid].treasury > 110.0 {
-            upgraded = try_city_b(self, CityBuilding::University, &my_city_ids);
-        }
-        if !upgraded && (health < 0.72 || treasury > 160.0) {
-            upgraded = try_city_b(self, CityBuilding::Granary, &my_city_ids);
-        }
-        if !upgraded && (at_war || under_threat || treasury > 150.0) {
-            upgraded = try_city_b(self, CityBuilding::Bastion, &my_city_ids)
-                || try_city_b(self, CityBuilding::Fortress, &my_city_ids);
-        }
-        if !upgraded && self.polities[pid].tech.has(TechId::Cartography) {
-            upgraded = try_city_b(self, CityBuilding::Market, &my_city_ids);
-        }
-        if !upgraded && (at_war || health < 0.80) {
-            upgraded = try_city_b(self, CityBuilding::Depot, &my_city_ids);
-        }
-        if !upgraded {
-            let port_ids: Vec<u32> = self
-                .ports
-                .iter()
-                .filter(|pt| pt.owner == pid && pt.siege <= 0.0)
-                .map(|pt| pt.id)
-                .collect();
-            for pid_port in port_ids {
-                for b in [PortBuilding::CustomHouse, PortBuilding::Drydock, PortBuilding::HarbourFort] {
-                    if self.can_build_port_upgrade(pid, pid_port, b).is_ok() {
-                        if self.build_port_upgrade(pid, pid_port, b).is_ok() {
-                            upgraded = true;
-                            break;
+
+        // Precompute non-allied rival site coordinates for frontline fortification scoring.
+        let rival_sites: Vec<(f32, f32)> = self
+            .cities
+            .iter()
+            .filter(|c| c.owner != pid && !self.is_friendly(pid, c.owner))
+            .map(|c| (c.lat, c.lon))
+            .chain(
+                self.ports
+                    .iter()
+                    .filter(|pt| pt.owner != pid && !self.is_friendly(pid, pt.owner))
+                    .map(|pt| (pt.land_lat, pt.land_lon)),
+            )
+            .collect();
+
+        let mut holding_cash = false;
+        let mut expanded_this_turn = false;
+
+        for _ in 0..max_actions {
+            let p = &self.polities[pid];
+            let treasury = p.treasury;
+            let cur_fund_cost = if treasury > 0.0 { p.tech.funding.gold_per_day() } else { 0.0 };
+            let base_net = p.net_income + cur_fund_cost;
+            let health = p.manpower_health();
+            let eff = self.polity_effects(pid);
+            let has_carto = p.tech.has(TechId::Cartography);
+            let has_artillery = p.tech.has(TechId::Artillery);
+            let techs_remaining = TechId::ALL.len().saturating_sub(p.tech.unlocked.len());
+            let my_port_count = self.ports.iter().filter(|pt| pt.owner == pid).count();
+            let my_city_count = self.cities.iter().filter(|c| c.owner == pid).count();
+
+            let mut cands: Vec<Cand> = Vec::new();
+
+            // A. Universities: pick highest civic_scale eligible city, scaled by diminishing returns.
+            if techs_remaining > 0 && (base_net >= 0.20 || treasury > 140.0) {
+                let unis = self
+                    .cities
+                    .iter()
+                    .filter(|c| c.owner == pid && c.has_building(CityBuilding::University))
+                    .count();
+                if unis < 4 {
+                    if let Some((cid, scale)) = self
+                        .cities
+                        .iter()
+                        .filter(|c| {
+                            c.owner == pid
+                                && c.siege <= 0.0
+                                && !c.has_building(CityBuilding::University)
+                                && c.size + 1e-4 >= CityBuilding::University.min_city_size()
+                        })
+                        .map(|c| (c.id, c.civic_scale()))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                    {
+                        let marginal_rp =
+                            eff.university_rp * scale * UNIVERSITY_DIMINISHING_FACTOR.powi(unis as i32);
+                        let val = marginal_rp * 2.6 - CityBuilding::University.upkeep();
+                        if val > 0.10 {
+                            let cost = CityBuilding::University.cost();
+                            cands.push(Cand {
+                                roi: val / cost,
+                                cost,
+                                can_save: true,
+                                kind: AiInvestment::CityUpgrade(cid, CityBuilding::University),
+                            });
                         }
                     }
                 }
-                if upgraded {
+            }
+
+            // B. Grand Markets: huge compounding tax + exports + overland wealth + basin pull.
+            if has_carto {
+                let mut best_mkt: Option<(u32, f32)> = None;
+                for c in self.cities.iter().filter(|c| {
+                    c.owner == pid
+                        && c.siege <= 0.0
+                        && !c.has_building(CityBuilding::Market)
+                        && c.size + 1e-4 >= CityBuilding::Market.min_city_size()
+                }) {
+                    let scale = c.civic_scale();
+                    let val = MARKET_TAX_PER_DAY * scale + 0.14 * scale + 0.25 * c.road_trade
+                        - CityBuilding::Market.upkeep();
+                    if val > 0.12 && best_mkt.map_or(true, |b| val > b.1) {
+                        best_mkt = Some((c.id, val));
+                    }
+                }
+                if let Some((cid, val)) = best_mkt {
+                    let cost = CityBuilding::Market.cost();
+                    cands.push(Cand {
+                        roi: val / cost,
+                        cost,
+                        can_save: true,
+                        kind: AiInvestment::CityUpgrade(cid, CityBuilding::Market),
+                    });
+                }
+            }
+
+            // C. Custom Houses: target highest-trade / export ports, skip barren outposts.
+            if has_carto {
+                let mut best_ch: Option<(u32, f32)> = None;
+                for pt in self
+                    .ports
+                    .iter()
+                    .filter(|pt| pt.owner == pid && pt.siege <= 0.0 && !pt.has_building(PortBuilding::CustomHouse))
+                {
+                    let val = 0.30 * pt.own_trade + 0.20 * pt.export_wealth + 0.20 * pt.road_trade
+                        - PortBuilding::CustomHouse.upkeep();
+                    if val >= 0.10 && best_ch.map_or(true, |b| val > b.1) {
+                        best_ch = Some((pt.id, val));
+                    }
+                }
+                if let Some((port_id, val)) = best_ch {
+                    let cost = PortBuilding::CustomHouse.cost();
+                    cands.push(Cand {
+                        roi: val / cost,
+                        cost,
+                        can_save: true,
+                        kind: AiInvestment::PortUpgrade(port_id, PortBuilding::CustomHouse),
+                    });
+                }
+            }
+
+            // D. Stone Highways & Railways: ROI-scored across top cities AND ports (domestic + peaceful links).
+            if let Some(tier) = eff.max_road_tier {
+                if base_net >= 0.12 || treasury > 150.0 {
+                    let owned_tier_roads = self.roads.iter().filter(|r| r.owner == pid && r.tier >= tier).count();
+                    let road_cap = (my_city_count + (my_port_count + 1) / 2 + 2).min(24);
+                    if owned_tier_roads < road_cap {
+                        let mut connected: HashSet<SiteRef> = HashSet::new();
+                        let mut degree: HashMap<SiteRef, usize> = HashMap::new();
+                        for r in &self.roads {
+                            connected.insert(r.from);
+                            connected.insert(r.to);
+                            *degree.entry(r.from).or_insert(0) += 1;
+                            *degree.entry(r.to).or_insert(0) += 1;
+                        }
+                        let mut from_sites: Vec<SiteRef> = {
+                            let mut cs: Vec<(u32, f32)> = self
+                                .cities
+                                .iter()
+                                .filter(|c| c.owner == pid && c.siege <= 0.0)
+                                .map(|c| {
+                                    let bw = if c.basin_wealth > 0.0 {
+                                        c.basin_wealth
+                                    } else {
+                                        c.estimate_initial_basin()
+                                    };
+                                    (c.id, bw + c.size)
+                                })
+                                .collect();
+                            cs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            cs.into_iter().take(12).map(|(id, _)| SiteRef::City(id)).collect()
+                        };
+                        let mut top_ports: Vec<(u32, f32)> = self
+                            .ports
+                            .iter()
+                            .filter(|pt| pt.owner == pid && pt.siege <= 0.0)
+                            .map(|pt| (pt.id, pt.export_wealth + pt.own_trade))
+                            .collect();
+                        top_ports.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        from_sites.extend(top_ports.into_iter().take(6).map(|(id, _)| SiteRef::Port(id)));
+
+                        let mut seen_pairs: HashSet<(SiteRef, SiteRef)> = HashSet::new();
+                        let max_road_cost = if base_net >= 1.5 {
+                            230.0
+                        } else {
+                            (treasury.max(115.0) * 1.45).min(200.0)
+                        };
+                        let mut best_road: Option<(f32, f32, bool, SiteRef, SiteRef)> = None;
+
+                        for from in from_sites {
+                            let rcands = self.road_candidates_from(world, pid, from, tier);
+                            for (to, _, cost, km, is_upgrade, est_trade) in rcands {
+                                let pair = if from <= to { (from, to) } else { (to, from) };
+                                if !seen_pairs.insert(pair) || cost > max_road_cost {
+                                    continue;
+                                }
+                                // Keep road/rail graphs clean (max 4 legs per hub for new corridors;
+                                // always allow upgrading existing roads to rail).
+                                if !is_upgrade
+                                    && (degree.get(&from).copied().unwrap_or(0) >= 4
+                                        || degree.get(&to).copied().unwrap_or(0) >= 4)
+                                {
+                                    continue;
+                                }
+                                let Some((o2, la2, lo2, _)) = self.site_info(to) else { continue };
+                                let Some((_, la1, lo1, _)) = self.site_info(from) else { continue };
+                                // Avoid parallel duplicate tracks between co-located city+port pairs
+                                // (e.g. City(Istanbul) and Port(Istanbul) both laying separate lines to Sofia).
+                                let dup_corridor = self.roads.iter().any(|r| {
+                                    if r.tier < tier || r.connects(from, to) {
+                                        return false;
+                                    }
+                                    let (Some((_, rla1, rlo1, _)), Some((_, rla2, rlo2, _))) =
+                                        (self.site_info(r.from), self.site_info(r.to))
+                                    else {
+                                        return false;
+                                    };
+                                    (great_circle_km(la1, lo1, rla1, rlo1) < 90.0
+                                        && great_circle_km(la2, lo2, rla2, rlo2) < 90.0)
+                                        || (great_circle_km(la1, lo1, rla2, rlo2) < 90.0
+                                            && great_circle_km(la2, lo2, rla1, rlo1) < 90.0)
+                                });
+                                if dup_corridor {
+                                    continue;
+                                }
+                                let domestic = o2 == pid;
+                                let allied = !domestic && self.is_friendly(pid, o2);
+                                let connects_new_domestic =
+                                    !connected.contains(&from) || (domestic && !connected.contains(&to));
+                                // Skip near-zero short hops that add neither trade nor meaningful domestic reach.
+                                if est_trade < 0.04
+                                    && !(domestic && connects_new_domestic && km >= OVERLAND_MIN_SPAN_KM)
+                                {
+                                    continue;
+                                }
+                                let pref = if domestic {
+                                    1.10
+                                } else if allied {
+                                    1.05
+                                } else {
+                                    0.90
+                                };
+                                let mut strat_bonus = 0.0f32;
+                                if domestic && connects_new_domestic && km >= OVERLAND_MIN_SPAN_KM {
+                                    strat_bonus += 0.12;
+                                }
+                                if tier == RoadTier::Rail {
+                                    if domestic {
+                                        strat_bonus += 0.16;
+                                    } else if allied {
+                                        strat_bonus += 0.08;
+                                    }
+                                }
+                                if matches!(from, SiteRef::Port(_)) || matches!(to, SiteRef::Port(_)) {
+                                    if domestic || allied {
+                                        strat_bonus += 0.06;
+                                    }
+                                }
+                                let upkeep_delta = if is_upgrade {
+                                    tier.upkeep() - RoadTier::Road.upkeep()
+                                } else {
+                                    tier.upkeep()
+                                };
+                                let val = est_trade * 1.35 * pref + strat_bonus - upkeep_delta;
+                                if val <= 0.06 {
+                                    continue;
+                                }
+                                let roi = val / cost.max(25.0);
+                                let can_save = is_upgrade || km <= tier.max_length_km() * 0.85;
+                                if best_road.map_or(true, |b| roi > b.0) {
+                                    best_road = Some((roi, cost, can_save, from, to));
+                                }
+                            }
+                        }
+                        if let Some((roi, cost, can_save, from, to)) = best_road {
+                            cands.push(Cand {
+                                roi,
+                                cost,
+                                can_save,
+                                kind: AiInvestment::Road { from, to, tier },
+                            });
+                        }
+                    }
+                }
+            }
+
+            // E. Granaries: urban levy recovery + exports + size growth; higher urgency when manpower strained.
+            {
+                let strain = (1.0 - health).clamp(0.0, 1.0);
+                let mut best_grn: Option<(u32, f32)> = None;
+                for c in self.cities.iter().filter(|c| {
+                    c.owner == pid
+                        && c.siege <= 0.0
+                        && !c.has_building(CityBuilding::Granary)
+                        && c.size + 1e-4 >= CityBuilding::Granary.min_city_size()
+                }) {
+                    let scale = c.civic_scale();
+                    let val = (0.14 + 0.34 * strain) * scale - CityBuilding::Granary.upkeep();
+                    if val > 0.08 && best_grn.map_or(true, |b| val > b.1) {
+                        best_grn = Some((c.id, val));
+                    }
+                }
+                if let Some((cid, val)) = best_grn {
+                    let cost = CityBuilding::Granary.cost();
+                    cands.push(Cand {
+                        roi: val / cost,
+                        cost,
+                        can_save: strain > 0.35,
+                        kind: AiInvestment::CityUpgrade(cid, CityBuilding::Granary),
+                    });
+                }
+            }
+
+            // F. Frontline fortifications & military infrastructure (never spam forts in deep-rear villages).
+            if base_net >= 0.15 || treasury > 160.0 {
+                let war_mult = if under_threat {
+                    1.65
+                } else if at_war {
+                    1.35
+                } else {
+                    0.80
+                };
+                let mut best_fort: Option<(u32, CityBuilding, f32)> = None;
+                let mut best_depot: Option<(u32, f32)> = None;
+                for c in self.cities.iter().filter(|c| c.owner == pid && c.siege <= 0.0) {
+                    let near_rival = rival_sites
+                        .iter()
+                        .map(|&(rl, ro)| great_circle_km(c.lat, c.lon, rl, ro))
+                        .fold(f32::INFINITY, f32::min);
+                    let exposed = near_rival < 600.0 || (c.is_capital && (at_war || under_threat || treasury > 190.0));
+                    if !exposed {
+                        continue;
+                    }
+                    let border_urg = if near_rival < 350.0 {
+                        1.0
+                    } else if near_rival < 600.0 {
+                        0.6
+                    } else {
+                        0.35
+                    };
+                    if !c.has_building(CityBuilding::Fortress) {
+                        let val = (0.24 + 0.20 * border_urg) * war_mult - CityBuilding::Fortress.upkeep();
+                        let roi = val / CityBuilding::Fortress.cost();
+                        if val > 0.08 && best_fort.map_or(true, |b| roi > b.2) {
+                            best_fort = Some((c.id, CityBuilding::Fortress, roi));
+                        }
+                    } else if has_artillery && !c.has_building(CityBuilding::Bastion) {
+                        let val = (0.34 + 0.24 * border_urg) * war_mult - CityBuilding::Bastion.upkeep();
+                        let roi = val / CityBuilding::Bastion.cost();
+                        if val > 0.08 && best_fort.map_or(true, |b| roi > b.2) {
+                            best_fort = Some((c.id, CityBuilding::Bastion, roi));
+                        }
+                    }
+                    if (at_war || health < 0.78) && !c.has_building(CityBuilding::Depot) {
+                        let strain = (1.0 - health).clamp(0.0, 1.0);
+                        let val = (0.14 + 0.18 * strain + 0.08 * border_urg) * war_mult
+                            - CityBuilding::Depot.upkeep();
+                        let roi = val / CityBuilding::Depot.cost();
+                        if val > 0.08 && best_depot.map_or(true, |b| roi > b.1) {
+                            best_depot = Some((c.id, roi));
+                        }
+                    }
+                }
+                if let Some((cid, b, roi)) = best_fort {
+                    cands.push(Cand {
+                        roi,
+                        cost: b.cost(),
+                        can_save: under_threat || at_war,
+                        kind: AiInvestment::CityUpgrade(cid, b),
+                    });
+                }
+                if let Some((cid, roi)) = best_depot {
+                    cands.push(Cand {
+                        roi,
+                        cost: CityBuilding::Depot.cost(),
+                        can_save: false,
+                        kind: AiInvestment::CityUpgrade(cid, CityBuilding::Depot),
+                    });
+                }
+
+                // Naval Drydock (cap 1-2 in top ports) and Coastal Battery (high-trade or exposed ports).
+                let drydocks = self
+                    .ports
+                    .iter()
+                    .filter(|pt| pt.owner == pid && pt.has_building(PortBuilding::Drydock))
+                    .count();
+                let drydock_cap = if my_port_count >= 4 { 2 } else { 1 };
+                if drydocks < drydock_cap {
+                    if let Some((port_id, w)) = self
+                        .ports
+                        .iter()
+                        .filter(|pt| pt.owner == pid && pt.siege <= 0.0 && !pt.has_building(PortBuilding::Drydock))
+                        .map(|pt| (pt.id, pt.export_wealth + pt.own_trade))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                    {
+                        if w > 0.25 || my_port_count == 1 {
+                            let val = (0.18 + 0.10 * w.min(1.5)) * if at_war { 1.25 } else { 0.90 }
+                                - PortBuilding::Drydock.upkeep();
+                            if val > 0.08 {
+                                cands.push(Cand {
+                                    roi: val / PortBuilding::Drydock.cost(),
+                                    cost: PortBuilding::Drydock.cost(),
+                                    can_save: false,
+                                    kind: AiInvestment::PortUpgrade(port_id, PortBuilding::Drydock),
+                                });
+                            }
+                        }
+                    }
+                }
+                let mut best_hfort: Option<(u32, f32)> = None;
+                for pt in self
+                    .ports
+                    .iter()
+                    .filter(|pt| pt.owner == pid && pt.siege <= 0.0 && !pt.has_building(PortBuilding::HarbourFort))
+                {
+                    let trade_v = pt.own_trade + pt.transit_cargo;
+                    let near_rival = rival_sites
+                        .iter()
+                        .map(|&(rl, ro)| great_circle_km(pt.land_lat, pt.land_lon, rl, ro))
+                        .fold(f32::INFINITY, f32::min);
+                    if trade_v < 0.25 && pt.blockade < 0.05 && near_rival > 600.0 {
+                        continue;
+                    }
+                    let val = (0.14 + 0.22 * trade_v.min(1.2) + 0.25 * pt.blockade) * war_mult
+                        - PortBuilding::HarbourFort.upkeep();
+                    let roi = val / PortBuilding::HarbourFort.cost();
+                    if val > 0.08 && best_hfort.map_or(true, |b| roi > b.1) {
+                        best_hfort = Some((pt.id, roi));
+                    }
+                }
+                if let Some((port_id, roi)) = best_hfort {
+                    cands.push(Cand {
+                        roi,
+                        cost: PortBuilding::HarbourFort.cost(),
+                        can_save: false,
+                        kind: AiInvestment::PortUpgrade(port_id, PortBuilding::HarbourFort),
+                    });
+                }
+            }
+
+            // G. Territorial expansion (new Cities & Ports) competing cleanly on ROI.
+            if allow_expand && !under_threat && !expanded_this_turn {
+                if treasury >= CITY_COST && my_city_count < 28 {
+                    if let Some((la, lo, daily_val)) = self.ai_city_site(world, snap, pid, my_cities) {
+                        if daily_val > 0.08 {
+                            cands.push(Cand {
+                                roi: daily_val / CITY_COST,
+                                cost: CITY_COST,
+                                can_save: false,
+                                kind: AiInvestment::FoundCity(la, lo),
+                            });
+                        }
+                    }
+                }
+                if treasury >= PORT_COST && my_port_count < 10 {
+                    if let Some((la, lo, daily_val)) = self.ai_port_site(world, snap, pid, my_cities) {
+                        if daily_val > 0.08 {
+                            cands.push(Cand {
+                                roi: daily_val / PORT_COST,
+                                cost: PORT_COST,
+                                can_save: false,
+                                kind: AiInvestment::BuildPort(la, lo),
+                            });
+                        }
+                    }
+                }
+            }
+
+            cands.retain(|c| c.roi >= 0.0018);
+            cands.sort_by(|a, b| b.roi.total_cmp(&a.roi));
+
+            if cands.is_empty() {
+                break;
+            }
+
+            // Decide whether to buy the best candidate now, hold cash for a high-ROI target,
+            // or fall through to the best immediately affordable option.
+            let mut acted = false;
+            for (idx, cand) in cands.iter().enumerate() {
+                let need = cand.cost + cash_buffer;
+                if self.polities[pid].treasury >= need {
+                    let ok = match cand.kind {
+                        AiInvestment::CityUpgrade(cid, b) => self.build_city_upgrade(pid, cid, b).is_ok(),
+                        AiInvestment::PortUpgrade(port_id, b) => self.build_port_upgrade(pid, port_id, b).is_ok(),
+                        AiInvestment::Road { from, to, tier } => self.build_road(world, pid, from, to, tier).is_ok(),
+                        AiInvestment::FoundCity(la, lo) => {
+                            let ok = self.found_city(world, snap, pid, la, lo).is_ok();
+                            if ok {
+                                expanded_this_turn = true;
+                            }
+                            ok
+                        }
+                        AiInvestment::BuildPort(la, lo) => {
+                            let ok = self.build_port(world, snap, pid, la, lo).is_ok();
+                            if ok {
+                                expanded_this_turn = true;
+                            }
+                            ok
+                        }
+                    };
+                    if ok {
+                        acted = true;
+                        break;
+                    }
+                    // Execution failed (e.g. road A* detour exceeded max_length): try next candidate.
+                    continue;
+                }
+                // Not enough cash yet: hold cash if this top candidate has strong ROI and is
+                // reachable within ~120 days at current pre-funding net income.
+                if idx == 0
+                    && cand.can_save
+                    && cand.roi >= 0.0040
+                    && cand.cost <= 230.0
+                    && base_net > 0.15
+                    && (need - self.polities[pid].treasury) / base_net <= 120.0
+                {
+                    holding_cash = true;
                     break;
                 }
             }
-        }
 
-        // 3. City-to-city Roads / Railways when fiscally able & unlocked.
-        let eff = self.polity_effects(pid);
-        if let Some(tier) = eff.max_road_tier {
-            if (self.polities[pid].treasury > 110.0 && self.polities[pid].net_income > 0.25)
-                || self.polities[pid].treasury > 155.0
-            {
-                let owned_roads = self.roads.iter().filter(|r| r.owner == pid && r.tier >= tier).count();
-                if owned_roads < my_city_ids.len().max(2) + 2 {
-                    let mut best_pick: Option<(f32, SiteRef, SiteRef)> = None;
-                    for &(cid, _, _) in my_city_ids.iter().take(6) {
-                        let from = SiteRef::City(cid);
-                        let cands = self.road_candidates_from(world, pid, from, tier);
-                        for (to, _, cost, km, _, est_trade) in cands {
-                            if cost > self.polities[pid].treasury * 0.85 {
-                                continue;
-                            }
-                            let domestic_pref = self
-                                .site_info(to)
-                                .map_or(0.6, |(o2, _, _, _)| if o2 == pid { 1.35 } else if self.is_friendly(pid, o2) { 1.15 } else { 0.85 });
-                            let score = ((est_trade + 0.08) / cost.max(20.0)) * domestic_pref + 15.0 / km.max(100.0);
-                            if best_pick.as_ref().map_or(true, |b| score > b.0) {
-                                best_pick = Some((score, from, to));
-                            }
-                        }
-                    }
-                    if let Some((_, from, to)) = best_pick {
-                        let _ = self.build_road(world, pid, from, to, tier);
-                    }
-                }
+            if !acted || holding_cash {
+                break;
             }
         }
+
+        holding_cash
     }
 
     fn ai_act(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
@@ -9912,7 +10444,8 @@ impl Campaign {
         }
         threats.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-        // ---- 0. Housekeeping: consolidate battered/undersized corps, shed units when broke ----
+        // ---- 0. Housekeeping: research patronage, consolidate remnants, shed units when broke ----
+        self.ai_manage_research(pid, !threats.is_empty());
         for _ in 0..2 {
             if !self.ai_merge_remnants(pid) {
                 break;
@@ -9922,6 +10455,8 @@ impl Campaign {
         let my_total_men: f32 = self.armies.iter().filter(|a| a.owner == pid).map(|a| a.men_k).sum();
         let my_fleets = self.fleets.iter().filter(|f| f.owner == pid).count();
         let my_ports: Vec<(f32, f32)> = my_ports_full.iter().map(|&(_, la, lo, _)| (la, lo)).collect();
+        let at_war = !self.enemies_of(pid).is_empty();
+        let under_threat = !threats.is_empty();
         let treasury = self.polities[pid].treasury;
         let net = self.polities[pid].net_income;
         let reserve = if threats.is_empty() { 25.0 } else { 5.0 };
@@ -9947,20 +10482,51 @@ impl Campaign {
             .sum();
 
         let roll = self.rand();
-        let existential = !threats.is_empty() && my_armies == 0;
+        let existential = under_threat && my_armies == 0;
         let war_emergency = under_siege
             || (invader_men > my_total_men * 0.95 && invader_men >= 12.0 && treasury > ARMY_COST + 65.0 && net >= -0.45);
-        let army_headroom = net >= AI_ARMY_MIN_NET;
-        let want_army = treasury > ARMY_COST + reserve
-            && (army_headroom || existential || war_emergency)
-            && (war_emergency || !threats.is_empty() || roll < 0.55);
         let lane_trouble = self.lanes.iter().any(|l| l.owner == pid && l.throughput < 0.75);
-        let trade = self.polities[pid].trade_income;
-        let escort = (my_fleets == 0 && trade > 0.4) || (lane_trouble && my_fleets < my_ports.len().max(1));
+        let sea_trade = (self.polities[pid].trade_income - self.polities[pid].overland_trade_income).max(0.0);
+        let escort = !my_ports.is_empty()
+            && ((my_fleets == 0 && sea_trade > 0.4) || (lane_trouble && my_fleets < my_ports.len().max(1)));
+
+        // When not actively under homeland threat (and holding an adequate field garrison),
+        // let the unified economic/tall investment planner run FIRST so prolonged wars and
+        // peacetime unit spam do not starve Universities, Markets, Custom Houses, and Roads/Rails.
+        let mut holding_for_econ = false;
+        let min_garrison = if at_war { 2.min(my_cities.len().max(1)) } else { 1 };
+        let econ_first = !under_threat && !existential && !war_emergency && my_armies >= min_garrison && !escort;
+        if econ_first {
+            holding_for_econ = self.ai_invest_development(world, snap, pid, false, at_war, &my_cities, !at_war || treasury > CITY_COST + 95.0);
+        }
+
+        let treasury = self.polities[pid].treasury;
+        let net = self.polities[pid].net_income;
+        let health = self.polities[pid].manpower_health();
+        let peace_army_cap = (1 + (my_cities.len() + 1) / 2).clamp(2, 6) + usize::from(treasury > 340.0);
+        let war_army_cap = (my_cities.len() + 2).clamp(3, 10);
+        let peace_fleet_cap = (1 + my_ports.len() / 2).clamp(1, 4);
+        let war_fleet_cap = (my_ports.len() + 2).clamp(2, 8);
+        let allow_more_armies = existential
+            || war_emergency
+            || (under_threat && my_armies < war_army_cap && (my_armies < 2 || health >= 0.22))
+            || (at_war && !holding_for_econ && my_armies < war_army_cap && (my_armies < 2 || health >= 0.24))
+            || (!at_war && !holding_for_econ && my_armies < peace_army_cap);
+        let army_headroom = net >= AI_ARMY_MIN_NET;
+        let want_army = allow_more_armies
+            && treasury > ARMY_COST + reserve
+            && (army_headroom || existential || war_emergency)
+            && (war_emergency || under_threat || at_war || roll < 0.55);
         let fleet_funds = treasury > FLEET_COST + 0.4 * reserve;
-        let want_fleet = !my_ports.is_empty() && (net >= AI_FLEET_MIN_NET || (escort && net >= AI_ESCORT_MIN_NET)) && roll < 0.70;
+        let allow_more_fleets = (escort && my_fleets < war_fleet_cap)
+            || (at_war && !holding_for_econ && my_fleets < war_fleet_cap)
+            || (!at_war && !holding_for_econ && my_fleets < peace_fleet_cap);
+        let want_fleet = !my_ports.is_empty()
+            && allow_more_fleets
+            && (net >= AI_FLEET_MIN_NET || (escort && net >= AI_ESCORT_MIN_NET))
+            && roll < 0.70;
         let mut built = false;
-        let fleet_first = escort && want_fleet && !existential && !war_emergency && (my_armies > 0 || threats.is_empty());
+        let fleet_first = escort && want_fleet && !existential && !war_emergency && (my_armies > 0 || !under_threat);
         if fleet_first && fleet_funds {
             if let Some((la, lo)) = self.ai_launch_port(snap, pid) {
                 built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
@@ -9993,22 +10559,12 @@ impl Campaign {
                 built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
             }
         }
-        // Rich empires keep expanding cities & ports even on turns they also raised troops.
-        let t_now = self.polities[pid].treasury;
-        let can_expand = (!built && (!fleet_first || fleet_funds)) || t_now > CITY_COST + 110.0;
-        if can_expand {
-            if t_now > CITY_COST + reserve && my_cities.len() < 28 && roll < 0.85 {
-                if let Some((la, lo)) = self.ai_city_site(world, snap, pid, &my_cities) {
-                    let _ = self.found_city(world, snap, pid, la, lo);
-                }
-            } else if t_now > PORT_COST + reserve && my_ports.len() < 10 {
-                if let Some((la, lo)) = self.ai_port_site(world, snap, pid, &my_cities) {
-                    let _ = self.build_port(world, snap, pid, la, lo);
-                }
-            }
+        // Threatened / escort / rebuilding turns run the unified economic & expansion planner after mobilization.
+        if !econ_first {
+            let allow_expand = (!built && (!fleet_first || fleet_funds))
+                || self.polities[pid].treasury > CITY_COST + 110.0;
+            let _ = self.ai_invest_development(world, snap, pid, under_threat, at_war, &my_cities, allow_expand);
         }
-        // ---- 1b. Tall Investments: Research Patronage, City/Port Upgrades & Roads/Rails ----
-        self.ai_invest_development(world, pid, !threats.is_empty());
 
         // ---- 2. Coordinated Theater Army Orders (multi-order per turn!) ----
         let mut assigned: Vec<u32> = Vec::new();
@@ -11053,23 +11609,29 @@ impl Campaign {
         }
     }
 
-    fn ai_city_site(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, mine: &[(u32, f32, f32)]) -> Option<(f32, f32)> {
+    fn ai_city_site(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        pid: usize,
+        mine: &[(u32, f32, f32)],
+    ) -> Option<(f32, f32, f32)> {
         if mine.is_empty() {
             return None;
         }
-        let mut best: Option<(f32, f32, f32)> = None;
-        for _ in 0..28 {
+        let mut best: Option<(f32, f32, f32, f32)> = None;
+        for _ in 0..24 {
             let k = (self.rand() * mine.len() as f32) as usize % mine.len();
             let (_, cl, co) = mine[k];
             let b = self.rand() * std::f32::consts::TAU;
-            let d = 220.0 + 400.0 * self.rand();
+            let d = 220.0 + 420.0 * self.rand();
             let (la, lo) = destination(cl, co, b, d);
             if !world.is_land(la, lo, self.era) {
                 continue;
             }
             let field = snap.sample_land(la, lo);
             let f = field[pid.min(MAX_POLITIES - 1)];
-            if !(0.18..=0.55).contains(&f) {
+            if f < FOUND_CITY_MIN_INFLUENCE {
                 continue;
             }
             let rival = field.iter().enumerate().filter(|(i, _)| *i != pid).map(|(_, v)| *v).fold(0.0, f32::max);
@@ -11082,45 +11644,82 @@ impl Campaign {
             }
             let outlook = self.found_city_outlook(snap, pid, la, lo);
             // Skip heavily overshadowed basins where a new settlement would stay a tiny village.
-            if outlook.target_size < 1.05 || outlook.local_share < 0.35 {
+            if outlook.target_size < 1.05 || outlook.local_share < 0.38 {
                 continue;
             }
             let river = (world.river_rank_at(la, lo) as f32 / 255.0).min(1.0);
-            let score = outlook.target_size * (0.5 + 0.5 * outlook.local_share) + 0.35 * river + 0.15 * self.rand();
-            if best.map_or(true, |b| score > b.2) {
-                best = Some((la, lo, score));
+            let frontier = if f < 0.45 { 1.25 } else { 0.90 };
+            let daily_val = (0.20 * outlook.basin_wealth.min(2.4) * (0.45 + 0.55 * outlook.local_share) * frontier
+                + 0.04 * river
+                - (CITY_BASE_UPKEEP + 0.02))
+                .max(0.0);
+            let score = daily_val + 0.04 * self.rand();
+            if best.map_or(true, |b| score > b.3) {
+                best = Some((la, lo, daily_val, score));
             }
         }
-        best.map(|b| (b.0, b.1))
+        best.map(|b| (b.0, b.1, b.2))
     }
 
-    fn ai_port_site(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, mine: &[(u32, f32, f32)]) -> Option<(f32, f32)> {
+    fn ai_port_site(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        pid: usize,
+        mine: &[(u32, f32, f32)],
+    ) -> Option<(f32, f32, f32)> {
         if mine.is_empty() {
             return None;
         }
-        let mut best: Option<(f32, f32, f32)> = None;
+        let my_port_count = self.ports.iter().filter(|p| p.owner == pid).count();
+        let mut best: Option<(f32, f32, f32, f32)> = None;
         for _ in 0..28 {
             let k = (self.rand() * mine.len() as f32) as usize % mine.len();
             let (_, cl, co) = mine[k];
             let b = self.rand() * std::f32::consts::TAU;
-            let d = 350.0 * self.rand();
+            let d = 380.0 * self.rand();
             let (la, lo) = destination(cl, co, b, d);
             let Some((wl, wo)) = world.nearest_water_near(la, lo, self.era, 3) else { continue };
             let Some((sl, so)) = world.nearest_land_near(wl, wo, self.era, 1) else { continue };
             if self.can_build_port(world, snap, pid, sl, so).is_err() {
                 continue;
             }
-            // Prefer coasts far from our existing ports (a new basin); skip redundant sister coves.
+            // Prefer coasts far from existing friendly ports (a new hinterland basin).
             let spread = self.nearest_friendly_port_km(pid, wl, wo).min(2500.0);
-            if spread < 140.0 {
+            if spread < 180.0 {
                 continue;
             }
-            let score = spread / 1000.0 + 0.2 * self.rand();
-            if best.map_or(true, |b| score > b.2) {
-                best = Some((sl, so, score));
+            let ar = world.arability_at(sl, so);
+            let nearby_city_w: f32 = self
+                .cities
+                .iter()
+                .filter(|c| c.owner == pid)
+                .filter_map(|c| {
+                    let d_km = great_circle_km(sl, so, c.lat, c.lon);
+                    (d_km < PORT_HINTERLAND_KM).then(|| {
+                        let prox = 1.0 / (1.0 + (d_km / HINTERLAND_FALLOFF_KM).powi(2));
+                        let bw = if c.basin_wealth > 0.0 {
+                            c.basin_wealth
+                        } else {
+                            c.estimate_initial_basin()
+                        };
+                        bw * prox * 0.45
+                    })
+                })
+                .sum();
+            let est_w = (0.55 * ar + nearby_city_w).min(2.2);
+            if est_w < 0.22 && my_port_count > 0 {
+                continue;
+            }
+            let spread_fac = ((spread - 120.0) / 360.0).clamp(0.35, 1.15);
+            let first_bonus = if my_port_count == 0 { 0.28 } else { 0.0 };
+            let daily_val = (0.30 * est_w * spread_fac + first_bonus - 0.05).max(0.0);
+            let score = daily_val + 0.04 * self.rand();
+            if best.map_or(true, |b| score > b.3) {
+                best = Some((sl, so, daily_val, score));
             }
         }
-        best.map(|b| (b.0, b.1))
+        best.map(|b| (b.0, b.1, b.2))
     }
 }
 
@@ -14405,5 +15004,127 @@ mod tests {
             (big_loss / tiny_loss - 9.0).abs() < 0.25,
             "Proportional targeting must prevent a small remnant from soaking fire (big_loss={big_loss:.3}, tiny_loss={tiny_loss:.3})"
         );
+    }
+
+    #[test]
+    fn ai_invests_in_universities_markets_custom_houses_and_roads() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Napoleonic, "Europe & Med");
+        let ott = c.polities.iter().position(|p| p.name == "Ottomans").unwrap();
+        c.polities[ott].is_player = false;
+        c.rebuild_lanes(w);
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+
+        // Give the Ottomans healthy ongoing surplus so the unified planner builds out
+        // their core tall economic stack (University, Grand Market, Custom House, Roads).
+        for k in 0..16 {
+            c.rng ^= 0x9E37_79B9 * (k + 1);
+            c.polities[ott].treasury = 220.0;
+            c.polities[ott].net_income = 2.6;
+            c.ai_act(w, &snap, ott);
+        }
+
+        let unis = c.cities.iter().filter(|x| x.owner == ott && x.has_building(CityBuilding::University)).count();
+        let mkts = c.cities.iter().filter(|x| x.owner == ott && x.has_building(CityBuilding::Market)).count();
+        let exgs = c.ports.iter().filter(|x| x.owner == ott && x.has_building(PortBuilding::CustomHouse)).count();
+        let roads = c.roads.iter().filter(|r| r.owner == ott).count();
+
+        assert!(unis >= 1, "AI should build at least one University (got {unis})");
+        assert!(mkts >= 1, "AI should build at least one Grand Market (got {mkts})");
+        assert!(exgs >= 1, "AI should build a Custom House in its rich harbour (got {exgs})");
+        assert!(roads >= 1, "AI should lay profitable overland roads (got {roads})");
+    }
+
+    #[test]
+    fn ai_steers_research_by_context_and_scales_patronage() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Ancient, "Europe & Med");
+        let brit = c.polities.iter().position(|p| p.name == "Britain").unwrap();
+        let rus = c.polities.iter().position(|p| p.name == "Russia").unwrap();
+        let fra = c.polities.iter().position(|p| p.name == "France").unwrap();
+        c.polities[fra].is_player = false;
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+
+        // Peaceful maritime Britain rushes Cartography; continental Russia picks ImperialRoads.
+        c.polities[brit].tech.progress_rp = 0.0;
+        c.polities[rus].tech.progress_rp = 0.0;
+        c.ai_manage_research(brit, false);
+        c.ai_manage_research(rus, false);
+        assert_eq!(
+            c.polities[brit].tech.active,
+            Some(TechId::Cartography),
+            "Maritime Britain at peace should prioritize Cartography"
+        );
+        assert_eq!(
+            c.polities[rus].tech.active,
+            Some(TechId::ImperialRoads),
+            "Continental Russia at peace should prioritize ImperialRoads"
+        );
+
+        // France at war pivots to Artillery when progress is fresh.
+        c.set_relation_state(fra, rus, DipState::War, 0.0);
+        c.polities[fra].tech.progress_rp = 5.0;
+        c.ai_manage_research(fra, false);
+        assert_eq!(
+            c.polities[fra].tech.active,
+            Some(TechId::Artillery),
+            "Warring realm should pivot to Artillery"
+        );
+
+        // Patronage scales smoothly on pre-funding net income (including Crash when rich)
+        // and does not oscillate once Modest is active.
+        let paris_id = c.cities.iter().find(|x| x.owner == fra && x.is_capital).unwrap().id;
+        c.polities[fra].treasury = 500.0;
+        c.build_city_upgrade(fra, paris_id, CityBuilding::University).unwrap();
+
+        c.polities[fra].treasury = 150.0;
+        c.polities[fra].net_income = 2.0;
+        c.polities[fra].tech.funding = ResearchFunding::None;
+        c.ai_manage_research(fra, false);
+        assert_eq!(c.polities[fra].tech.funding, ResearchFunding::Modest);
+        // Calling again with post-funding net (0.5) must hold Modest, not flap back to None.
+        c.ai_manage_research(fra, false);
+        assert_eq!(
+            c.polities[fra].tech.funding,
+            ResearchFunding::Modest,
+            "Patronage must evaluate pre-funding net so it does not flap off"
+        );
+
+        c.polities[fra].treasury = 450.0;
+        c.polities[fra].net_income = 7.5;
+        c.ai_manage_research(fra, false);
+        assert_eq!(
+            c.polities[fra].tech.funding,
+            ResearchFunding::Crash,
+            "Rich realms should engage Crash research patronage"
+        );
+    }
+
+    #[test]
+    fn ai_holds_cash_for_university_instead_of_sniping_peacetime_army() {
+        let w = world();
+        let mut c = Campaign::new(w, Era::Ancient, "Europe & Med");
+        let aus = c.polities.iter().position(|p| p.name == "Austria").unwrap();
+        let snap = fake_snapshot(&c);
+        c.on_snapshot(&snap);
+
+        let before_armies = c.polities[aus].armies_raised();
+        // Treasury (82g) is above ARMY_COST + reserve (75g) but below University + buffer (98g).
+        c.polities[aus].treasury = 82.0;
+        c.polities[aus].net_income = AI_ARMY_MIN_NET + 0.5;
+        c.ai_act(w, &snap, aus);
+        assert_eq!(
+            c.polities[aus].armies_raised(),
+            before_armies,
+            "Peacetime AI should hold cash for its first University instead of raising an extra army"
+        );
+
+        // Once treasury clears University + buffer, AI builds the University immediately.
+        c.polities[aus].treasury = 105.0;
+        c.ai_act(w, &snap, aus);
+        let unis = c.cities.iter().filter(|x| x.owner == aus && x.has_building(CityBuilding::University)).count();
+        assert_eq!(unis, 1, "AI should spend saved cash on its first University");
     }
 }

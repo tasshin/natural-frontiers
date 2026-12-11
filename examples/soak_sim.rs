@@ -22,6 +22,7 @@ use natural_frontiers::continuum::{
     latlon_to_uv, uv_to_latlon, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL,
 };
 use natural_frontiers::gpu_sim::{FieldSnapshot, FIELD_MAX, SNAP_H, SNAP_W};
+use natural_frontiers::tech::{CityBuilding, PortBuilding, RoadTier};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -564,17 +565,69 @@ fn main() {
     }
     println!();
     println!(
-        "{:<16} {:>8} {:>8} {:>8} {:>8}   (final economy, gold/day)",
-        "polity", "harvest", "trade", "upkeep", "net"
+        "{:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}   (final economy, gold/day)",
+        "polity", "harvest", "sea_tr", "ovl_tr", "mkt_tx", "upkeep", "net"
     );
-    for p in &c.polities {
+    for (pid, p) in c.polities.iter().enumerate() {
+        let sea_tr = (p.trade_income - p.overland_trade_income).max(0.0);
+        let mkt_tx: f32 = c
+            .cities
+            .iter()
+            .filter(|x| x.owner == pid)
+            .map(|x| x.market_tax())
+            .sum();
         println!(
-            "{:<16} {:>8.2} {:>8.2} {:>8.2} {:>+8.2}",
+            "{:<16} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>+7.2}",
             p.name.chars().take(16).collect::<String>(),
             p.harvest_income,
-            p.trade_income,
+            sea_tr,
+            p.overland_trade_income,
+            mkt_tx,
             p.upkeep,
             p.net_income
+        );
+    }
+    println!();
+    println!(
+        "{:<16} {:<10} {:>5} {:>5} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>7}   (development & tech)",
+        "polity", "era", "techs", "rp/d", "fund", "uni", "mkt", "grn", "frt", "exg", "rd/rl"
+    );
+    for (pid, p) in c.polities.iter().enumerate() {
+        let (base_rp, uni_rp, pat_rp) = c.polity_research_rate(pid);
+        let cnt_c = |b: CityBuilding| {
+            c.cities
+                .iter()
+                .filter(|x| x.owner == pid && x.has_building(b))
+                .count()
+        };
+        let exg = c
+            .ports
+            .iter()
+            .filter(|x| x.owner == pid && x.has_building(PortBuilding::CustomHouse))
+            .count();
+        let rds = c
+            .roads
+            .iter()
+            .filter(|r| r.owner == pid && r.tier == RoadTier::Road)
+            .count();
+        let rls = c
+            .roads
+            .iter()
+            .filter(|r| r.owner == pid && r.tier == RoadTier::Rail)
+            .count();
+        println!(
+            "{:<16} {:<10} {:>5} {:>5.2} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>7}",
+            p.name.chars().take(16).collect::<String>(),
+            format!("{:?}", p.tech.derived_era()),
+            p.tech.unlocked.len(),
+            base_rp + uni_rp + pat_rp,
+            p.tech.funding.label(),
+            cnt_c(CityBuilding::University),
+            cnt_c(CityBuilding::Market),
+            cnt_c(CityBuilding::Granary),
+            cnt_c(CityBuilding::Fortress),
+            exg,
+            format!("{rds}/{rls}")
         );
     }
     println!();

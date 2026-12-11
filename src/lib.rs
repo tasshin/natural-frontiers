@@ -8,6 +8,7 @@
 //! * [`pathfind`]: continuous land / sea / amphibious A* routing on the raster.
 //! * [`campaign`]: cities, ports, shipping lanes, armies, fleets, economy and AI.
 //! * [`music`]: the adaptive orchestral score (mood director + crossfading playback).
+//! * [`settings`]: persistent user settings (font sizes, UI scale, audio, map/HUD defaults).
 //! * [`telemetry`]: session logs (`runs/`), save / load (`saves/`) and bug-report bundles.
 
 pub mod campaign;
@@ -16,6 +17,7 @@ pub mod continuum_globe;
 pub mod gpu_sim;
 pub mod music;
 pub mod pathfind;
+pub mod settings;
 pub mod summary;
 pub mod tech;
 pub mod telemetry;

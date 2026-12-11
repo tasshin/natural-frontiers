@@ -210,7 +210,11 @@ pub fn list_saves_in(saves_dir: &Path, session_dir: &Path) -> Vec<PathBuf> {
     if let Ok(rd) = fs::read_dir(saves_dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().is_some_and(|x| x == "json") {
+            let is_prefs = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::settings::is_prefs_filename);
+            if !is_prefs && p.extension().is_some_and(|x| x == "json") {
                 found.push((mtime(&p), p));
             }
         }
@@ -901,9 +905,11 @@ mod tests {
         assert!(rep_snap.is_some());
         assert_eq!(rep.campaign.armies.len(), state.campaign.armies.len());
 
-        // A save plus the report show up in the Load menu, labeled.
+        // A save plus the report show up in the Load menu, labeled; prefs JSON stays hidden.
         let saves = tmp.0.join("saves");
         save_game(&saves.join("a_d0001.json"), &state, None).unwrap();
+        crate::settings::Settings::default().save_to_dir(&saves).unwrap();
+        fs::write(saves.join(crate::settings::LEGACY_AUDIO_PREFS), "{}\n").unwrap();
         let listed = list_saves_in(&saves, &latest);
         assert_eq!(listed.len(), 2, "{listed:?}");
         assert!(listed.iter().any(|p| save_label(p) == "[Report] day_0123_01"));

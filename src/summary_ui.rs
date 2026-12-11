@@ -263,6 +263,7 @@ pub fn show_campaign_summary(
     campaign: &Campaign,
     theater: &str,
     state: &mut SummaryUiState,
+    font_scale: f32,
 ) -> Option<SummaryAction> {
     if !state.open {
         return None;
@@ -281,8 +282,10 @@ pub fn show_campaign_summary(
                 .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(5, 8, 14, 152));
         });
 
-    let modal_w = (screen.width() - 64.0).clamp(760.0, 1040.0);
-    let modal_h = (screen.height() - 88.0).clamp(500.0, 700.0);
+    let max_modal_w = (screen.width() - 32.0).max(320.0);
+    let max_modal_h = (screen.height() - 44.0).max(320.0);
+    let modal_w = (screen.width() - 64.0).clamp(760.0_f32.min(max_modal_w), 1040.0_f32.min(max_modal_w));
+    let modal_h = (screen.height() - 88.0).clamp(500.0_f32.min(max_modal_h), 700.0_f32.min(max_modal_h));
 
     let scores: Vec<PolityScore> = (0..campaign.polities.len())
         .map(|i| compute_polity_score(campaign, i))
@@ -346,7 +349,7 @@ pub fn show_campaign_summary(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(outcome.headline())
-                                        .size(23.0)
+                                        .size(23.0 * font_scale)
                                         .strong()
                                         .color(headline_col),
                                 );
@@ -362,12 +365,12 @@ pub fn show_campaign_summary(
                                         "{theater}  •  {era_span}  •  {}",
                                         format_duration(campaign.sim_days)
                                     ))
-                                    .size(12.5)
+                                    .size(12.5 * font_scale)
                                     .color(BRASS),
                                 );
                             });
                             if let Some(msg) = &campaign.game_over {
-                                ui.label(RichText::new(msg).size(13.0).color(TEXT_BODY));
+                                ui.label(RichText::new(msg).size(13.0 * font_scale).color(TEXT_BODY));
                             }
                         });
 
@@ -393,7 +396,7 @@ pub fn show_campaign_summary(
                                         );
                                         ui.label(
                                             RichText::new(format!("{} pts", fmt_int(player_score.total)))
-                                                .size(18.0)
+                                                .size(18.0 * font_scale)
                                                 .strong()
                                                 .monospace()
                                                 .color(BRASS_BRIGHT),
@@ -433,7 +436,7 @@ pub fn show_campaign_summary(
                         .auto_shrink([false, false])
                         .show(ui, |ui| match state.tab {
                             SummaryTab::Overview => render_overview(ui, campaign, &ranked, &scores),
-                            SummaryTab::Timeline => render_timeline(ui, campaign, state, &ranked, modal_w - 8.0),
+                            SummaryTab::Timeline => render_timeline(ui, campaign, state, &ranked, modal_w - 8.0, font_scale),
                             SummaryTab::Military => render_military(ui, campaign, &ranked, &scores),
                             SummaryTab::Economy => render_economy(ui, campaign, &ranked, &scores),
                             SummaryTab::Technology => render_technology(ui, campaign, &ranked, &scores),
@@ -691,6 +694,7 @@ fn render_timeline(
     state: &mut SummaryUiState,
     ranked: &[usize],
     avail_w: f32,
+    font_scale: f32,
 ) {
     // Metric selector pills.
     ui.horizontal_wrapped(|ui| {
@@ -727,10 +731,10 @@ fn render_timeline(
             let (outer, resp) = ui.allocate_exact_size(egui::vec2(plot_w - 20.0, plot_h), egui::Sense::hover());
             let painter = ui.painter_at(outer);
 
-            let pad_l = 52.0;
+            let pad_l = (52.0 * font_scale.max(1.0)).min(84.0);
             let pad_r = 16.0;
-            let pad_t = 24.0; // room for milestone pips
-            let pad_b = 26.0; // room for day ticks
+            let pad_t = (24.0 * font_scale.max(1.0)).min(36.0); // room for milestone pips
+            let pad_b = (26.0 * font_scale.max(1.0)).min(38.0); // room for day ticks
             let chart = Rect::from_min_max(
                 Pos2::new(outer.left() + pad_l, outer.top() + pad_t),
                 Pos2::new(outer.right() - pad_r, outer.bottom() - pad_b),
@@ -816,7 +820,7 @@ fn render_timeline(
                         Pos2::new(chart.left() - 6.0, y),
                         Align2::RIGHT_CENTER,
                         format!("{pct}%"),
-                        FontId::monospace(10.0),
+                        FontId::monospace(10.0 * font_scale),
                         TEXT_DIM,
                     );
                 }
@@ -845,7 +849,7 @@ fn render_timeline(
                         Pos2::new(chart.left() - 6.0, y),
                         Align2::RIGHT_CENTER,
                         metric.fmt_axis(nice_max * frac),
-                        FontId::monospace(10.0),
+                        FontId::monospace(10.0 * font_scale),
                         TEXT_DIM,
                     );
                 }
@@ -919,18 +923,18 @@ fn render_timeline(
                     Pos2::new(x, chart.bottom() + 6.0),
                     align,
                     format!("Day {day:.0}"),
-                    FontId::monospace(10.0),
+                    FontId::monospace(10.0 * font_scale),
                     TEXT_DIM,
                 );
             }
 
             // ---- Milestone Rail along top of chart ----
-            let rail_y = outer.top() + 11.0;
+            let rail_y = outer.top() + pad_t * 0.46;
             painter.text(
                 Pos2::new(chart.left() - 6.0, rail_y),
                 Align2::RIGHT_CENTER,
                 "Events",
-                FontId::proportional(9.5),
+                FontId::proportional(9.5 * font_scale),
                 TEXT_DIM,
             );
             for m in &c.history.milestones {

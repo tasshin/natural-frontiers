@@ -22,6 +22,9 @@ use natural_frontiers::continuum::{
 use natural_frontiers::continuum_globe::{Camera, ContinuumGlobeRenderer, GlobePaintOptions, RibbonPath, RELIEF_LIFT};
 use natural_frontiers::gpu_sim::{FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
+use natural_frontiers::settings::{
+    Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
+};
 use natural_frontiers::tech::{CityBuilding, PortBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
 use serde_json::json;
@@ -359,6 +362,7 @@ struct HudState {
     camera_target: Option<(f32, f32)>,
     camera_dist_target: Option<f32>,
     menu_section: Option<MenuSection>,
+    settings_open: bool,
     cached_saves: Vec<PathBuf>,
     summary: summary_ui::SummaryUiState,
 }
@@ -379,6 +383,7 @@ impl Default for HudState {
             camera_target: None,
             camera_dist_target: None,
             menu_section: None,
+            settings_open: false,
             cached_saves: Vec::new(),
             summary: summary_ui::SummaryUiState::default(),
         }
@@ -447,6 +452,11 @@ struct App {
     auto_report: Option<(f32, bool)>,
     /// Adaptive orchestral score; `None` without assets / audio device or with `NF_MUSIC=0`.
     music: Option<MusicPlayer>,
+    /// Persistent user settings (`saves/settings.json`).
+    settings: Settings,
+    /// Last applied typography / UI scale so theme updates fire only when changed.
+    applied_ui_font_scale: f32,
+    applied_ui_scale: f32,
 }
 
 fn c32(c: [f32; 3], a: f32) -> Color32 {
@@ -601,14 +611,20 @@ fn paint_posture_icon(painter: &egui::Painter, center: Pos2, radius: f32, postur
 fn posture_toggle_button(ui: &mut egui::Ui, posture: UnitPosture, active: bool, tip: &str) -> egui::Response {
     let col = posture_color(posture);
     let label = posture.label();
-    let font = FontId::proportional(11.5);
+    let scale = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map_or(1.0, |f| (f.size / 12.5).clamp(0.8, 1.8));
+    let font = FontId::proportional(11.5 * scale);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, if active { Color32::WHITE } else { TEXT_BODY });
     let icon_d = 12.0;
     let pad_x = 6.0;
     let gap = 4.5;
-    let size = egui::vec2(pad_x * 2.0 + icon_d + gap + galley.size().x, 19.0);
+    let height = (galley.size().y + 6.0).max(19.0);
+    let size = egui::vec2(pad_x * 2.0 + icon_d + gap + galley.size().x, height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
@@ -649,7 +665,7 @@ fn posture_pip_ui(ui: &mut egui::Ui, posture: UnitPosture) {
     resp.on_hover_text(tip);
 }
 
-fn apply_strategy_theme(ctx: &egui::Context) {
+fn apply_strategy_theme(ctx: &egui::Context, settings: &Settings) {
     let mut style = (*ctx.style()).clone();
     let v = &mut style.visuals;
     v.dark_mode = true;
@@ -693,9 +709,19 @@ fn apply_strategy_theme(ctx: &egui::Context) {
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(166, 136, 74, 85);
     v.selection.stroke = Stroke::new(1.1, BRASS);
 
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    let ts = settings.text_styles();
+    style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(ts.small));
+    style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(ts.body));
+    style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(ts.button));
+    style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(ts.heading));
+    style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(ts.monospace));
+
+    let pad_scale = (1.0 + (settings.ui_font_scale - 1.0) * 0.4).clamp(0.9, 1.3);
+    style.spacing.item_spacing = egui::vec2(6.0 * pad_scale, 5.0 * pad_scale);
+    style.spacing.button_padding = egui::vec2(8.0 * pad_scale, 4.0 * pad_scale);
     ctx.set_style(style);
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.set_zoom_factor(settings.ui_scale);
 }
 
 fn card_frame(bg: Color32, border: Color32, margin: egui::Margin) -> egui::Frame {
@@ -741,7 +767,23 @@ impl App {
         camera.lon = init_cam.1.to_radians();
         camera.distance = init_cam.2;
         let campaign = Campaign::new_for_player(&world, era, &theater, 0);
-        apply_strategy_theme(&cc.egui_ctx);
+        let settings = Settings::load();
+        apply_strategy_theme(&cc.egui_ctx, &settings);
+        let mut hud = HudState::default();
+        hud.outliner_open = settings.show_outliner;
+        hud.ticker_open = settings.show_event_ticker;
+        let overlays = Overlays {
+            sea: settings.show_sea_overlay,
+            lanes: settings.show_shipping_lanes,
+            roads: settings.show_roads,
+            rivers: settings.show_rivers,
+            coasts: settings.show_coasts,
+            borders: settings.show_borders,
+            ref_cities: settings.show_place_names,
+        };
+        let music = start_music(settings.music_volume, settings.music_muted);
+        let applied_ui_font_scale = settings.ui_font_scale;
+        let applied_ui_scale = settings.ui_scale;
         Ok(Self {
             world,
             gpu: Arc::new(Mutex::new(Gpu { sim, globe })),
@@ -759,16 +801,8 @@ impl App {
             selection: Selection::None,
             box_select: None,
             last_click: None,
-            overlays: Overlays {
-                sea: true,
-                lanes: true,
-                roads: true,
-                rivers: true,
-                coasts: true,
-                borders: false,
-                ref_cities: false,
-            },
-            hud: HudState::default(),
+            overlays,
+            hud,
             hover: None,
             toast: None,
             start: Instant::now(),
@@ -798,7 +832,10 @@ impl App {
             since_probe: 0.0,
             gpu_ms: 0.0,
             auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
-            music: start_music(),
+            music,
+            settings,
+            applied_ui_font_scale,
+            applied_ui_scale,
         })
         .map(|mut app: Self| {
             let force_start_screen = std::env::var("NF_START_SCREEN").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -1240,13 +1277,60 @@ impl App {
         player.update(music::classify(&signals), dt, on_map && self.paused && !concluded);
     }
 
+    /// Re-apply egui typography and viewport scale whenever settings change.
+    fn sync_theme_if_needed(&mut self, ctx: &egui::Context) {
+        if (self.settings.ui_font_scale - self.applied_ui_font_scale).abs() > 1e-4
+            || (self.settings.ui_scale - self.applied_ui_scale).abs() > 1e-4
+        {
+            apply_strategy_theme(ctx, &self.settings);
+            self.applied_ui_font_scale = self.settings.ui_font_scale;
+            self.applied_ui_scale = self.settings.ui_scale;
+        }
+    }
+
+    fn persist_settings(&self) {
+        if let Err(e) = self.settings.save() {
+            eprintln!("settings: save failed ({e})");
+        }
+    }
+
+    fn sync_audio_from_settings(&self) {
+        if let Some(player) = self.music.as_ref() {
+            player.set_volume(self.settings.music_volume);
+            player.set_muted(self.settings.music_muted);
+        }
+    }
+
+    fn apply_all_settings(&mut self, ctx: &egui::Context) {
+        self.settings.sanitize();
+        self.sync_theme_if_needed(ctx);
+        self.sync_audio_from_settings();
+        let ribbons_changed = self.overlays.lanes != self.settings.show_shipping_lanes
+            || self.overlays.roads != self.settings.show_roads;
+        self.overlays.sea = self.settings.show_sea_overlay;
+        self.overlays.lanes = self.settings.show_shipping_lanes;
+        self.overlays.roads = self.settings.show_roads;
+        self.overlays.rivers = self.settings.show_rivers;
+        self.overlays.coasts = self.settings.show_coasts;
+        self.overlays.borders = self.settings.show_borders;
+        self.overlays.ref_cities = self.settings.show_place_names;
+        self.hud.outliner_open = self.settings.show_outliner;
+        self.hud.ticker_open = self.settings.show_event_ticker;
+        if ribbons_changed {
+            self.ribbons_dirty = true;
+        }
+        self.persist_settings();
+    }
+
     /// Top-bar music control: click for volume, mute and the current mood.
     fn music_menu(&mut self, ui: &mut egui::Ui) {
         let Some(player) = self.music.as_ref() else { return };
         let muted = player.muted();
         let icon = if muted || player.volume() <= 0.001 { "🔇" } else { "🔊" };
+        let mut updated: Option<(f32, bool)> = None;
+        let mut open_settings = false;
         ui.menu_button(RichText::new(icon).color(if muted { TEXT_DIM } else { TEXT_HEAD }), |ui| {
-            ui.set_min_width(190.0);
+            ui.set_min_width((190.0 * self.settings.ui_font_scale.max(1.0)).min(280.0));
             ui.label(RichText::new("Music").strong().color(BRASS));
             let mut vol = player.volume();
             let mut mute = muted;
@@ -1255,14 +1339,27 @@ impl App {
             if changed {
                 player.set_volume(vol);
                 player.set_muted(mute);
-                save_audio_prefs(vol, mute);
+                updated = Some((vol, mute));
             }
             ui.separator();
             let cue = player.now_playing().unwrap_or_else(|| "—".into());
             ui.label(RichText::new(format!("Mood: {}  ·  {cue}", player.mood().label())).small().color(TEXT_DIM));
+            ui.add_space(2.0);
+            if ui.small_button("Audio & Display Settings...").clicked() {
+                open_settings = true;
+                ui.close_menu();
+            }
         })
         .response
         .on_hover_text("Music volume & mute");
+        if let Some((vol, mute)) = updated {
+            self.settings.music_volume = vol;
+            self.settings.music_muted = mute;
+            self.persist_settings();
+        }
+        if open_settings {
+            self.hud.settings_open = true;
+        }
     }
 
     fn telemetry_frame(&mut self) {
@@ -1722,22 +1819,64 @@ impl App {
         if ctx.wants_keyboard_input() {
             return;
         }
+        // Global settings & font-size shortcuts work on both the Start Screen and in-game.
+        let mut toggle_settings = false;
+        let mut font_delta: f32 = 0.0;
+        let mut font_reset = false;
+        ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            if cmd && i.key_pressed(egui::Key::Comma) {
+                toggle_settings = true;
+            }
+            if cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
+                font_delta = 0.05;
+            } else if cmd && i.key_pressed(egui::Key::Minus) {
+                font_delta = -0.05;
+            } else if cmd && i.key_pressed(egui::Key::Num0) {
+                font_reset = true;
+            }
+        });
+        if toggle_settings {
+            self.hud.settings_open = !self.hud.settings_open;
+        }
+        if font_reset {
+            if (self.settings.ui_font_scale - 1.0).abs() > 1e-4 {
+                self.settings.ui_font_scale = 1.0;
+                self.sync_theme_if_needed(ctx);
+                self.persist_settings();
+                self.set_toast("UI font size reset to 100%", true);
+            }
+        } else if font_delta.abs() > 1e-4 && self.settings.step_ui_font(font_delta) {
+            self.sync_theme_if_needed(ctx);
+            self.persist_settings();
+            self.set_toast(format!("UI font size: {:.0}%", self.settings.ui_font_scale * 100.0), true);
+        }
+
         if self.screen == Screen::Start {
             let mut begin = false;
             let mut step_nation: i32 = 0;
+            let mut close_settings = false;
             ctx.input(|i| {
+                if i.key_pressed(egui::Key::Escape) && self.hud.settings_open {
+                    close_settings = true;
+                }
                 if i.key_pressed(egui::Key::F9) {
                     self.debug = !self.debug;
                 }
-                if i.key_pressed(egui::Key::Enter) {
-                    begin = true;
-                }
-                if i.key_pressed(egui::Key::ArrowDown) {
-                    step_nation = 1;
-                } else if i.key_pressed(egui::Key::ArrowUp) {
-                    step_nation = -1;
+                if !self.hud.settings_open {
+                    if i.key_pressed(egui::Key::Enter) {
+                        begin = true;
+                    }
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        step_nation = 1;
+                    } else if i.key_pressed(egui::Key::ArrowUp) {
+                        step_nation = -1;
+                    }
                 }
             });
+            if close_settings {
+                self.hud.settings_open = false;
+            }
             if step_nation != 0 {
                 let count = self.start_menu.current_scenario().nations.len();
                 if count > 0 {
@@ -1777,6 +1916,8 @@ impl App {
             }
             if i.key_pressed(egui::Key::O) {
                 self.hud.outliner_open = !self.hud.outliner_open;
+                self.settings.show_outliner = self.hud.outliner_open;
+                self.persist_settings();
             }
             if i.key_pressed(egui::Key::T) {
                 self.hud.tech_open = !self.hud.tech_open;
@@ -1882,7 +2023,9 @@ impl App {
             }
         }
         if deselect {
-            if self.hud.summary.open {
+            if self.hud.settings_open {
+                self.hud.settings_open = false;
+            } else if self.hud.summary.open {
                 self.hud.summary.open = false;
             } else if self.hud.tech_open {
                 self.hud.tech_open = false;
@@ -2853,8 +2996,9 @@ impl App {
         let fleets_n = self.campaign.fleets.iter().filter(|f| f.owner == me).count();
         let scouts_n = self.campaign.scouts.iter().filter(|s| s.owner == me).count();
 
+        let top_h = (42.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).max(38.0);
         egui::TopBottomPanel::top("top")
-            .exact_height(42.0)
+            .exact_height(top_h)
             .frame(
                 egui::Frame::none()
                     .fill(BAR_BG)
@@ -2868,7 +3012,7 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                         ui.painter().rect_filled(r, 3.0, c32(p.color, 1.0));
                         ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, BRASS));
-                        ui.label(RichText::new(&p.name).strong().size(15.0).color(TEXT_HEAD));
+                        ui.label(RichText::new(&p.name).strong().size(self.settings.ui_pt(15.0)).color(TEXT_HEAD));
                         let my_era = self.campaign.polity_era(me);
                         let era_short = match my_era {
                             Era::Ancient => "Ancient",
@@ -2975,6 +3119,8 @@ impl App {
                             .clicked()
                         {
                             self.hud.outliner_open = !self.hud.outliner_open;
+                            self.settings.show_outliner = self.hud.outliner_open;
+                            self.persist_settings();
                         }
 
                         // Research pill (toggles Tech Tree [T]).
@@ -3037,7 +3183,7 @@ impl App {
                             );
                         });
                     } else {
-                        ui.label(RichText::new("NATURAL FRONTIERS").strong().size(15.0).color(TEXT_HEAD));
+                        ui.label(RichText::new("NATURAL FRONTIERS").strong().size(self.settings.ui_pt(15.0)).color(TEXT_HEAD));
                     }
 
                     // Center-left: Active strategic alerts (only visible when urgent!).
@@ -3153,7 +3299,7 @@ impl App {
                         // Nested sections expand inline on click rather than hover-submenus, because
                         // egui 0.28 opens submenus to the right and clamps them back over a right-edge menu.
                         let menu_resp = ui.menu_button(RichText::new("Menu").strong().color(TEXT_HEAD), |ui| {
-                            ui.set_width(270.0);
+                            ui.set_width((270.0 * self.settings.ui_font_scale.max(1.0)).min(380.0));
                             ui.label(RichText::new("CAMPAIGN").small().strong().color(BRASS));
 
                             if ui
@@ -3282,6 +3428,15 @@ impl App {
                             }
 
                             ui.separator();
+                            let settings_shortcut = if cfg!(target_os = "macos") { "Cmd+," } else { "Ctrl+," };
+                            if ui
+                                .button(RichText::new(format!("Settings...  [{settings_shortcut}]")).strong().color(TEXT_HEAD))
+                                .on_hover_text("Adjust font sizes, UI scale, audio, and map defaults")
+                                .clicked()
+                            {
+                                self.hud.settings_open = true;
+                                ui.close_menu();
+                            }
                             if ui.button("Save Report Bundle  [F12]").clicked() {
                                 do_report = true;
                                 ui.close_menu();
@@ -3417,7 +3572,7 @@ impl App {
                             RichText::new(day_txt)
                                 .strong()
                                 .monospace()
-                                .size(13.5)
+                                .size(self.settings.ui_pt(13.5))
                                 .color(if self.paused { WARN } else { TEXT_HEAD }),
                         );
                     });
@@ -3474,16 +3629,18 @@ impl App {
         if !self.debug {
             return;
         }
-        let mono = |s: String| RichText::new(s).monospace().size(11.0);
+        let ui_s = self.settings.ui_font_scale;
+        let mono = |s: String| RichText::new(s).monospace().size(11.0 * ui_s);
+        let bot_off = (54.0 * (1.0 + (ui_s - 1.0) * 0.45)).max(50.0);
         egui::Area::new(egui::Id::new("debug_inspector"))
-            .anchor(Align2::RIGHT_BOTTOM, [-14.0, -54.0])
+            .anchor(Align2::RIGHT_BOTTOM, [-14.0, -bot_off])
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(Color32::from_rgba_unmultiplied(8, 12, 20, 232))
                     .show(ui, |ui| {
-                        ui.set_max_width(340.0);
+                        ui.set_max_width((340.0 * ui_s.max(1.0)).min(480.0));
                         ui.label(RichText::new("DEBUG INSPECTOR (F9)").small().strong().color(TEXT_HEAD));
                         let w = &self.world;
                         let c = &self.campaign;
@@ -3615,8 +3772,10 @@ impl App {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 card_frame(CARD_BG, border, egui::Margin::same(12.0)).show(ui, |ui| {
-                    ui.set_width(310.0);
-                    ui.set_max_height(430.0);
+                    let screen = ctx.screen_rect();
+                    let w = (310.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).clamp(290.0, (screen.width() * 0.36).max(290.0));
+                    ui.set_width(w);
+                    ui.set_max_height((screen.height() * 0.54).clamp(320.0, 520.0));
                     egui::ScrollArea::vertical().id_source("inspector_scroll").auto_shrink([false, true]).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let kind_tag = match &self.selection {
@@ -3660,8 +3819,9 @@ impl App {
 
         // When a placement tool is active, float a clean 1-line guidance strip above the dock.
         if self.tool != Tool::Command {
+            let hint_off = (64.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.45)).max(58.0);
             egui::Area::new(egui::Id::new("tool_hint_pill"))
-                .anchor(Align2::CENTER_BOTTOM, [0.0, -64.0])
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -hint_off])
                 .interactable(false)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
@@ -3745,9 +3905,10 @@ impl App {
         if self.campaign.awaiting_capital {
             return;
         }
+        let top_off = (42.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).max(38.0) + 10.0;
         if !self.hud.outliner_open {
             egui::Area::new(egui::Id::new("outliner_collapsed"))
-                .anchor(Align2::RIGHT_TOP, [-14.0, 52.0])
+                .anchor(Align2::RIGHT_TOP, [-14.0, top_off])
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     card_frame(CARD_BG_SOFT, BRASS_DIM, egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
@@ -3756,6 +3917,8 @@ impl App {
                             .clicked()
                         {
                             self.hud.outliner_open = true;
+                            self.settings.show_outliner = true;
+                            self.persist_settings();
                         }
                     });
                 });
@@ -3766,16 +3929,20 @@ impl App {
         let mut focus_pick: Option<(f32, f32, Selection, bool)> = None;
 
         egui::Area::new(egui::Id::new("outliner_panel"))
-            .anchor(Align2::RIGHT_TOP, [-14.0, 52.0])
+            .anchor(Align2::RIGHT_TOP, [-14.0, top_off])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 card_frame(CARD_BG_SOFT, BRASS_DIM, egui::Margin::same(10.0)).show(ui, |ui| {
-                    ui.set_width(256.0);
+                    let screen = ctx.screen_rect();
+                    let w = (256.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).clamp(240.0, (screen.width() * 0.32).max(240.0));
+                    ui.set_width(w);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("FORCES & REALM").small().strong().color(BRASS));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("—").on_hover_text("Collapse Outliner (O)").clicked() {
                                 self.hud.outliner_open = false;
+                                self.settings.show_outliner = false;
+                                self.persist_settings();
                             }
                         });
                     });
@@ -3969,12 +4136,14 @@ impl App {
         if self.debug || !self.hud.ticker_open || self.campaign.log.is_empty() {
             return;
         }
+        let bot_off = (52.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.45)).max(48.0);
         egui::Area::new(egui::Id::new("event_ticker"))
-            .anchor(Align2::RIGHT_BOTTOM, [-14.0, -52.0])
+            .anchor(Align2::RIGHT_BOTTOM, [-14.0, -bot_off])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 card_frame(CARD_BG_SOFT, EDGE_DIM, egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
-                    ui.set_max_width(320.0);
+                    let w = (320.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.5)).clamp(300.0, 460.0);
+                    ui.set_max_width(w);
                     let c = &self.campaign;
                     for e in c.log.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev() {
                         let col = e
@@ -4016,31 +4185,399 @@ impl App {
                             self.ribbons_dirty = true;
                             self.log_event("fog_toggle", json!({ "fog_enabled": fog }));
                         }
+                        let mut prefs_changed = false;
                         if pill(ui, self.overlays.sea, "Sea", "Toggle Sea Control overlay") {
                             self.overlays.sea = !self.overlays.sea;
+                            self.settings.show_sea_overlay = self.overlays.sea;
+                            prefs_changed = true;
                         }
                         if pill(ui, self.overlays.lanes, "Lanes", "Toggle Shipping Lanes") {
                             self.overlays.lanes = !self.overlays.lanes;
+                            self.settings.show_shipping_lanes = self.overlays.lanes;
                             self.ribbons_dirty = true;
+                            prefs_changed = true;
                         }
                         if pill(ui, self.overlays.roads, "Roads", "Toggle Stone Highways & Railways") {
                             self.overlays.roads = !self.overlays.roads;
+                            self.settings.show_roads = self.overlays.roads;
                             self.ribbons_dirty = true;
+                            prefs_changed = true;
                         }
                         if pill(ui, self.overlays.ref_cities, "Names", "Toggle World Place Names") {
                             self.overlays.ref_cities = !self.overlays.ref_cities;
+                            self.settings.show_place_names = self.overlays.ref_cities;
+                            prefs_changed = true;
                         }
                         ui.menu_button(RichText::new("Map").small().color(TEXT_DIM), |ui| {
-                            ui.checkbox(&mut self.overlays.rivers, "Rivers");
-                            ui.checkbox(&mut self.overlays.coasts, "Coastlines");
-                            ui.checkbox(&mut self.overlays.borders, "Reference Borders");
+                            if ui.checkbox(&mut self.overlays.rivers, "Rivers").changed() {
+                                self.settings.show_rivers = self.overlays.rivers;
+                                prefs_changed = true;
+                            }
+                            if ui.checkbox(&mut self.overlays.coasts, "Coastlines").changed() {
+                                self.settings.show_coasts = self.overlays.coasts;
+                                prefs_changed = true;
+                            }
+                            if ui.checkbox(&mut self.overlays.borders, "Reference Borders").changed() {
+                                self.settings.show_borders = self.overlays.borders;
+                                prefs_changed = true;
+                            }
                         });
                         if pill(ui, self.hud.ticker_open, "Log", "Toggle recent event ticker") {
                             self.hud.ticker_open = !self.hud.ticker_open;
+                            self.settings.show_event_ticker = self.hud.ticker_open;
+                            prefs_changed = true;
+                        }
+                        if prefs_changed {
+                            self.persist_settings();
                         }
                     });
                 });
             });
+    }
+
+    /// Floating Settings modal (`Cmd+,` / `Ctrl+,`, Menu -> Settings, or Start Screen).
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.hud.settings_open {
+            return;
+        }
+        let mut open = self.hud.settings_open;
+        let screen = ctx.screen_rect();
+        let ui_s = self.settings.ui_font_scale;
+        let avail_w = (screen.width() - 48.0).max(340.0);
+        let avail_h = (screen.height() - 72.0).max(280.0);
+        let win_w = (540.0 * (1.0 + (ui_s - 1.0) * 0.45)).clamp(340.0, avail_w.min(680.0));
+        let max_scroll_h = (avail_h - 92.0).max(200.0);
+
+        let mut draft = self.settings.clone();
+        let mut changed = false;
+        let mut close_clicked = false;
+        let music_info = self
+            .music
+            .as_ref()
+            .map(|p| (p.mood().label().to_string(), p.now_playing().unwrap_or_else(|| "—".into())));
+
+        egui::Window::new(RichText::new("SETTINGS").strong().color(TEXT_HEAD))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .min_width(win_w)
+            .max_width(win_w)
+            .max_height(avail_h)
+            .anchor(Align2::CENTER_CENTER, [0.0, -8.0])
+            .frame(card_frame(CARD_BG, BRASS, egui::Margin::same(14.0)))
+            .show(ctx, |ui| {
+                ui.set_width(win_w);
+                ui.spacing_mut().slider_width = (win_w * 0.40).clamp(160.0, 260.0);
+                egui::ScrollArea::vertical()
+                    .id_source("settings_modal_scroll")
+                    .max_height(max_scroll_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // ---- 1. Typography & Display ----
+                        ui.label(RichText::new("TYPOGRAPHY & DISPLAY").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        card_frame(
+                            Color32::from_rgba_unmultiplied(15, 20, 30, 220),
+                            EDGE_DIM,
+                            egui::Margin::same(10.0),
+                        )
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(200.0));
+
+                            // UI Font Size presets + slider
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("UI Font Size").strong().color(TEXT_HEAD));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", draft.ui_font_scale * 100.0))
+                                            .monospace()
+                                            .strong()
+                                            .color(BRASS),
+                                    );
+                                });
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for &(lbl, preset) in UI_FONT_PRESETS {
+                                    let active = (draft.ui_font_scale - preset).abs() < 0.015;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{lbl} ({:.0}%)", preset * 100.0))
+                                                    .small()
+                                                    .color(if active { TEXT_HEAD } else { TEXT_BODY }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(1.0, if active { BRASS } else { EDGE_DIM })),
+                                        )
+                                        .clicked()
+                                    {
+                                        draft.ui_font_scale = preset;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            let mut ui_pct = (draft.ui_font_scale * 100.0).round();
+                            let ui_slider = ui.add(
+                                egui::Slider::new(&mut ui_pct, (UI_FONT_MIN * 100.0)..=(UI_FONT_MAX * 100.0))
+                                    .step_by(5.0)
+                                    .suffix("%")
+                                    .text("HUD, menus & modals"),
+                            );
+                            if ui_slider.changed() {
+                                draft.ui_font_scale = (ui_pct / 100.0).clamp(UI_FONT_MIN, UI_FONT_MAX);
+                                changed = true;
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // Map Label Size presets + slider
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Map Label Size").strong().color(TEXT_HEAD));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", draft.map_font_scale * 100.0))
+                                            .monospace()
+                                            .strong()
+                                            .color(BRASS),
+                                    );
+                                });
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for &(lbl, preset) in MAP_FONT_PRESETS {
+                                    let active = (draft.map_font_scale - preset).abs() < 0.015;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{lbl} ({:.0}%)", preset * 100.0))
+                                                    .small()
+                                                    .color(if active { TEXT_HEAD } else { TEXT_BODY }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(1.0, if active { BRASS } else { EDGE_DIM })),
+                                        )
+                                        .clicked()
+                                    {
+                                        draft.map_font_scale = preset;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            let mut map_pct = (draft.map_font_scale * 100.0).round();
+                            let map_slider = ui.add(
+                                egui::Slider::new(&mut map_pct, (MAP_FONT_MIN * 100.0)..=(MAP_FONT_MAX * 100.0))
+                                    .step_by(5.0)
+                                    .suffix("%")
+                                    .text("Cities, ports, places & badges"),
+                            );
+                            if map_slider.changed() {
+                                draft.map_font_scale = (map_pct / 100.0).clamp(MAP_FONT_MIN, MAP_FONT_MAX);
+                                changed = true;
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // Overall UI Scale (egui zoom factor)
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Overall UI Scale").strong().color(TEXT_HEAD));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", draft.ui_scale * 100.0))
+                                            .monospace()
+                                            .strong()
+                                            .color(BRASS),
+                                    );
+                                });
+                            });
+                            let mut zoom_pct = (draft.ui_scale * 100.0).round();
+                            let zoom_slider = ui
+                                .add(
+                                    egui::Slider::new(&mut zoom_pct, (UI_SCALE_MIN * 100.0)..=(UI_SCALE_MAX * 100.0))
+                                        .step_by(5.0)
+                                        .suffix("%")
+                                        .text("Scales panels & controls (HiDPI)"),
+                                )
+                                .on_hover_text("Scales all interface chrome together; keep at 100% to resize text alone.");
+                            if zoom_slider.changed() {
+                                draft.ui_scale = (zoom_pct / 100.0).clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+                                changed = true;
+                            }
+
+                            // Live typography preview
+                            ui.add_space(8.0);
+                            egui::Frame::none()
+                                .fill(Color32::from_rgba_unmultiplied(10, 14, 22, 235))
+                                .stroke(Stroke::new(1.0, BRASS_DIM))
+                                .rounding(egui::Rounding::same(5.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 2.0).max(160.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("PREVIEW").small().strong().color(BRASS));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let mod_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                                            ui.label(
+                                                RichText::new(format!("{mod_key} +/- adjust · {mod_key}+0 reset"))
+                                                    .small()
+                                                    .color(TEXT_DIM),
+                                            );
+                                        });
+                                    });
+                                    ui.label(
+                                        RichText::new("Kingdom of France  ·  Day 412")
+                                            .size(draft.ui_pt(15.0))
+                                            .strong()
+                                            .color(TEXT_HEAD),
+                                    );
+                                    ui.label(
+                                        RichText::new("Body copy: Supply flows outward along rivers, roads, and sea lanes.")
+                                            .color(TEXT_BODY),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Small label · +42.8g/d").small().color(TEXT_DIM));
+                                        ui.label(RichText::new("128k levies").monospace().color(GOOD));
+                                        // Sample map city pill rendered at map_font_scale
+                                        let sample_font = FontId::proportional(draft.map_pt(11.0));
+                                        let galley = ui
+                                            .painter()
+                                            .layout_no_wrap("★ Paris (Map Label)".to_string(), sample_font, TEXT_HEAD);
+                                        let pad = egui::vec2(6.0, 2.5);
+                                        let (pill_rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
+                                        ui.painter().rect(
+                                            pill_rect,
+                                            egui::Rounding::same(4.0),
+                                            Color32::from_rgba_unmultiplied(18, 24, 36, 235),
+                                            Stroke::new(1.0, BRASS),
+                                        );
+                                        ui.painter().galley(pill_rect.min + pad, galley, TEXT_HEAD);
+                                    });
+                                });
+                        });
+
+                        // ---- 2. Audio ----
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("AUDIO").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        card_frame(
+                            Color32::from_rgba_unmultiplied(15, 20, 30, 220),
+                            EDGE_DIM,
+                            egui::Margin::same(10.0),
+                        )
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(200.0));
+                            let mut vol_pct = (draft.music_volume * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut vol_pct, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .suffix("%")
+                                        .text("Music Volume"),
+                                )
+                                .changed()
+                            {
+                                draft.music_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                            if ui.checkbox(&mut draft.music_muted, "Mute Music").changed() {
+                                changed = true;
+                            }
+                            if let Some((mood, cue)) = &music_info {
+                                ui.label(RichText::new(format!("Score: {mood}  ·  {cue}")).small().color(TEXT_DIM));
+                            } else {
+                                ui.label(
+                                    RichText::new("Music playback inactive (missing audio device or NF_MUSIC=0)")
+                                        .small()
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                        });
+
+                        // ---- 3. Map & HUD ----
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("MAP OVERLAYS & HUD").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        card_frame(
+                            Color32::from_rgba_unmultiplied(15, 20, 30, 220),
+                            EDGE_DIM,
+                            egui::Margin::same(10.0),
+                        )
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(200.0));
+                            egui::Grid::new("settings_map_hud_grid")
+                                .num_columns(2)
+                                .spacing([20.0, 5.0])
+                                .show(ui, |ui| {
+                                    changed |= ui.checkbox(&mut draft.show_sea_overlay, "Sea Control Overlay").changed();
+                                    changed |= ui.checkbox(&mut draft.show_shipping_lanes, "Shipping Lanes").changed();
+                                    ui.end_row();
+                                    changed |= ui.checkbox(&mut draft.show_roads, "Roads & Railways").changed();
+                                    changed |= ui.checkbox(&mut draft.show_rivers, "Rivers").changed();
+                                    ui.end_row();
+                                    changed |= ui.checkbox(&mut draft.show_coasts, "Coastlines").changed();
+                                    changed |= ui.checkbox(&mut draft.show_borders, "Reference Borders").changed();
+                                    ui.end_row();
+                                    changed |= ui.checkbox(&mut draft.show_place_names, "World Place Names").changed();
+                                    changed |= ui.checkbox(&mut draft.show_outliner, "Forces Outliner [O]").changed();
+                                    ui.end_row();
+                                    changed |= ui.checkbox(&mut draft.show_event_ticker, "Event Log Ticker").changed();
+                                    ui.label("");
+                                    ui.end_row();
+                                });
+                        });
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Reset Fonts")
+                        .on_hover_text("Reset UI Font Size, Map Label Size, and UI Scale to 100%")
+                        .clicked()
+                    {
+                        draft.reset_typography();
+                        changed = true;
+                    }
+                    if ui
+                        .button("Reset All Defaults")
+                        .on_hover_text("Restore all settings to factory defaults")
+                        .clicked()
+                    {
+                        draft = Settings::default();
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Close  [Esc]").strong().color(TEXT_HEAD))
+                                    .fill(Color32::from_rgba_unmultiplied(150, 122, 62, 120))
+                                    .stroke(Stroke::new(1.1, BRASS)),
+                            )
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if changed {
+            self.settings = draft;
+            self.apply_all_settings(ctx);
+        }
+        self.hud.settings_open = open && !close_clicked;
     }
 
     /// Floating Imperial Ledger modal window (`L`): Powers, Trade & Lanes, and full Chronicle.
@@ -4555,10 +5092,12 @@ impl App {
         let mut pick_tech: Option<TechId> = None;
         let mut pick_funding: Option<ResearchFunding> = None;
 
-        let max_w = (ctx.screen_rect().width() - 48.0).clamp(620.0, 845.0);
-        let max_h = (ctx.screen_rect().height() - 120.0).clamp(380.0, 645.0);
-        let branch_col_w = 114.0;
-        let card_w = ((max_w - branch_col_w - 64.0) / 3.0).clamp(175.0, 224.0);
+        let avail_w = (ctx.screen_rect().width() - 48.0).max(360.0);
+        let avail_h = (ctx.screen_rect().height() - 120.0).max(300.0);
+        let max_w = avail_w.clamp(620.0_f32.min(avail_w), (845.0 * self.settings.ui_font_scale.max(1.0)).min(avail_w));
+        let max_h = avail_h.clamp(380.0_f32.min(avail_h), (645.0 * self.settings.ui_font_scale.max(1.0)).min(avail_h));
+        let branch_col_w = (114.0 * self.settings.ui_font_scale.max(1.0)).min(165.0);
+        let card_w = ((max_w - branch_col_w - 64.0) / 3.0).clamp(150.0, 260.0);
 
         egui::Window::new(RichText::new("TECHNOLOGY & EPOCH EVOLUTION  [T]").strong().color(TEXT_HEAD))
             .open(&mut open)
@@ -4577,7 +5116,7 @@ impl App {
 
                 // Row 1: Epoch & Research output.
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Epoch: {}", cur_era.label())).strong().size(14.0).color(BRASS));
+                    ui.label(RichText::new(format!("Epoch: {}", cur_era.label())).strong().size(self.settings.ui_pt(14.0)).color(BRASS));
                     ui.label(
                         RichText::new(format!(
                             "•  +{r_tot:.1} RP/day   (Capital +{r_base:.1}  •  Universities +{r_uni:.1}  •  Patronage +{r_fund:.1})"
@@ -4773,8 +5312,9 @@ impl App {
     /// Top-center styled banner for Custom Start or Victory/Defeat (with Restart action).
     fn campaign_banners(&mut self, ctx: &egui::Context) {
         if self.campaign.awaiting_capital {
+            let banner_y = (42.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).max(38.0) + 16.0;
             egui::Area::new(egui::Id::new("custom_start_banner"))
-                .anchor(Align2::CENTER_TOP, [0.0, 58.0])
+                .anchor(Align2::CENTER_TOP, [0.0, banner_y])
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     card_frame(CARD_BG, BRASS, egui::Margin::symmetric(18.0, 10.0)).show(ui, |ui| {
@@ -4796,7 +5336,13 @@ impl App {
                 self.hud.tech_open = false;
                 self.paused = true;
             }
-            if let Some(act) = summary_ui::show_campaign_summary(ctx, &self.campaign, &self.theater, &mut self.hud.summary) {
+            if let Some(act) = summary_ui::show_campaign_summary(
+                ctx,
+                &self.campaign,
+                &self.theater,
+                &mut self.hud.summary,
+                self.settings.ui_font_scale,
+            ) {
                 match act {
                     summary_ui::SummaryAction::ReturnToMap => {
                         self.hud.summary.open = false;
@@ -6091,8 +6637,10 @@ impl App {
         let c = &self.campaign;
         let zoomed = self.camera.distance < 1.9;
         let t_anim = self.start.elapsed().as_secs_f32();
-        let label_font = FontId::proportional(11.0);
-        let port_font = FontId::proportional(10.0);
+        let map_s = self.settings.map_font_scale;
+        let badge_s = (1.0 + (map_s - 1.0) * 0.55).clamp(0.85, 1.35);
+        let label_font = FontId::proportional(11.0 * map_s);
+        let port_font = FontId::proportional(10.0 * map_s);
         let me = self.player();
         let fog = c.fog_active();
         // Rival sites outside live vision: dimmed rumor, no siege intel.
@@ -6110,7 +6658,7 @@ impl App {
                         sp + egui::vec2(4.0, -3.0),
                         Align2::LEFT_BOTTOM,
                         &city.name,
-                        FontId::proportional(10.0),
+                        FontId::proportional(10.0 * map_s),
                         Color32::from_rgba_unmultiplied(230, 226, 214, 150),
                     );
                 }
@@ -6215,23 +6763,23 @@ impl App {
             let stroke = Stroke::new(1.4, col);
             let outline = match g.kind {
                 ContactKind::Army => vec![
-                    sp + egui::vec2(-12.0, -9.0),
-                    sp + egui::vec2(12.0, -9.0),
-                    sp + egui::vec2(12.0, 2.0),
-                    sp + egui::vec2(0.0, 10.0),
-                    sp + egui::vec2(-12.0, 2.0),
+                    sp + egui::vec2(-12.0, -9.0) * badge_s,
+                    sp + egui::vec2(12.0, -9.0) * badge_s,
+                    sp + egui::vec2(12.0, 2.0) * badge_s,
+                    sp + egui::vec2(0.0, 10.0) * badge_s,
+                    sp + egui::vec2(-12.0, 2.0) * badge_s,
                 ],
                 ContactKind::Fleet => vec![
-                    sp + egui::vec2(-13.0, -5.0),
-                    sp + egui::vec2(13.0, -5.0),
-                    sp + egui::vec2(8.0, 6.0),
-                    sp + egui::vec2(-8.0, 6.0),
+                    sp + egui::vec2(-13.0, -5.0) * badge_s,
+                    sp + egui::vec2(13.0, -5.0) * badge_s,
+                    sp + egui::vec2(8.0, 6.0) * badge_s,
+                    sp + egui::vec2(-8.0, 6.0) * badge_s,
                 ],
                 ContactKind::Scout => vec![
-                    sp + egui::vec2(0.0, -9.0),
-                    sp + egui::vec2(8.0, 0.0),
-                    sp + egui::vec2(0.0, 9.0),
-                    sp + egui::vec2(-8.0, 0.0),
+                    sp + egui::vec2(0.0, -9.0) * badge_s,
+                    sp + egui::vec2(8.0, 0.0) * badge_s,
+                    sp + egui::vec2(0.0, 9.0) * badge_s,
+                    sp + egui::vec2(-8.0, 0.0) * badge_s,
                 ],
             };
             painter.add(egui::Shape::convex_polygon(outline, fill, stroke));
@@ -6240,12 +6788,18 @@ impl App {
                 ContactKind::Fleet => format!("~{:.0}", g.size_val),
                 ContactKind::Scout => "?".to_string(),
             };
-            painter.text(sp + egui::vec2(0.0, -1.5), Align2::CENTER_CENTER, tag, FontId::proportional(9.5), col);
             painter.text(
-                sp + egui::vec2(0.0, 12.5),
+                sp + egui::vec2(0.0, -1.5 * badge_s),
+                Align2::CENTER_CENTER,
+                tag,
+                FontId::proportional(9.5 * badge_s),
+                col,
+            );
+            painter.text(
+                sp + egui::vec2(0.0, 12.5 * badge_s),
                 Align2::CENTER_TOP,
                 format!("{:.0}d", g.age_days(c.sim_days).floor()),
-                FontId::proportional(9.0),
+                FontId::proportional(9.0 * badge_s),
                 col,
             );
             if self.selection == Selection::Contact(g.entity_id) {
@@ -6324,15 +6878,25 @@ impl App {
                     let trim = Color32::from_rgb(175, 248, 240);
                     // Sleek recon pennant: a tall diamond with a forward chevron.
                     let diamond = vec![
-                        sp + egui::vec2(0.0, -11.0),
-                        sp + egui::vec2(9.0, 0.0),
-                        sp + egui::vec2(0.0, 11.0),
-                        sp + egui::vec2(-9.0, 0.0),
+                        sp + egui::vec2(0.0, -11.0) * badge_s,
+                        sp + egui::vec2(9.0, 0.0) * badge_s,
+                        sp + egui::vec2(0.0, 11.0) * badge_s,
+                        sp + egui::vec2(-9.0, 0.0) * badge_s,
                     ];
                     painter.add(egui::Shape::convex_polygon(diamond, col, Stroke::new(1.8, trim)));
-                    painter.text(sp + egui::vec2(0.0, -0.5), Align2::CENTER_CENTER, "S", FontId::proportional(10.5), Color32::WHITE);
+                    painter.text(
+                        sp + egui::vec2(0.0, -0.5 * badge_s),
+                        Align2::CENTER_CENTER,
+                        "S",
+                        FontId::proportional(10.5 * badge_s),
+                        Color32::WHITE,
+                    );
                     painter.add(egui::Shape::line(
-                        vec![sp + egui::vec2(10.5, -5.0), sp + egui::vec2(14.5, 0.0), sp + egui::vec2(10.5, 5.0)],
+                        vec![
+                            sp + egui::vec2(10.5, -5.0) * badge_s,
+                            sp + egui::vec2(14.5, 0.0) * badge_s,
+                            sp + egui::vec2(10.5, 5.0) * badge_s,
+                        ],
                         Stroke::new(1.4, trim),
                     ));
                     if sc.embarked {
@@ -6356,20 +6920,20 @@ impl App {
                 } else if b.kind == UnitKind::Army {
                     let Some(a) = c.army(b.id) else { continue };
                     let col = c32(c.polities[a.owner].color, 1.0);
-                    let w = 12.0;
+                    let w = 12.0 * badge_s;
                     let shield = vec![
-                        sp + egui::vec2(-w, -9.0),
-                        sp + egui::vec2(w, -9.0),
-                        sp + egui::vec2(w, 2.0),
-                        sp + egui::vec2(0.0, 10.0),
-                        sp + egui::vec2(-w, 2.0),
+                        sp + egui::vec2(-w, -9.0 * badge_s),
+                        sp + egui::vec2(w, -9.0 * badge_s),
+                        sp + egui::vec2(w, 2.0 * badge_s),
+                        sp + egui::vec2(0.0, 10.0 * badge_s),
+                        sp + egui::vec2(-w, 2.0 * badge_s),
                     ];
                     painter.add(egui::Shape::convex_polygon(shield, col, Stroke::new(1.8, c32(a.supply.color(), 1.0))));
                     painter.text(
-                        sp + egui::vec2(0.0, -2.0),
+                        sp + egui::vec2(0.0, -2.0 * badge_s),
                         Align2::CENTER_CENTER,
                         fmt_men(a.men_k),
-                        FontId::proportional(10.0),
+                        FontId::proportional(10.0 * badge_s),
                         Color32::WHITE,
                     );
                     if a.embarked {
@@ -6431,21 +6995,21 @@ impl App {
                     let Some(f) = c.fleet(b.id) else { continue };
                     let col = c32(c.polities[f.owner].color, 1.0);
                     let hull = vec![
-                        sp + egui::vec2(-13.0, -5.0),
-                        sp + egui::vec2(13.0, -5.0),
-                        sp + egui::vec2(8.0, 6.0),
-                        sp + egui::vec2(-8.0, 6.0),
+                        sp + egui::vec2(-13.0, -5.0) * badge_s,
+                        sp + egui::vec2(13.0, -5.0) * badge_s,
+                        sp + egui::vec2(8.0, 6.0) * badge_s,
+                        sp + egui::vec2(-8.0, 6.0) * badge_s,
                     ];
                     painter.add(egui::Shape::convex_polygon(hull, col, Stroke::new(1.6, c32(f.supply.color(), 1.0))));
                     painter.line_segment(
-                        [sp + egui::vec2(0.0, -5.0), sp + egui::vec2(0.0, -12.0)],
+                        [sp + egui::vec2(0.0, -5.0 * badge_s), sp + egui::vec2(0.0, -12.0 * badge_s)],
                         Stroke::new(1.4, Color32::WHITE),
                     );
                     painter.text(
-                        sp + egui::vec2(0.0, 0.5),
+                        sp + egui::vec2(0.0, 0.5 * badge_s),
                         Align2::CENTER_CENTER,
                         format!("{:.0}", f.strength),
-                        FontId::proportional(9.5),
+                        FontId::proportional(9.5 * badge_s),
                         Color32::WHITE,
                     );
                     if f.in_combat {
@@ -6514,7 +7078,7 @@ impl App {
                     sp + egui::vec2(0.0, -r - 6.0),
                     Align2::CENTER_BOTTOM,
                     format!("TARGET: {}", wt.label),
-                    FontId::proportional(10.0),
+                    FontId::proportional(10.0 * map_s),
                     col,
                 );
             }
@@ -6546,7 +7110,7 @@ impl App {
                     } else {
                         format!("SIEGE {:.0}%", frac * 100.0)
                     };
-                    let galley = painter.layout_no_wrap(tag, FontId::proportional(10.0), Color32::WHITE);
+                    let galley = painter.layout_no_wrap(tag, FontId::proportional(10.0 * map_s), Color32::WHITE);
                     let pill_w = galley.size().x.max(52.0) + 10.0;
                     let pill_h = galley.size().y + 7.0;
                     let pill = Rect::from_center_size(sp + egui::vec2(0.0, -24.0), egui::vec2(pill_w, pill_h));
@@ -6581,7 +7145,7 @@ impl App {
                         Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 200, 75, 220)),
                     );
                     let tag = format!("CONTESTED {attackers}v{defenders}");
-                    let galley = painter.layout_no_wrap(tag, FontId::proportional(9.5), WARN);
+                    let galley = painter.layout_no_wrap(tag, FontId::proportional(9.5 * map_s), WARN);
                     let pill = Rect::from_center_size(
                         sp + egui::vec2(0.0, -23.0),
                         galley.size() + egui::vec2(8.0, 4.0),
@@ -6695,10 +7259,11 @@ impl App {
             painter.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(120, 210, 255, 36));
             painter.rect_stroke(r, 2.0, Stroke::new(1.4, Color32::from_rgba_unmultiplied(150, 230, 255, 220)));
         }
+        let ui_s = self.settings.ui_font_scale;
         // Toast (styled brass-obsidian pill below top bar).
         if let Some((msg, ok, t)) = &self.toast {
             if t.elapsed().as_secs_f32() < 4.0 {
-                let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(13.5), if *ok { GOOD } else { BAD });
+                let galley = painter.layout_no_wrap(msg.clone(), FontId::proportional(13.5 * ui_s), if *ok { GOOD } else { BAD });
                 let size = galley.size() + egui::vec2(22.0, 10.0);
                 let r = Rect::from_min_size(rect.center_top() + egui::vec2(-size.x * 0.5, 14.0), size);
                 painter.rect_filled(r, 6.0, CARD_BG);
@@ -6710,7 +7275,7 @@ impl App {
         if self.bloom_left > 0 {
             let total = warmup_substeps(self.era).max(1) as f32;
             let status = format!("Unfurling the world…  {:.0}%", 100.0 * (1.0 - self.bloom_left as f32 / total));
-            let galley = painter.layout_no_wrap(status, FontId::proportional(13.0), TEXT_HEAD);
+            let galley = painter.layout_no_wrap(status, FontId::proportional(13.0 * ui_s), TEXT_HEAD);
             let size = galley.size() + egui::vec2(22.0, 10.0);
             let r = Rect::from_min_size(rect.center_top() + egui::vec2(-size.x * 0.5, 56.0), size);
             painter.rect_filled(r, 6.0, CARD_BG);
@@ -7097,7 +7662,7 @@ impl App {
                 Tool::Command => None,
             }
         };
-        let font = FontId::proportional(12.0);
+        let font = FontId::proportional(12.0 * ui_s);
         let mut rows = Vec::new();
         for (l, col) in lines {
             rows.push(painter.layout_no_wrap(l, font.clone(), col));
@@ -7344,9 +7909,13 @@ impl App {
         let mut begin_game = false;
         let mut load_path: Option<PathBuf> = None;
 
+        let ui_s = self.settings.ui_font_scale;
+        let panel_w = (392.0 * (1.0 + (ui_s - 1.0) * 0.52))
+            .clamp(360.0, (ctx.screen_rect().width() * 0.48).max(360.0).min(520.0));
+
         egui::SidePanel::left("start_screen_panel")
             .resizable(false)
-            .exact_width(392.0)
+            .exact_width(panel_w)
             .frame(
                 egui::Frame::none()
                     .fill(BAR_BG)
@@ -7355,13 +7924,38 @@ impl App {
             )
             .show(ctx, |ui| {
                 // Masthead
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("NATURAL FRONTIERS").size(22.0).strong().color(TEXT_HEAD));
-                    ui.label(
-                        RichText::new("Geopolitical Continuum Campaign")
-                            .size(11.5)
-                            .color(BRASS),
-                    );
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("NATURAL FRONTIERS").size(22.0 * ui_s).strong().color(TEXT_HEAD));
+                        ui.label(
+                            RichText::new("Geopolitical Continuum Campaign")
+                                .size(11.5 * ui_s)
+                                .color(BRASS),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        let active = self.hud.settings_open;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Settings")
+                                        .small()
+                                        .strong()
+                                        .color(if active { TEXT_HEAD } else { TEXT_BODY }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                } else {
+                                    PILL_BG
+                                })
+                                .stroke(Stroke::new(1.0, if active { BRASS } else { EDGE_DIM })),
+                            )
+                            .on_hover_text("Font sizes, UI scale, audio & map defaults (Cmd/Ctrl+,)")
+                            .clicked()
+                        {
+                            self.hud.settings_open = !self.hud.settings_open;
+                        }
+                    });
                 });
                 ui.add_space(8.0);
                 let sep_rect = ui.available_rect_before_wrap();
@@ -7375,7 +7969,7 @@ impl App {
                 ui.add_space(10.0);
 
                 // Reserve space for the pinned Start CTA footer at the bottom.
-                let footer_h = 74.0;
+                let footer_h = (74.0 * ui_s.max(1.0)).min(126.0);
                 let scroll_h = (ui.available_height() - footer_h).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_source("start_screen_scroll")
@@ -7387,7 +7981,7 @@ impl App {
                         ui.add_space(4.0);
                         let scen_idx = self.start_menu.scenario_idx;
                         let card_w = ((ui.available_width() - 8.0) * 0.5).floor().max(120.0);
-                        let card_h = 46.0;
+                        let card_h = (46.0 * ui_s).max(40.0);
                         egui::Grid::new("start_scenarios_grid")
                             .num_columns(2)
                             .spacing([8.0, 7.0])
@@ -7422,10 +8016,10 @@ impl App {
                                         }
                                         let tx = rect.left() + 10.0;
                                         p.text(
-                                            Pos2::new(tx, rect.top() + 8.0),
+                                            Pos2::new(tx, rect.top() + 7.0),
                                             Align2::LEFT_TOP,
                                             scen.id,
-                                            FontId::proportional(13.0),
+                                            FontId::proportional(13.0 * ui_s),
                                             if active { TEXT_HEAD } else { TEXT_BODY },
                                         );
                                         let badge = if scen.is_custom {
@@ -7434,10 +8028,10 @@ impl App {
                                             format!("{} Powers", scen.nations.len())
                                         };
                                         p.text(
-                                            Pos2::new(tx, rect.bottom() - 8.0),
+                                            Pos2::new(tx, rect.bottom() - 7.0),
                                             Align2::LEFT_BOTTOM,
                                             badge,
-                                            FontId::proportional(10.5),
+                                            FontId::proportional(10.5 * ui_s),
                                             if active { BRASS } else { TEXT_DIM },
                                         );
                                     }
@@ -7476,7 +8070,7 @@ impl App {
                                 let active = era == era_cur;
                                 let resp = ui
                                     .add_sized(
-                                        [btn_w, 26.0],
+                                        [btn_w, (26.0 * ui_s).max(24.0)],
                                         egui::Button::new(
                                             RichText::new(epoch_short_label(era))
                                                 .small()
@@ -7531,9 +8125,10 @@ impl App {
                         } else {
                             let cur_n = self.start_menu.nation_idx;
                             let row_w = ui.available_width().max(120.0);
+                            let row_h = (30.0 * ui_s).max(26.0);
                             for nation in &scen.nations {
                                 let active = nation.index == cur_n;
-                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 30.0), egui::Sense::click());
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
                                 if ui.is_rect_visible(rect) {
                                     let hovered = resp.hovered();
                                     let ncol = c32(nation.color, 1.0);
@@ -7568,7 +8163,7 @@ impl App {
                                     );
                                     let name_galley = p.layout_no_wrap(
                                         nation.name.to_string(),
-                                        FontId::proportional(13.0),
+                                        FontId::proportional(13.0 * ui_s),
                                         if active { TEXT_HEAD } else { TEXT_BODY },
                                     );
                                     let name_pos = Pos2::new(rect.left() + 26.0, cy - name_galley.size().y * 0.5);
@@ -7580,7 +8175,7 @@ impl App {
                                         Pos2::new(rect.left() + 31.0 + name_w, cy),
                                         Align2::LEFT_CENTER,
                                         cap_txt,
-                                        FontId::proportional(11.0),
+                                        FontId::proportional(11.0 * ui_s),
                                         if active { Color32::from_rgb(218, 212, 196) } else { TEXT_DIM },
                                     );
 
@@ -7588,7 +8183,7 @@ impl App {
                                         Pos2::new(rect.right() - 8.0, cy),
                                         Align2::RIGHT_CENTER,
                                         fmt_forces_short(nation),
-                                        FontId::monospace(10.0),
+                                        FontId::monospace(10.0 * ui_s),
                                         if active { BRASS } else { TEXT_DIM },
                                     );
                                 }
@@ -7661,8 +8256,8 @@ impl App {
                 };
                 if ui
                     .add_sized(
-                        [ui.available_width(), 38.0],
-                        egui::Button::new(RichText::new(cta_text).size(14.5).strong().color(TEXT_HEAD))
+                        [ui.available_width(), (38.0 * ui_s).max(34.0)],
+                        egui::Button::new(RichText::new(cta_text).size(14.5 * ui_s).strong().color(TEXT_HEAD))
                             .fill(Color32::from_rgba_unmultiplied(148, 118, 56, 155))
                             .stroke(Stroke::new(1.5, BRASS)),
                     )
@@ -7675,7 +8270,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.label(
                         RichText::new("New campaigns begin paused — press Space or ▶ when ready")
-                            .size(10.5)
+                            .size(10.5 * ui_s)
                             .color(TEXT_DIM),
                     );
                 });
@@ -7816,7 +8411,7 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 5.5, c32(n.color, 1.0));
                             ui.painter().circle_stroke(r.center(), 5.5, Stroke::new(1.2, TEXT_HEAD));
-                            ui.label(RichText::new(n.name).size(15.0).strong().color(TEXT_HEAD));
+                            ui.label(RichText::new(n.name).size(self.settings.ui_pt(15.0)).strong().color(TEXT_HEAD));
                         });
                         ui.label(
                             RichText::new(format!("Capital: {}  ·  {}  ·  {}", n.capital, scen.id, era.label()))
@@ -7826,7 +8421,7 @@ impl App {
                         ui.add_space(3.0);
                         ui.label(RichText::new(fmt_forces_long(n)).small().color(TEXT_BODY));
                     } else {
-                        ui.label(RichText::new("Custom Start").size(15.0).strong().color(TEXT_HEAD));
+                        ui.label(RichText::new("Custom Start").size(self.settings.ui_pt(15.0)).strong().color(TEXT_HEAD));
                         ui.label(RichText::new(format!("Free Placement  ·  {}", era.label())).small().color(BRASS));
                         ui.add_space(3.0);
                         ui.label(RichText::new("Pick any coastline or river valley once you begin").small().color(TEXT_BODY));
@@ -7840,8 +8435,11 @@ impl App {
         } else {
             "Drag to orbit  ·  Scroll to zoom  ·  Click any realm on the globe to play as it"
         };
+        let ui_s = self.settings.ui_font_scale;
+        let panel_w = (392.0 * (1.0 + (ui_s - 1.0) * 0.52))
+            .clamp(360.0, (ctx.screen_rect().width() * 0.48).max(360.0).min(520.0));
         egui::Area::new(egui::Id::new("start_globe_hint"))
-            .anchor(Align2::CENTER_BOTTOM, [196.0, -16.0])
+            .anchor(Align2::CENTER_BOTTOM, [panel_w * 0.5, -16.0])
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -7930,7 +8528,7 @@ impl App {
             } else {
                 n.name.to_string()
             };
-            let font = FontId::proportional(if is_sel { 12.5 } else { 11.5 });
+            let font = FontId::proportional(self.settings.map_pt(if is_sel { 12.5 } else { 11.5 }));
             let galley = painter.layout_no_wrap(label, font, if is_sel { TEXT_HEAD } else { TEXT_BODY });
             let pad = egui::vec2(7.0, 3.0);
             let pill_size = galley.size() + pad * 2.0;
@@ -7974,7 +8572,7 @@ impl App {
                 } else {
                     format!("Click to play as {}  ·  Capital: {}", n.name, n.capital)
                 };
-                let galley = painter.layout_no_wrap(txt, FontId::proportional(11.5), TEXT_HEAD);
+                let galley = painter.layout_no_wrap(txt, FontId::proportional(self.settings.ui_pt(11.5)), TEXT_HEAD);
                 let pad = egui::vec2(8.0, 4.0);
                 let size = galley.size() + pad * 2.0;
                 let mut pos = hp + egui::vec2(14.0, 14.0);
@@ -8004,6 +8602,7 @@ impl eframe::App for App {
         let real_dt = frame_dt.min(0.1);
         self.last_frame = now;
         self.frame_time += (frame_dt.min(0.5) - self.frame_time) * 0.05;
+        self.sync_theme_if_needed(ctx);
         self.handle_screenshots(ctx);
         self.handle_keys(ctx);
         if let Some(gl) = frame.gl().cloned() {
@@ -8017,6 +8616,7 @@ impl eframe::App for App {
         if self.screen == Screen::Start {
             self.start_screen_panel(ctx);
             self.central_start_preview(ctx);
+            self.settings_window(ctx);
             self.debug_panel(ctx);
             self.autoshot(ctx);
             if self.bloom_left == 0 && self.hud.camera_target.is_none() && self.hud.camera_dist_target.is_none() {
@@ -8066,6 +8666,7 @@ impl eframe::App for App {
             self.tech_window(ctx);
         }
         self.campaign_banners(ctx);
+        self.settings_window(ctx);
         self.debug_panel(ctx);
         if let Some((after, false)) = self.auto_report {
             if self.bloom_left == 0 && self.start.elapsed().as_secs_f32() >= after {
@@ -8096,34 +8697,12 @@ impl eframe::App for App {
     }
 }
 
-/// `saves/audio.json`: the player's music volume & mute preference.
-const AUDIO_PREFS: &str = "audio.json";
-
-fn load_audio_prefs() -> (f32, bool) {
-    let v: serde_json::Value = std::fs::read_to_string(Path::new(telemetry::SAVES_DIR).join(AUDIO_PREFS))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    (
-        v["music_volume"].as_f64().map_or(0.7, |x| x as f32).clamp(0.0, 1.0),
-        v["music_muted"].as_bool().unwrap_or(false),
-    )
-}
-
-fn save_audio_prefs(volume: f32, muted: bool) {
-    let dir = Path::new(telemetry::SAVES_DIR);
-    let _ = std::fs::create_dir_all(dir);
-    let body = json!({ "music_volume": volume, "music_muted": muted });
-    let _ = std::fs::write(dir.join(AUDIO_PREFS), format!("{body:#}\n"));
-}
-
 /// Start the score unless disabled (`NF_MUSIC=0`) or running an automated capture.
-fn start_music() -> Option<MusicPlayer> {
+fn start_music(volume: f32, muted: bool) -> Option<MusicPlayer> {
     let off = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
     if std::env::var("NF_MUSIC").is_ok_and(|v| v == "0") || off("NF_SCREENSHOT") || off("NF_AUTO_REPORT") {
         return None;
     }
-    let (volume, muted) = load_audio_prefs();
     MusicPlayer::start(&assets_dir().join("music"), volume, muted)
 }
 

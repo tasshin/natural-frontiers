@@ -1202,4 +1202,125 @@ mod tests {
             h.lobby.players.iter().any(|p| p.name == "Bob" && p.claimed_polity == Some(bob_saved_pid))
         });
     }
+
+    #[test]
+    fn iroh_loopback_multi_client_match_commands_ticks_and_reconnect() {
+        use crate::net::transport::ClientEndpoint;
+
+        let world = load_world();
+        let snap = FieldSnapshot::new();
+
+        let host_ep = HostEndpoint::bind_iroh_local().expect("bind iroh local");
+        let ticket = host_ep.join_info.clone();
+        assert!(ticket.starts_with("endpoint"));
+
+        let rules = LobbyRules {
+            theater: "Europe & Med".into(),
+            era: Era::Napoleonic,
+            fog_enabled: true,
+            max_speed: 2.0,
+            speed_rule: SpeedRule::LowestRequested,
+            pause_quorum: PauseQuorumMode::Majority,
+            ai_backfill: true,
+        };
+        let mut host = HostSession::new(host_ep, "Alice".into(), rules, Vec::new());
+        let mut host_c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        host.local_claim_polity(Some(0)).unwrap();
+
+        let bob_ep = ClientEndpoint::connect_iroh_local(&ticket).expect("bob iroh connect");
+        let cara_ep = ClientEndpoint::connect_iroh_local(&ticket).expect("cara iroh connect");
+        let mut bob = ClientSession::from_endpoint(bob_ep, ticket.clone(), "Bob".into(), None).expect("bob session");
+        let mut cara = ClientSession::from_endpoint(cara_ep, ticket.clone(), "Cara".into(), None).expect("cara session");
+        let mut bob_c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        let mut cara_c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)],
+            &world,
+            &snap,
+            |h, cls| h.lobby.players.len() == 3 && cls[0].0.my_player_id.is_some() && cls[1].0.my_player_id.is_some(),
+        );
+
+        let bob_id = bob.my_player_id.unwrap();
+        let bob_tok = bob.reconnect_token.unwrap();
+        let cara_id = cara.my_player_id.unwrap();
+
+        bob.claim_polity(Some(1)).unwrap();
+        cara.claim_polity(Some(2)).unwrap();
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)],
+            &world,
+            &snap,
+            |h, _| {
+                h.lobby.players.iter().any(|p| p.player_id == bob_id && p.claimed_polity == Some(1))
+                    && h.lobby.players.iter().any(|p| p.player_id == cara_id && p.claimed_polity == Some(2))
+            },
+        );
+
+        assert_eq!(host.start_match(&mut host_c, &world, &snap).unwrap(), SessionPhase::Playing);
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)],
+            &world,
+            &snap,
+            |_, cls| cls[0].0.view.is_some() && cls[1].0.view.is_some(),
+        );
+
+        // Command over encrypted iroh QUIC + tick delta broadcast.
+        bob.send_command(CommandAction::DeclareWar { target: 2 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !host_c.are_at_war(1, 2) {
+            host.poll(&mut host_c, &world, &snap, 0.02);
+            bob.poll(&mut bob_c, &world, 0.02);
+            cara.poll(&mut cara_c, &world, 0.02);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host_c.are_at_war(1, 2));
+
+        for _ in 0..20 {
+            host_c.tick(0.5, &world, &snap);
+        }
+        host.broadcast_tick(&host_c, &snap, true);
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)],
+            &world,
+            &snap,
+            |_, cls| cls[0].1.sim_days >= 9.5 && cls[1].1.sim_days >= 9.5,
+        );
+
+        // Drop Bob -> host sees disconnect -> Bob reconnects with token over a fresh iroh Endpoint!
+        drop(bob);
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut cara, &mut cara_c)],
+            &world,
+            &snap,
+            |h, _| h.lobby.players.iter().any(|p| p.player_id == bob_id && !p.connected),
+        );
+
+        let bob2_ep = ClientEndpoint::connect_iroh_local(&ticket).expect("bob rejoin iroh");
+        let mut bob2 =
+            ClientSession::from_endpoint(bob2_ep, ticket, "Bob".into(), Some(bob_tok)).expect("bob2 session");
+        let mut bob2_c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        pump_until(
+            &mut host,
+            &mut host_c,
+            &mut [(&mut bob2, &mut bob2_c), (&mut cara, &mut cara_c)],
+            &world,
+            &snap,
+            |h, cls| {
+                h.lobby.players.iter().any(|p| p.player_id == bob_id && p.connected)
+                    && cls[0].0.view.is_some()
+                    && cls[0].1.sim_days >= 9.5
+            },
+        );
+    }
 }

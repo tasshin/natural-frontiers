@@ -6,7 +6,7 @@
 //! * [`view`]: fog-filtered [`view::PolityView`], [`view::StateDelta`],
 //!   [`view::FogFieldTracker`], [`view::FieldSnapshotDelta`], and
 //!   [`view::UnitInterpolator`].
-//! * [`transport`]: non-blocking TCP + room-code Relay (`nf-relay`) endpoints.
+//! * [`transport`]: non-blocking `iroh` QUIC P2P + Relay, room-code Relay (`nf-relay`), and Direct TCP endpoints.
 //! * [`host`]: authoritative Listen-Server [`host::HostSession`].
 //! * [`client`]: remote peer [`client::ClientSession`].
 

@@ -32,7 +32,9 @@ use natural_frontiers::net::host::{HostSession, HOST_PLAYER_ID, MAP_PING_TTL_SEC
 use natural_frontiers::net::protocol::{
     ChatChannel, ChatMessage, LobbyRules, MapPing, PauseQuorumMode, PauseTransition, SessionPhase, SpeedRule,
 };
-use natural_frontiers::net::transport::{HostEndpoint, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT};
+use natural_frontiers::net::transport::{
+    is_iroh_target, short_join_info, HostEndpoint, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT,
+};
 use natural_frontiers::settings::{
     Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
 };
@@ -378,10 +380,17 @@ enum NetSession {
     Client(ClientSession),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MpTransportMode {
+    Iroh,
+    Relay,
+    Direct,
+}
+
 struct MpUiState {
     panel_open: bool,
     player_name: String,
-    use_relay: bool,
+    transport: MpTransportMode,
     relay_addr: String,
     preferred_code: String,
     direct_port: String,
@@ -414,7 +423,7 @@ impl Default for MpUiState {
         Self {
             panel_open: false,
             player_name: default_name,
-            use_relay: true,
+            transport: MpTransportMode::Iroh,
             relay_addr,
             preferred_code: String::new(),
             direct_port: DEFAULT_DIRECT_PORT.to_string(),
@@ -1721,13 +1730,17 @@ impl App {
     }
 
     fn host_multiplayer_table_inner(&mut self, saved: Option<(String, Era, bool, Vec<(usize, String)>)>) {
-        let ep_res = if self.mp.use_relay {
-            let pref = self.mp.preferred_code.trim();
-            let pref_opt = (!pref.is_empty()).then(|| pref.to_string());
-            HostEndpoint::connect_relay(self.mp.relay_addr.trim(), pref_opt)
-        } else {
-            let port = self.mp.direct_port.trim().parse::<u16>().unwrap_or(DEFAULT_DIRECT_PORT);
-            HostEndpoint::bind_direct(&format!("0.0.0.0:{port}"))
+        let ep_res = match self.mp.transport {
+            MpTransportMode::Iroh => HostEndpoint::bind_iroh(),
+            MpTransportMode::Relay => {
+                let pref = self.mp.preferred_code.trim();
+                let pref_opt = (!pref.is_empty()).then(|| pref.to_string());
+                HostEndpoint::connect_relay(self.mp.relay_addr.trim(), pref_opt)
+            }
+            MpTransportMode::Direct => {
+                let port = self.mp.direct_port.trim().parse::<u16>().unwrap_or(DEFAULT_DIRECT_PORT);
+                HostEndpoint::bind_direct(&format!("0.0.0.0:{port}"))
+            }
         };
         let endpoint = match ep_res {
             Ok(ep) => ep,
@@ -1760,7 +1773,7 @@ impl App {
         if !is_custom && host.local_polity().is_none() {
             let _ = host.local_claim_polity(Some(self.start_menu.nation_idx));
         }
-        let info = host.join_info().to_string();
+        let info_short = short_join_info(host.join_info());
         self.net = NetSession::Host(host);
         self.screen = Screen::Lobby;
         self.paused = true;
@@ -1769,27 +1782,28 @@ impl App {
         self.mp.chat_unread = 0;
         self.mp.chat_channel = ChatChannel::Table;
         self.mp.ping_mode = false;
-        self.set_toast(format!("Hosting table: {info}"), true);
+        self.set_toast(format!("Hosting table: {info_short}"), true);
     }
 
     fn join_multiplayer_table(&mut self) {
         let raw = self.mp.join_target.trim();
         if raw.is_empty() {
-            self.set_toast("Enter a Room Code or host:port first", false);
+            self.set_toast("Enter an iroh ticket, Room Code, or host:port first", false);
             return;
         }
-        let target = if raw.starts_with("relay://") || raw.contains(':') {
+        let target = if is_iroh_target(raw) || raw.starts_with("relay://") || raw.contains(':') {
             raw.to_string()
         } else {
             format!("relay://{}/{}", self.mp.relay_addr.trim(), raw.to_ascii_uppercase())
         };
+        let target_short = short_join_info(&target);
         match ClientSession::connect(&target, self.mp.player_name.clone(), None) {
             Ok(cl) => {
                 self.net = NetSession::Client(cl);
                 self.screen = Screen::Lobby;
                 self.paused = true;
                 self.prev_paused = true;
-                self.set_toast(format!("Connecting to {target}..."), true);
+                self.set_toast(format!("Connecting to {target_short}..."), true);
             }
             Err(e) => {
                 self.set_toast(format!("Join failed: {e}"), false);
@@ -12350,34 +12364,45 @@ impl App {
                                     });
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        ui.selectable_value(&mut self.mp.use_relay, true, "Relay (Room Code)");
-                                        ui.selectable_value(&mut self.mp.use_relay, false, "Direct TCP");
+                                        ui.selectable_value(&mut self.mp.transport, MpTransportMode::Iroh, "P2P (iroh)");
+                                        ui.selectable_value(&mut self.mp.transport, MpTransportMode::Relay, "Relay");
+                                        ui.selectable_value(&mut self.mp.transport, MpTransportMode::Direct, "Direct");
                                     });
                                     ui.add_space(4.0);
-                                    if self.mp.use_relay {
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Relay:").small().color(TEXT_DIM));
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.mp.relay_addr)
-                                                    .desired_width(ui.available_width()),
+                                    match self.mp.transport {
+                                        MpTransportMode::Iroh => {
+                                            ui.label(
+                                                RichText::new("Encrypted QUIC P2P + auto relay (zero port forwarding)")
+                                                    .small()
+                                                    .color(TEXT_DIM),
                                             );
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Code (opt):").small().color(TEXT_DIM));
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.mp.preferred_code)
-                                                    .hint_text("auto e.g. ALPS-42")
-                                                    .desired_width(ui.available_width()),
-                                            );
-                                        });
-                                    } else {
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Port:").small().color(TEXT_DIM));
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.mp.direct_port)
-                                                    .desired_width(72.0),
-                                            );
-                                        });
+                                        }
+                                        MpTransportMode::Relay => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Relay:").small().color(TEXT_DIM));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.mp.relay_addr)
+                                                        .desired_width(ui.available_width()),
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Code (opt):").small().color(TEXT_DIM));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.mp.preferred_code)
+                                                        .hint_text("auto e.g. ALPS-42")
+                                                        .desired_width(ui.available_width()),
+                                                );
+                                            });
+                                        }
+                                        MpTransportMode::Direct => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Port:").small().color(TEXT_DIM));
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.mp.direct_port)
+                                                        .desired_width(72.0),
+                                                );
+                                            });
+                                        }
                                     }
                                     ui.add_space(4.0);
                                     if ui
@@ -12432,7 +12457,7 @@ impl App {
                                         ui.label(RichText::new("Join:").small().color(TEXT_DIM));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.mp.join_target)
-                                                .hint_text("ALPS-42 or host:7879")
+                                                .hint_text("iroh ticket, ALPS-42, or host:7879")
                                                 .desired_width(ui.available_width()),
                                         );
                                     });
@@ -12916,7 +12941,8 @@ impl App {
                                 .strong()
                                 .color(TEXT_HEAD),
                         );
-                        ui.label(RichText::new(&join_info).small().monospace().color(BRASS));
+                        ui.label(RichText::new(short_join_info(&join_info)).small().monospace().color(BRASS))
+                            .on_hover_text("Click Copy to share full invite ticket / address");
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         if ui
@@ -13192,7 +13218,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_min_width(270.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&join_info).small().monospace().color(BRASS));
+                    ui.label(RichText::new(short_join_info(&join_info)).small().monospace().color(BRASS))
+                        .on_hover_text("Click Copy to share full invite ticket / address");
                     if ui.small_button("Copy").clicked() {
                         ctx.output_mut(|o| o.copied_text = join_info.clone());
                     }

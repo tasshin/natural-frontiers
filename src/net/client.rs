@@ -1,9 +1,10 @@
 //! Multiplayer client runtime (`ClientSession`).
 //!
-//! Connects to a [`super::host::HostSession`] directly or over `nf-relay`,
-//! receives fog-filtered [`PolityView`] / [`StateDelta`] / [`FieldSnapshotDelta`]
-//! updates, smoothly interpolates unit motion, and relays local [`PlayerCommand`]s,
-//! quorum pause votes, chat, and map pings.
+//! Connects to a [`super::host::HostSession`] over `iroh` QUIC P2P/relay,
+//! `nf-relay`, or direct TCP, receives fog-filtered [`PolityView`] /
+//! [`StateDelta`] / [`FieldSnapshotDelta`] updates, smoothly interpolates unit
+//! motion, and relays local [`PlayerCommand`]s, quorum pause votes, chat, and
+//! map pings.
 
 use crate::campaign::{Campaign, PlacementPin, PlayerId};
 use crate::command::{CommandAction, CommandAck, PlayerCommand};
@@ -56,6 +57,15 @@ pub struct ClientSession {
 impl ClientSession {
     pub fn connect(target_addr: &str, player_name: String, reconnect_token: Option<u64>) -> Result<Self, String> {
         let endpoint = ClientEndpoint::connect_target(target_addr)?;
+        Self::from_endpoint(endpoint, target_addr.to_string(), player_name, reconnect_token)
+    }
+
+    pub fn from_endpoint(
+        endpoint: ClientEndpoint,
+        target_addr: String,
+        player_name: String,
+        reconnect_token: Option<u64>,
+    ) -> Result<Self, String> {
         endpoint.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
             player_name: player_name.clone(),
@@ -63,7 +73,7 @@ impl ClientSession {
         })?;
         Ok(Self {
             endpoint,
-            target_addr: target_addr.to_string(),
+            target_addr,
             player_name,
             my_player_id: None,
             reconnect_token,

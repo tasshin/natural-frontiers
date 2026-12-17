@@ -22,7 +22,7 @@ use natural_frontiers::continuum::{
     latlon_to_uv, uv_to_latlon, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL,
 };
 use natural_frontiers::gpu_sim::{FieldSnapshot, FIELD_MAX, SNAP_H, SNAP_W};
-use natural_frontiers::tech::{CityBuilding, PortBuilding, RoadTier};
+use natural_frontiers::tech::{CityBuilding, RoadTier};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -253,18 +253,18 @@ impl CpuField {
                 continue;
             }
             let mut ls: Vec<(usize, f32)> = Vec::new();
-            for city in c.cities.iter().filter(|x| x.owner == pid) {
-                ls.push((Self::cell_of(city.lat, city.lon), (0.75 + 0.25 * city.power()).min(1.4)));
+            for city in c.cities.iter().filter(|x| x.owner == pid && !x.is_under_construction()) {
+                let feed = city.harbour.as_ref().map_or(0.0, |h| h.incoming_lane_feed.clamp(0.0, 2.0));
+                ls.push((Self::cell_of(city.lat, city.lon), (0.75 + 0.25 * city.power() + 0.18 * feed).min(1.5)));
             }
-            for p in c.ports.iter().filter(|x| x.owner == pid) {
-                ls.push((Self::cell_of(p.land_lat, p.land_lon), 0.45 + 0.3 * p.incoming_lane_feed.clamp(0.0, 2.0)));
-            }
-            for a in c.armies.iter().filter(|a| a.owner == pid && !a.embarked && a.men_k > 0.2) {
+            for a in c.armies.iter().filter(|a| a.owner == pid && !a.embarked && a.men_k > 0.5) {
                 ls.push((Self::cell_of(a.lat, a.lon), 1.25 * army_power(a).min(1.3)));
             }
             let mut ss: Vec<(usize, f32)> = Vec::new();
-            for p in c.ports.iter().filter(|x| x.owner == pid) {
-                ss.push((Self::cell_of(p.water_lat, p.water_lon), 0.9 * (1.0 - 0.6 * p.blockade.clamp(0.0, 1.0))));
+            for city in c.cities.iter().filter(|x| x.owner == pid && !x.is_under_construction()) {
+                if let Some(h) = &city.harbour {
+                    ss.push((Self::cell_of(h.water_lat, h.water_lon), 0.9 * (1.0 - 0.6 * h.blockade.clamp(0.0, 1.0))));
+                }
             }
             for f in c.fleets.iter().filter(|f| f.owner == pid && f.strength > 0.5) {
                 ss.push((Self::cell_of(f.lat, f.lon), 1.35 * (f.strength / 100.0).clamp(0.0, 1.0)));
@@ -305,21 +305,22 @@ impl CpuField {
 // Scorecard
 // ---------------------------------------------------------------------------
 
-/// One line per port: owner, export wealth, own trade, transit cargo, feed.
+/// One line per coastal port city: owner, export wealth, own trade, transit cargo, feed.
 fn port_lines(c: &Campaign) -> Vec<String> {
-    let mut ports: Vec<_> = c.ports.iter().collect();
+    let mut ports: Vec<_> = c.cities.iter().filter(|ci| ci.is_port()).collect();
     ports.sort_by_key(|p| p.owner);
     ports
         .iter()
         .map(|p| {
+            let h = p.harbour.as_ref().unwrap();
             format!(
                 "{:<10} {:<18} W {:>5.2}  own {:>5.2}  transit {:>5.2}  feed {:>4.2}",
                 c.polities[p.owner].name.chars().take(10).collect::<String>(),
                 p.name.chars().take(18).collect::<String>(),
-                p.export_wealth,
-                p.own_trade,
-                p.transit_cargo,
-                p.incoming_lane_feed
+                h.export_wealth,
+                h.own_trade,
+                h.transit_cargo,
+                h.incoming_lane_feed
             )
         })
         .collect()
@@ -470,7 +471,7 @@ fn main() {
     println!(
         "entities: {} cities  {} ports  {} lanes  {} armies  {} fleets  {} scouts ({} raised)  |  captures {} ({} in 2nd half)",
         c.cities.len(),
-        c.ports.len(),
+        c.cities.iter().filter(|x| x.is_port()).count(),
         c.lanes.len(),
         c.armies.len(),
         c.fleets.len(),
@@ -535,7 +536,7 @@ fn main() {
             p.name.chars().take(16).collect::<String>(),
             alive,
             c.cities.iter().filter(|x| x.owner == pid).count(),
-            c.ports.iter().filter(|x| x.owner == pid).count(),
+            c.cities.iter().filter(|x| x.owner == pid && x.is_port()).count(),
             format!("{armies}/{}", p.armies_raised()),
             format!("{fleets}/{}", p.fleets_launched()),
             tr(0),
@@ -615,11 +616,7 @@ fn main() {
                 .filter(|x| x.owner == pid && x.has_building(b))
                 .count()
         };
-        let exg = c
-            .ports
-            .iter()
-            .filter(|x| x.owner == pid && x.has_building(PortBuilding::CustomHouse))
-            .count();
+        let exg = cnt_c(CityBuilding::CustomHouse);
         let rds = c
             .roads
             .iter()
@@ -663,7 +660,7 @@ fn main() {
         println!("  {l}");
     }
     println!("top trunks:");
-    let pname = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?".to_string(), |p| p.name.clone());
+    let pname = |id: u32| c.cities.iter().find(|p| p.id == id).map_or("?".to_string(), |p| p.name.clone());
     for t in c.trunks.iter().take(8) {
         let mut chain = vec![pname(t.from_port_id)];
         chain.extend(t.via_port_ids.iter().map(|&v| pname(v)));

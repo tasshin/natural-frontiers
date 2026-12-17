@@ -11,11 +11,11 @@ use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, Threat, ThreatKind};
 use natural_frontiers::campaign::{
-    destination, fmt_men, scenarios, warmup_substeps, Campaign, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
-    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_COST, CAPTURE_DAYS, CAPTURE_KM,
-    CITY_BUILD_DAYS, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS, LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM,
-    PORT_BUILD_DAYS, PORT_COST, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP, SCOUT_VISION_KM, TARGET_ARMY_LEVY_K,
-    THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    destination, fmt_men, scenarios, warmup_substeps, Campaign, City, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
+    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
+    ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS,
+    LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
+    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
@@ -29,7 +29,7 @@ use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
 use natural_frontiers::settings::{
     Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
 };
-use natural_frontiers::tech::{CityBuilding, PortBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
+use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -71,7 +71,6 @@ const PROBE_PERIOD: f32 = 0.1;
 enum Tool {
     Command,
     FoundCity,
-    BuildPort,
     RaiseArmy,
     BuildFleet,
     RaiseScout,
@@ -79,15 +78,36 @@ enum Tool {
 }
 
 impl Tool {
+    fn mode_title(self) -> &'static str {
+        match self {
+            Tool::Command => "COMMAND",
+            Tool::FoundCity => "FOUND CITY MODE",
+            Tool::RaiseArmy => "RAISE ARMY MODE",
+            Tool::BuildFleet => "LAUNCH FLEET MODE",
+            Tool::RaiseScout => "RAISE SCOUT MODE",
+            Tool::BuildRoad => "LAY CORRIDOR MODE",
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        match self {
+            Tool::Command => BRASS,
+            Tool::FoundCity => Color32::from_rgb(76, 214, 132),
+            Tool::RaiseArmy => Color32::from_rgb(245, 118, 72),
+            Tool::BuildFleet => Color32::from_rgb(76, 198, 240),
+            Tool::RaiseScout => Color32::from_rgb(138, 224, 214),
+            Tool::BuildRoad => Color32::from_rgb(232, 186, 94),
+        }
+    }
+
     fn hint(self) -> &'static str {
         match self {
-            Tool::Command => "Click selects; Shift-click or Shift-drag multi-selects; double-click grabs nearby units. Right-click orders or pursues; Shift-right-click forces overland. [S] split  [M] combine  [H] halt  [P] posture  [T] tech.",
-            Tool::FoundCity => "Click fertile land inside your influence (>= 16%). Spread into open basins to grow metropolises; nearby hubs overshadow villages.",
-            Tool::BuildPort => "Click a coast inside your influence (>= 14%). Sister ports share one hinterland basin; spread ports across basins for trade.",
-            Tool::RaiseArmy => "Click near your City or Port (120 km). Drafts up to 25k men from its 350 km basin (min 8k).",
-            Tool::BuildFleet => "Click near your Port (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
-            Tool::RaiseScout => "Click near your City or Port (120 km). 1k fast riders, wide sight (+35% on high ground); no influence, fragile if caught.",
-            Tool::BuildRoad => "Click your City/Port as origin, then a domestic, allied, or peaceful City/Port to lay a Stone Highway or Railway (boosts overland trade, march speed & influence).",
+            Tool::Command => "Click selects; Shift-click or Shift-drag multi-selects; double-click grabs nearby units. Right-click orders or pursues; Shift-right-click forces overland. [S] split  [M] combine  [H] halt  [P] posture  [B] cities  [G] relations  [T] tech.",
+            Tool::FoundCity => "Arability heatmap active — click fertile land inside your influence (>= 16%). Cities near navigable coast automatically count as Ports.",
+            Tool::RaiseArmy => "Click any highlighted City (120 km) to start raising a corps continuously (2g per 1k men, pausable & cancelable). Map badges show raiseable size.",
+            Tool::BuildFleet => "Click any highlighted coastal Port City (120 km). Needs 4k coastal sailors and an idle, unblockaded shipyard.",
+            Tool::RaiseScout => "Click any highlighted City (120 km). 1k fast riders, wide sight (+35% on high ground); no influence, fragile if caught.",
+            Tool::BuildRoad => "Click your City as origin, then a domestic, allied, or peaceful City to lay a Stone Highway or Railway (boosts overland trade, march speed & influence).",
         }
     }
 }
@@ -116,7 +136,6 @@ enum Selection {
     Army(u32),
     Fleet(u32),
     City(u32),
-    Port(u32),
     Scout(u32),
     /// A last-seen ghost contact (by entity id).
     Contact(u32),
@@ -214,8 +233,7 @@ impl Selection {
         match kind.trim() {
             "Army" => Selection::Army(id),
             "Fleet" => Selection::Fleet(id),
-            "City" => Selection::City(id),
-            "Port" => Selection::Port(id),
+            "City" | "Port" => Selection::City(id),
             "Scout" => Selection::Scout(id),
             "Contact" => Selection::Contact(id),
             _ => Selection::None,
@@ -299,9 +317,36 @@ struct Overlays {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LedgerTab {
     Diplomacy,
+    Relations,
+    Cities,
     Powers,
     Trade,
     Chronicle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CityFilter {
+    All,
+    Coastal,
+    Inland,
+    Idle,
+    Unfortified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CitySort {
+    Size,
+    Name,
+    Basin,
+    Coastal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelGraphScope {
+    Auto,
+    All,
+    Top16,
+    FocusWeb,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -386,6 +431,18 @@ struct HudState {
     action_cycle: usize,
     /// Whether the Active Fronts section in the Observer Outliner is expanded.
     observer_fronts_open: bool,
+    /// Mass City Upgrades screen filter & sort state.
+    city_filter: CityFilter,
+    city_sort: CitySort,
+    /// Diplomatic Relationship Graph view state.
+    rel_focus: Option<usize>,
+    rel_web_layout: bool,
+    rel_scope: RelGraphScope,
+    rel_show_wars: bool,
+    rel_show_allies: bool,
+    rel_show_truces: bool,
+    rel_show_tensions: bool,
+    rel_show_cordial: bool,
 }
 
 impl Default for HudState {
@@ -414,6 +471,16 @@ impl Default for HudState {
             observer_tech_pid: None,
             action_cycle: 0,
             observer_fronts_open: true,
+            city_filter: CityFilter::All,
+            city_sort: CitySort::Size,
+            rel_focus: None,
+            rel_web_layout: false,
+            rel_scope: RelGraphScope::Auto,
+            rel_show_wars: true,
+            rel_show_allies: true,
+            rel_show_truces: true,
+            rel_show_tensions: true,
+            rel_show_cordial: false,
         }
     }
 }
@@ -523,7 +590,7 @@ fn lane_volume(cargo_value: f32) -> f32 {
 /// `Brest > Greenland > Newfoundland` for a trade trunk (ASCII separator: the
 /// HUD font has no arrow glyph).
 fn trunk_chain(c: &Campaign, t: &TradeTrunk) -> String {
-    let name = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+    let name = |id: u32| c.cities.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
     std::iter::once(t.from_port_id)
         .chain(t.via_port_ids.iter().copied())
         .chain(std::iter::once(t.to_port_id))
@@ -1469,7 +1536,6 @@ impl App {
             Selection::Fleet(id) => self.campaign.fleet(*id).map(|f| f.owner),
             Selection::Scout(id) => self.campaign.scout(*id).map(|s| s.owner),
             Selection::City(id) => self.campaign.city(*id).map(|c| c.owner),
-            Selection::Port(id) => self.campaign.port(*id).map(|p| p.owner),
             Selection::Contact(id) => self.campaign.ghost_contacts().find(|g| g.entity_id == *id).map(|g| g.owner),
             Selection::Group(_) | Selection::None => None,
         }
@@ -2208,6 +2274,22 @@ impl App {
                     self.hud.ledger_tab = LedgerTab::Diplomacy;
                 }
             }
+            if i.key_pressed(egui::Key::G) {
+                if self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Relations {
+                    self.hud.ledger_open = false;
+                } else {
+                    self.hud.ledger_open = true;
+                    self.hud.ledger_tab = LedgerTab::Relations;
+                }
+            }
+            if !self.is_observer() && i.key_pressed(egui::Key::B) {
+                if self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Cities {
+                    self.hud.ledger_open = false;
+                } else {
+                    self.hud.ledger_open = true;
+                    self.hud.ledger_tab = LedgerTab::Cities;
+                }
+            }
             if i.key_pressed(egui::Key::O) {
                 self.hud.outliner_open = !self.hud.outliner_open;
                 self.settings.show_outliner = self.hud.outliner_open;
@@ -2234,11 +2316,10 @@ impl App {
                 for (k, t) in [
                     (egui::Key::Num1, Tool::Command),
                     (egui::Key::Num2, Tool::FoundCity),
-                    (egui::Key::Num3, Tool::BuildPort),
-                    (egui::Key::Num4, Tool::RaiseArmy),
-                    (egui::Key::Num5, Tool::BuildFleet),
-                    (egui::Key::Num6, Tool::RaiseScout),
-                    (egui::Key::Num7, Tool::BuildRoad),
+                    (egui::Key::Num3, Tool::RaiseArmy),
+                    (egui::Key::Num4, Tool::BuildFleet),
+                    (egui::Key::Num5, Tool::RaiseScout),
+                    (egui::Key::Num6, Tool::BuildRoad),
                 ] {
                     if i.key_pressed(k) {
                         self.tool = t;
@@ -2519,11 +2600,6 @@ impl App {
                 sites.push(sp);
             }
         }
-        for p in &self.campaign.ports {
-            if let Some(sp) = self.screen_with(&proj, p.land_lat, p.land_lon) {
-                sites.push(sp);
-            }
-        }
 
         layout_unit_badges(&mut badges, &sites, human.unwrap_or(usize::MAX));
         badges
@@ -2541,23 +2617,7 @@ impl App {
                             name: ci.name.clone(),
                             screen: sp,
                             land: (ci.lat, ci.lon),
-                            water: None,
-                        },
-                    ));
-                }
-            }
-        }
-        for p in &self.campaign.ports {
-            if let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) {
-                let d = sp.distance(pos);
-                if d <= SITE_SNAP_PX && best.as_ref().map_or(true, |b| d < b.0) {
-                    best = Some((
-                        d,
-                        OrderSite {
-                            name: p.name.clone(),
-                            screen: sp,
-                            land: (p.land_lat, p.land_lon),
-                            water: Some((p.water_lat, p.water_lon)),
+                            water: ci.water_pos(),
                         },
                     ));
                 }
@@ -2579,14 +2639,6 @@ impl App {
                 let d = sp.distance(pos);
                 if d <= PICK_PX {
                     hits.push((d, Selection::City(c.id)));
-                }
-            }
-        }
-        for p in &self.campaign.ports {
-            if let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) {
-                let d = sp.distance(pos);
-                if d <= PICK_PX {
-                    hits.push((d, Selection::Port(p.id)));
                 }
             }
         }
@@ -2735,22 +2787,25 @@ impl App {
             return;
         }
         let Some((lat, lon)) = self.hover else { return };
-        let era = self.era;
         let r = match self.tool {
-            Tool::FoundCity => self
-                .campaign
-                .found_city(&self.world, &self.snapshot, me, lat, lon)
-                .map(|_| format!("Founding city ({CITY_BUILD_DAYS:.0} d)")),
-            Tool::BuildPort => {
-                let (la, lo) = self.world.nearest_land_near(lat, lon, era, 1).unwrap_or((lat, lon));
+            Tool::FoundCity => {
+                let is_coastal = self.campaign.coastal_water_for(&self.world, lat, lon).is_some();
                 self.campaign
-                    .build_port(&self.world, &self.snapshot, me, la, lo)
-                    .map(|_| format!("Building port ({PORT_BUILD_DAYS:.0} d)"))
+                    .found_city(&self.world, &self.snapshot, me, lat, lon)
+                    .map(|id| {
+                        self.selection = Selection::City(id);
+                        if is_coastal {
+                            format!("Founding coastal port city ({CITY_BUILD_DAYS:.0} d)")
+                        } else {
+                            format!("Founding city ({CITY_BUILD_DAYS:.0} d)")
+                        }
+                    })
             }
             Tool::RaiseArmy => self.campaign.try_raise_army(&self.world, &self.snapshot, me, lat, lon).map(|id| {
                 self.selection = Selection::Army(id);
                 let a = self.campaign.army(id).unwrap();
-                format!("{} raised: {} men", a.name, fmt_men(a.men_k))
+                let tgt = a.muster.map_or(a.men_k, |m| m.target_men_k);
+                format!("Muster started: {} (target {})", a.name, fmt_men(tgt))
             }),
             Tool::BuildFleet => self.campaign.try_build_fleet(&self.world, &self.snapshot, me, lat, lon).map(|id| {
                 self.selection = Selection::Fleet(id);
@@ -2768,8 +2823,6 @@ impl App {
                     self.set_toast("Research Imperial Highways [T] to build Roads", false);
                     return;
                 };
-                // Pick nearest non-hostile City or Port within 120 km of the click.
-                // Starting a new corridor prefers your own site; completing one allows domestic, allied, or peaceful targets.
                 let mut best: Option<(f32, SiteRef, String)> = None;
                 let eligible = |owner: usize| -> bool {
                     if self.hud.road_from.is_none() {
@@ -2786,19 +2839,11 @@ impl App {
                         }
                     }
                 }
-                for pt in &self.campaign.ports {
-                    if eligible(pt.owner) {
-                        let d = great_circle_km(lat, lon, pt.land_lat, pt.land_lon);
-                        if d <= 120.0 && best.as_ref().map_or(true, |b| d < b.0) {
-                            best = Some((d, SiteRef::Port(pt.id), pt.name.clone()));
-                        }
-                    }
-                }
                 let Some((_, clicked, cname)) = best else {
                     let msg = if self.hud.road_from.is_none() {
-                        "Click one of your own Cities or Ports to start a Road/Rail"
+                        "Click one of your own Cities to start a Road/Rail"
                     } else {
-                        "Click a domestic, allied, or peaceful City or Port to connect"
+                        "Click a domestic, allied, or peaceful City to connect"
                     };
                     self.set_toast(msg, false);
                     return;
@@ -2822,7 +2867,7 @@ impl App {
                     return;
                 } else {
                     self.hud.road_from = Some(clicked);
-                    self.set_toast(format!("{} origin: {cname} — click a destination City or Port", tier.label()), true);
+                    self.set_toast(format!("{} origin: {cname} — click a destination City", tier.label()), true);
                     return;
                 }
             }
@@ -2830,7 +2875,6 @@ impl App {
         };
         let action = match self.tool {
             Tool::FoundCity => "found_city",
-            Tool::BuildPort => "build_port",
             Tool::RaiseArmy => "raise_army",
             Tool::BuildFleet => "build_fleet",
             Tool::RaiseScout => "raise_scout",
@@ -3322,14 +3366,6 @@ impl App {
                     sieges.push((ci.lat, ci.lon, Selection::City(ci.id), ci.name.clone()));
                 }
             }
-            for p in self.campaign.ports.iter().filter(|p| p.owner == me) {
-                if !matches!(
-                    self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by),
-                    SiteAttackStatus::Calm
-                ) {
-                    sieges.push((p.land_lat, p.land_lon, Selection::Port(p.id), p.name.clone()));
-                }
-            }
             pending_props = self
                 .campaign
                 .proposals
@@ -3363,11 +3399,6 @@ impl App {
                 }
                 if ci.siege > 0.0 && ci.siege_by.is_some() {
                     obs_hotspots.push((ci.lat, ci.lon, Some(Selection::City(ci.id)), format!("Siege of {}", ci.name)));
-                }
-            }
-            for pt in &self.campaign.ports {
-                if pt.siege > 0.0 && pt.siege_by.is_some() {
-                    obs_hotspots.push((pt.land_lat, pt.land_lon, Some(Selection::Port(pt.id)), format!("Siege of {}", pt.name)));
                 }
             }
             let mut recent_pulses: Vec<&natural_frontiers::campaign::BattlePulse> =
@@ -4064,8 +4095,9 @@ impl App {
                         }
                         self.music_menu(ui);
 
-                        // Imperial Ledger & Diplomacy toggles.
-                        let ledger_active = self.hud.ledger_open && self.hud.ledger_tab != LedgerTab::Diplomacy;
+                        // Imperial Ledger, Cities (Mass Upgrades), Relations Graph & Diplomacy toggles.
+                        let ledger_active = self.hud.ledger_open
+                            && !matches!(self.hud.ledger_tab, LedgerTab::Diplomacy | LedgerTab::Relations | LedgerTab::Cities);
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Ledger").color(if ledger_active { TEXT_HEAD } else { TEXT_BODY }))
@@ -4083,9 +4115,53 @@ impl App {
                                 self.hud.ledger_open = false;
                             } else {
                                 self.hud.ledger_open = true;
-                                if self.hud.ledger_tab == LedgerTab::Diplomacy {
+                                if matches!(self.hud.ledger_tab, LedgerTab::Diplomacy | LedgerTab::Relations | LedgerTab::Cities) {
                                     self.hud.ledger_tab = LedgerTab::Powers;
                                 }
+                            }
+                        }
+                        if !obs {
+                            let cities_active = self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Cities;
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Cities").color(if cities_active { TEXT_HEAD } else { TEXT_BODY }))
+                                        .fill(if cities_active {
+                                            Color32::from_rgba_unmultiplied(150, 122, 62, 120)
+                                        } else {
+                                            PILL_BG
+                                        })
+                                        .stroke(Stroke::new(1.0, if cities_active { BRASS } else { EDGE_DIM })),
+                                )
+                                .on_hover_text("Mass City Upgrades & Build Queues (B)")
+                                .clicked()
+                            {
+                                if cities_active {
+                                    self.hud.ledger_open = false;
+                                } else {
+                                    self.hud.ledger_open = true;
+                                    self.hud.ledger_tab = LedgerTab::Cities;
+                                }
+                            }
+                        }
+                        let rel_active = self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Relations;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Relations").color(if rel_active { TEXT_HEAD } else { TEXT_BODY }))
+                                    .fill(if rel_active {
+                                        Color32::from_rgba_unmultiplied(150, 122, 62, 120)
+                                    } else {
+                                        PILL_BG
+                                    })
+                                    .stroke(Stroke::new(1.0, if rel_active { BRASS } else { EDGE_DIM })),
+                            )
+                            .on_hover_text("Diplomatic Relationship Graph between Nations (G)")
+                            .clicked()
+                        {
+                            if rel_active {
+                                self.hud.ledger_open = false;
+                            } else {
+                                self.hud.ledger_open = true;
+                                self.hud.ledger_tab = LedgerTab::Relations;
                             }
                         }
                         let dip_active = self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Diplomacy;
@@ -4347,9 +4423,9 @@ impl App {
                             self.last_substeps, self.bloom_left
                         )));
                         ui.label(mono(format!(
-                            "cities {} ports {} lanes {} armies {} fleets {} scouts {}",
+                            "cities {} ({} ports) lanes {} armies {} fleets {} scouts {}",
                             c.cities.len(),
-                            c.ports.len(),
+                            c.cities.iter().filter(|x| x.is_port()).count(),
                             c.lanes.len(),
                             c.armies.len(),
                             c.fleets.len(),
@@ -4389,12 +4465,6 @@ impl App {
                 .iter()
                 .find(|c| c.id == *id)
                 .map(|c| self.campaign.polities[c.owner].color),
-            Selection::Port(id) => self
-                .campaign
-                .ports
-                .iter()
-                .find(|p| p.id == *id)
-                .map(|p| self.campaign.polities[p.owner].color),
             Selection::Contact(id) => self
                 .campaign
                 .ghost_contacts()
@@ -4417,11 +4487,22 @@ impl App {
                     egui::ScrollArea::vertical().id_source("inspector_scroll").auto_shrink([false, true]).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let kind_tag = match &self.selection {
-                                Selection::Army(_) => "FIELD ARMY",
+                                Selection::Army(id) => {
+                                    if self.campaign.army(*id).is_some_and(|a| a.is_mustering()) {
+                                        "MUSTERING ARMY"
+                                    } else {
+                                        "FIELD ARMY"
+                                    }
+                                }
                                 Selection::Fleet(_) => "NAVAL SQUADRON",
                                 Selection::Scout(_) => "RECONNAISSANCE",
-                                Selection::City(_) => "CITY",
-                                Selection::Port(_) => "HARBOUR & TRADE",
+                                Selection::City(id) => {
+                                    if self.campaign.city(*id).is_some_and(|c| c.is_port()) {
+                                        "COASTAL PORT CITY"
+                                    } else {
+                                        "CITY"
+                                    }
+                                }
                                 Selection::Contact(_) => "INTEL REPORT",
                                 Selection::Group(_) => "TASK FORCE",
                                 Selection::None => "",
@@ -4444,7 +4525,8 @@ impl App {
         }
     }
 
-    /// Bottom-center floating Command & Build Dock (6 tools with hotkey badges).
+    /// Bottom-center floating Command & Build Dock (6 tools with hotkey badges)
+    /// plus a prominent top-center Mode Banner whenever a placement/action mode is active.
     fn command_dock(&mut self, ctx: &egui::Context) {
         if self.campaign.awaiting_capital || self.is_observer() {
             return;
@@ -4455,25 +4537,80 @@ impl App {
         let fleets = self.campaign.fleets.iter().filter(|f| f.owner == me).count();
         let scouts = self.campaign.scouts.iter().filter(|s| s.owner == me).count();
 
-        // When a placement tool is active, float a clean 1-line guidance strip above the dock.
+        // Prominent top-center Mode Banner so the active mode is unmistakable (plus Arability legend in Found City mode).
         if self.tool != Tool::Command {
-            let hint_off = (64.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.45)).max(58.0);
-            egui::Area::new(egui::Id::new("tool_hint_pill"))
-                .anchor(Align2::CENTER_BOTTOM, [0.0, -hint_off])
-                .interactable(false)
+            let accent = self.tool.accent();
+            let top_off = (42.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).max(38.0) + 10.0;
+            let mut exit_mode = false;
+            egui::Area::new(egui::Id::new("active_mode_banner"))
+                .anchor(Align2::CENTER_TOP, [0.0, top_off])
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    card_frame(CARD_BG, BRASS_DIM, egui::Margin::symmetric(12.0, 5.0)).show(ui, |ui| {
-                        ui.label(RichText::new(format!("{}   •   Esc to cancel", self.tool.hint())).small().color(TEXT_HEAD));
+                    let bg = Color32::from_rgba_unmultiplied(12, 16, 24, 236);
+                    card_frame(bg, accent, egui::Margin::symmetric(14.0, 7.0)).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.horizontal(|ui| {
+                                // Colored mode chip
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44))
+                                    .stroke(Stroke::new(1.2, accent))
+                                    .rounding(egui::Rounding::same(4.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(self.tool.mode_title()).small().strong().color(accent));
+                                    });
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(self.tool.hint()).small().color(TEXT_HEAD));
+                                ui.add_space(6.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Exit [Esc]").small().strong().color(TEXT_HEAD))
+                                            .fill(PILL_BG)
+                                            .stroke(Stroke::new(1.0, accent)),
+                                    )
+                                    .clicked()
+                                {
+                                    exit_mode = true;
+                                }
+                            });
+                            if self.tool == Tool::FoundCity {
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Arability:").small().strong().color(TEXT_DIM));
+                                    for (lbl, rgb) in [
+                                        ("Barren", Color32::from_rgb(95, 65, 52)),
+                                        ("Marginal", Color32::from_rgb(194, 108, 46)),
+                                        ("Fair", Color32::from_rgb(235, 199, 62)),
+                                        ("Fertile", Color32::from_rgb(87, 199, 72)),
+                                        ("Prime", Color32::from_rgb(36, 240, 138)),
+                                    ] {
+                                        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(r, 2.0, rgb);
+                                        ui.painter().rect_stroke(r, 2.0, Stroke::new(0.8, Color32::from_black_alpha(180)));
+                                        ui.label(RichText::new(lbl).small().color(TEXT_BODY));
+                                    }
+                                    ui.label(
+                                        RichText::new("  •  Bright outline = your ≥16% influence  •  Near coast = auto Port")
+                                            .small()
+                                            .color(Color32::from_rgb(185, 232, 200)),
+                                    );
+                                });
+                            }
+                        });
                     });
                 });
+            if exit_mode {
+                self.tool = Tool::Command;
+                self.hud.road_from = None;
+            }
         }
 
         egui::Area::new(egui::Id::new("command_dock"))
             .anchor(Align2::CENTER_BOTTOM, [0.0, -14.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                card_frame(BAR_BG, BRASS_DIM, egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
+                let dock_border = if self.tool == Tool::Command { BRASS_DIM } else { self.tool.accent() };
+                card_frame(BAR_BG, dock_border, egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let road_tier = self.campaign.polity_effects(me).max_road_tier;
@@ -4483,36 +4620,38 @@ impl App {
                         };
                         let specs = [
                             (Tool::Command, "1", "Command", None, None, true),
-                            (Tool::FoundCity, "2", "City", Some(CITY_COST), None, true),
-                            (Tool::BuildPort, "3", "Port", Some(PORT_COST), None, true),
-                            (Tool::RaiseArmy, "4", "Army", Some(ARMY_COST), Some(armies), true),
-                            (Tool::BuildFleet, "5", "Fleet", Some(FLEET_COST), Some(fleets), true),
-                            (Tool::RaiseScout, "6", "Scout", Some(SCOUT_COST), Some(scouts), true),
-                            (Tool::BuildRoad, "7", road_name, None, None, road_tier.is_some()),
+                            (Tool::FoundCity, "2", "City / Port", Some(CITY_COST), None, true),
+                            (Tool::RaiseArmy, "3", "Army", Some(ARMY_MUSTER_START_GOLD), Some(armies), true),
+                            (Tool::BuildFleet, "4", "Fleet", Some(FLEET_COST), Some(fleets), true),
+                            (Tool::RaiseScout, "5", "Scout", Some(SCOUT_COST), Some(scouts), true),
+                            (Tool::BuildRoad, "6", road_name, None, None, road_tier.is_some()),
                         ];
                         for (tool, key, name, cost, count, unlocked) in specs {
                             let active = self.tool == tool;
+                            let accent = tool.accent();
                             let afford = unlocked && cost.map_or(true, |c| treasury >= c);
                             let mut lbl = format!("[{key}] {name}");
-                            if let Some(c) = cost {
+                            if tool == Tool::RaiseArmy {
+                                lbl.push_str(&format!("  {ARMY_GOLD_PER_K:.0}g/k"));
+                            } else if let Some(c) = cost {
                                 lbl.push_str(&format!("  {c:.0}g"));
                             }
                             if let Some(n) = count {
                                 lbl.push_str(&format!(" ({n})"));
                             }
                             let text_col = if active {
-                                TEXT_HEAD
+                                Color32::WHITE
                             } else if !afford {
                                 TEXT_DIM
                             } else {
                                 TEXT_BODY
                             };
                             let fill = if active {
-                                Color32::from_rgba_unmultiplied(156, 126, 62, 130)
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 115)
                             } else {
                                 PILL_BG
                             };
-                            let stroke = Stroke::new(if active { 1.3 } else { 1.0 }, if active { BRASS } else { EDGE_DIM });
+                            let stroke = Stroke::new(if active { 1.8 } else { 1.0 }, if active { accent } else { EDGE_DIM });
                             let tip = if unlocked {
                                 tool.hint()
                             } else {
@@ -4598,11 +4737,6 @@ impl App {
                             }
                             if let Some(att) = ci.siege_by.filter(|_| ci.siege > 0.0) {
                                 active_sieges.push((ci.lat, ci.lon, Selection::City(ci.id), ci.name.clone(), att));
-                            }
-                        }
-                        for pt in &c.ports {
-                            if let Some(att) = pt.siege_by.filter(|_| pt.siege > 0.0) {
-                                active_sieges.push((pt.land_lat, pt.land_lon, Selection::Port(pt.id), pt.name.clone(), att));
                             }
                         }
                         for a in &c.armies {
@@ -4747,7 +4881,7 @@ impl App {
                     let fleets: Vec<_> = c.fleets.iter().filter(|f| f.owner == me).collect();
                     let scouts: Vec<_> = c.scouts.iter().filter(|s| s.owner == me).collect();
                     let cities: Vec<_> = c.cities.iter().filter(|ci| ci.owner == me).collect();
-                    let ports: Vec<_> = c.ports.iter().filter(|p| p.owner == me).collect();
+                    let coastal_cnt = cities.iter().filter(|ci| ci.is_port()).count();
 
                     egui::ScrollArea::vertical().id_source("outliner_scroll").max_height(420.0).show(ui, |ui| {
                         // Armies section
@@ -4759,7 +4893,15 @@ impl App {
                             for a in &armies {
                                 let sel = Selection::Army(a.id);
                                 let active = self.selection.is_unit_selected(PursuitTarget::Army(a.id));
-                                let (tag, col) = if a.in_combat {
+                                let (tag, col) = if let Some(m) = a.muster {
+                                    if m.paused {
+                                        ("PAUSED", TEXT_DIM)
+                                    } else if m.stalled {
+                                        ("STALL", BAD)
+                                    } else {
+                                        ("RAISE", WARN)
+                                    }
+                                } else if a.in_combat {
                                     ("FIGHT", BAD)
                                 } else if a.merge_into.is_some() {
                                     ("MERGE", Color32::from_rgb(130, 225, 220))
@@ -4784,7 +4926,12 @@ impl App {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         posture_pip_ui(ui, a.posture);
                                         ui.label(RichText::new(tag).small().strong().color(col));
-                                        ui.label(RichText::new(fmt_men(a.men_k)).small().monospace().color(TEXT_HEAD));
+                                        let men_lbl = if let Some(m) = a.muster {
+                                            format!("{}/{}", fmt_men(a.men_k), fmt_men(m.target_men_k))
+                                        } else {
+                                            fmt_men(a.men_k)
+                                        };
+                                        ui.label(RichText::new(men_lbl).small().monospace().color(TEXT_HEAD));
                                     });
                                 });
                             }
@@ -4860,13 +5007,13 @@ impl App {
                             }
                         }
 
-                        // Cities & Ports section (collapsed by default, besieged always show!)
+                        // Cities section (coastal ports marked with `⚓`)
                         ui.add_space(3.0);
                         let site_hdr = format!(
-                            "{} Cities & Ports ({}/{})",
+                            "{} Cities ({} · {} ports)",
                             if self.hud.outliner_sites { "v" } else { ">" },
                             cities.len(),
-                            ports.len()
+                            coastal_cnt
                         );
                         if ui.selectable_label(false, RichText::new(site_hdr).small().strong().color(TEXT_HEAD)).clicked() {
                             self.hud.outliner_sites = !self.hud.outliner_sites;
@@ -4875,36 +5022,41 @@ impl App {
                             for ci in &cities {
                                 let sel = Selection::City(ci.id);
                                 let active = self.selection == sel;
-                                let tag = if ci.is_capital { format!("* {}", ci.name) } else { ci.name.clone() };
+                                let prefix = match (ci.is_capital, ci.is_port()) {
+                                    (true, true) => "★⚓ ",
+                                    (true, false) => "★ ",
+                                    (false, true) => "⚓ ",
+                                    (false, false) => "",
+                                };
+                                let tag = format!("{prefix}{}", ci.name);
+                                let name_col = if active {
+                                    Color32::WHITE
+                                } else if ci.is_port() {
+                                    Color32::from_rgb(188, 222, 248)
+                                } else {
+                                    TEXT_BODY
+                                };
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .selectable_label(active, RichText::new(truncate(&tag, 18)).small().color(if active { Color32::WHITE } else { TEXT_BODY }))
+                                        .selectable_label(active, RichText::new(truncate(&tag, 18)).small().color(name_col))
                                         .clicked()
                                     {
                                         focus_pick = Some((ci.lat, ci.lon, sel, false));
                                     }
-                                    if ci.siege > 0.0 {
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ci.siege > 0.0 {
                                             ui.label(RichText::new("SIEGE").small().strong().color(BAD));
-                                        });
-                                    }
-                                });
-                            }
-                            for p in &ports {
-                                let sel = Selection::Port(p.id);
-                                let active = self.selection == sel;
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(active, RichText::new(format!("^ {}", truncate(&p.name, 16))).small().color(if active { Color32::WHITE } else { Color32::from_rgb(175, 210, 245) }))
-                                        .clicked()
-                                    {
-                                        focus_pick = Some((p.land_lat, p.land_lon, sel, false));
-                                    }
-                                    if p.blockade > 0.35 {
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        } else if ci.harbour.as_ref().is_some_and(|h| h.blockade > 0.35) {
                                             ui.label(RichText::new("BLOCK").small().strong().color(WARN));
-                                        });
-                                    }
+                                        } else if !ci.building_queue.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("+{}", ci.building_queue.len() + 1))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(BRASS),
+                                            );
+                                        }
+                                    });
                                 });
                             }
                         }
@@ -4975,7 +5127,6 @@ impl App {
     fn alert_selection(site: Option<AlertSite>) -> Option<Selection> {
         match site? {
             AlertSite::City(id) => Some(Selection::City(id)),
-            AlertSite::Port(id) => Some(Selection::Port(id)),
             AlertSite::Army(id) => Some(Selection::Army(id)),
         }
     }
@@ -5656,26 +5807,48 @@ impl App {
             DeclineProp(u32),
             ClearTarget,
         }
+        enum CityCmd {
+            Build(u32, CityBuilding),
+            MassBuild(CityBuilding, Vec<u32>),
+            CancelActive(u32),
+            CancelQueued(u32, usize),
+        }
         let mut dip_cmd: Option<DipCmd> = None;
+        let mut city_cmd: Option<CityCmd> = None;
+        let mut select_city: Option<u32> = None;
         let mut take_cmd_pid: Option<usize> = None;
         let obs = self.is_observer();
         let me = self.player();
+        if obs && self.hud.ledger_tab == LedgerTab::Cities {
+            self.hud.ledger_tab = LedgerTab::Powers;
+        }
+        let screen = ctx.screen_rect();
+        let win_w = (screen.width() - 64.0).clamp(620.0, 960.0);
+        let win_h = (screen.height() - 120.0).clamp(400.0, 620.0);
         egui::Window::new(RichText::new("IMPERIAL LEDGER & DIPLOMACY").strong().color(TEXT_HEAD))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .order(egui::Order::Foreground)
-            .default_size([680.0, 400.0])
-            .anchor(Align2::CENTER_CENTER, [0.0, -10.0])
+            .default_size([win_w, win_h])
+            .min_size([620.0, 380.0])
+            .anchor(Align2::CENTER_CENTER, [0.0, -8.0])
             .frame(card_frame(CARD_BG, BRASS, egui::Margin::same(14.0)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, lbl) in [
+                ui.horizontal_wrapped(|ui| {
+                    let mut tabs: Vec<(LedgerTab, &str)> = vec![
                         (LedgerTab::Diplomacy, if obs { "Wars & Pacts" } else { "Diplomacy" }),
+                        (LedgerTab::Relations, "Relations Graph [G]"),
+                    ];
+                    if !obs {
+                        tabs.push((LedgerTab::Cities, "Cities & Upgrades [B]"));
+                    }
+                    tabs.extend([
                         (LedgerTab::Powers, "Great Powers"),
                         (LedgerTab::Trade, "Trade & Lanes"),
                         (LedgerTab::Chronicle, "Chronicle"),
-                    ] {
+                    ]);
+                    for (tab, lbl) in tabs {
                         let active = self.hud.ledger_tab == tab;
                         if ui
                             .add(
@@ -5694,7 +5867,8 @@ impl App {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().id_source("ledger_body").auto_shrink([false, false]).show(ui, |ui| {
+                let use_outer_scroll = !matches!(self.hud.ledger_tab, LedgerTab::Relations | LedgerTab::Cities);
+                let mut render_body = |ui: &mut egui::Ui| {
                     match self.hud.ledger_tab {
                         LedgerTab::Diplomacy if obs => {
                             let c = &self.campaign;
@@ -6182,7 +6356,7 @@ impl App {
                                         }
                                     } else {
                                         ui.label(
-                                            RichText::new("None — select a hostile City or Port and click 'Mark Allied Target'")
+                                            RichText::new("None — select a hostile City and click 'Mark Allied Target'")
                                                 .small()
                                                 .color(TEXT_DIM),
                                         );
@@ -6236,7 +6410,7 @@ impl App {
                                         ui.label(RichText::new(format!("{:.0}k", p.land_mass)).monospace());
                                         ui.label(RichText::new(format!("{:.0}k", p.sea_mass)).monospace());
                                         ui.label(RichText::new(format!("{}", c.cities.iter().filter(|x| x.owner == i).count())).monospace());
-                                        ui.label(RichText::new(format!("{}", c.ports.iter().filter(|x| x.owner == i).count())).monospace());
+                                        ui.label(RichText::new(format!("{}", c.cities.iter().filter(|x| x.owner == i && x.is_port()).count())).monospace());
                                         ui.label(RichText::new(format!("{:.0}g", p.treasury)).monospace().color(Color32::from_rgb(245, 214, 120)));
                                         let ncol = if p.net_income >= 0.0 { GOOD } else { BAD };
                                         ui.label(RichText::new(format!("{:+.2}", p.net_income)).monospace().color(ncol));
@@ -6260,6 +6434,1293 @@ impl App {
                         LedgerTab::Trade => {
                             self.lanes_section(ui);
                         }
+                        LedgerTab::Cities => {
+                            let c = &self.campaign;
+                            let treasury = c.polities[me].treasury;
+                            let net = c.polities[me].net_income;
+                            let my_cities: Vec<&City> = c.cities.iter().filter(|ci| ci.owner == me).collect();
+                            let total_cities = my_cities.len();
+                            let coastal_cities = my_cities.iter().filter(|ci| ci.is_port()).count();
+                            let active_builds = my_cities.iter().filter(|ci| ci.building_in_progress.is_some()).count();
+                            let queued_builds: usize = my_cities.iter().map(|ci| ci.building_queue.len()).sum();
+
+                            // Top summary & filter/sort controls.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Treasury {:.0}g", treasury))
+                                        .strong()
+                                        .monospace()
+                                        .color(Color32::from_rgb(245, 214, 120)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("({net:+.2}/d)"))
+                                        .small()
+                                        .monospace()
+                                        .color(if net >= 0.0 { GOOD } else { BAD }),
+                                );
+                                ui.label(RichText::new("•").color(TEXT_DIM));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{total_cities} cities ({coastal_cities} coastal)  •  {active_builds} building, {queued_builds} queued"
+                                    ))
+                                    .small()
+                                    .color(TEXT_BODY),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Filter:").small().strong().color(BRASS));
+                                for (f, lbl) in [
+                                    (CityFilter::All, "All"),
+                                    (CityFilter::Coastal, "Coastal"),
+                                    (CityFilter::Inland, "Inland"),
+                                    (CityFilter::Idle, "Idle"),
+                                    (CityFilter::Unfortified, "Unfortified"),
+                                ] {
+                                    let active = self.hud.city_filter == f;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl).small().color(if active { TEXT_HEAD } else { TEXT_DIM }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(1.0, if active { BRASS } else { EDGE_DIM })),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.hud.city_filter = f;
+                                    }
+                                }
+                                ui.add_space(10.0);
+                                ui.label(RichText::new("Sort:").small().strong().color(BRASS));
+                                for (s, lbl) in [
+                                    (CitySort::Size, "Size"),
+                                    (CitySort::Basin, "Basin"),
+                                    (CitySort::Name, "Name"),
+                                    (CitySort::Coastal, "Coastal"),
+                                ] {
+                                    let active = self.hud.city_sort == s;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl).small().color(if active { TEXT_HEAD } else { TEXT_DIM }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(64, 96, 138, 130)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(1.0, if active { Color32::from_rgb(130, 195, 240) } else { EDGE_DIM })),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.hud.city_sort = s;
+                                    }
+                                }
+                            });
+
+                            let mut filtered: Vec<&City> = my_cities
+                                .into_iter()
+                                .filter(|ci| match self.hud.city_filter {
+                                    CityFilter::All => true,
+                                    CityFilter::Coastal => ci.is_port(),
+                                    CityFilter::Inland => !ci.is_port(),
+                                    CityFilter::Idle => ci.building_in_progress.is_none() && ci.building_queue.is_empty(),
+                                    CityFilter::Unfortified => !ci.has_or_queued(CityBuilding::Fortress),
+                                })
+                                .collect();
+                            match self.hud.city_sort {
+                                CitySort::Size => filtered.sort_by(|a, b| {
+                                    b.is_capital
+                                        .cmp(&a.is_capital)
+                                        .then_with(|| b.size.total_cmp(&a.size))
+                                        .then_with(|| a.name.cmp(&b.name))
+                                }),
+                                CitySort::Basin => filtered.sort_by(|a, b| {
+                                    b.basin_wealth
+                                        .total_cmp(&a.basin_wealth)
+                                        .then_with(|| b.size.total_cmp(&a.size))
+                                }),
+                                CitySort::Name => filtered.sort_by(|a, b| a.name.cmp(&b.name)),
+                                CitySort::Coastal => filtered.sort_by(|a, b| {
+                                    b.is_port()
+                                        .cmp(&a.is_port())
+                                        .then_with(|| b.size.total_cmp(&a.size))
+                                        .then_with(|| a.name.cmp(&b.name))
+                                }),
+                            }
+
+                            // Mass-Upgrade action strip for currently filtered cities.
+                            ui.add_space(6.0);
+                            card_frame(
+                                Color32::from_rgba_unmultiplied(15, 22, 34, 225),
+                                EDGE_DIM,
+                                egui::Margin::symmetric(10.0, 7.0),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("MASS BUILD / QUEUE ({} shown):", filtered.len()))
+                                            .small()
+                                            .strong()
+                                            .color(BRASS),
+                                    );
+                                    for b in CityBuilding::ALL {
+                                        let tech_ok = b.required_tech().map_or(true, |t| c.polities[me].tech.has(t));
+                                        let eligible: Vec<u32> = if tech_ok {
+                                            filtered
+                                                .iter()
+                                                .filter(|ci| {
+                                                    !ci.has_or_queued(b)
+                                                        && (!b.requires_port() || ci.is_port())
+                                                        && ci.size >= b.min_city_size()
+                                                        && b.requires_building().map_or(true, |req| ci.has_or_queued(req))
+                                                })
+                                                .map(|ci| ci.id)
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let afford = if b.cost() > 0.0 {
+                                            ((treasury / b.cost()).floor().max(0.0) as usize).min(eligible.len())
+                                        } else {
+                                            eligible.len()
+                                        };
+                                        let batch_cost = afford as f32 * b.cost();
+                                        let is_harbour = b.requires_port();
+                                        let tag = if is_harbour {
+                                            format!("⚓{}", b.short_tag())
+                                        } else {
+                                            b.short_tag().to_string()
+                                        };
+                                        let btn_lbl = if !tech_ok {
+                                            format!("{tag} 🔒")
+                                        } else if eligible.is_empty() {
+                                            format!("{tag} ✓")
+                                        } else if afford > 0 {
+                                            format!("{tag} ×{afford} ({batch_cost:.0}g)")
+                                        } else {
+                                            format!("{tag} 0/{}", eligible.len())
+                                        };
+                                        let enabled = tech_ok && afford > 0;
+                                        let accent = if is_harbour {
+                                            Color32::from_rgb(122, 214, 242)
+                                        } else {
+                                            BRASS
+                                        };
+                                        let fill = if enabled {
+                                            if is_harbour {
+                                                Color32::from_rgba_unmultiplied(24, 64, 84, 210)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(88, 72, 34, 200)
+                                            }
+                                        } else {
+                                            PILL_BG
+                                        };
+                                        let resp = ui.add_enabled(
+                                            enabled,
+                                            egui::Button::new(
+                                                RichText::new(btn_lbl)
+                                                    .small()
+                                                    .strong()
+                                                    .color(if enabled { TEXT_HEAD } else { TEXT_DIM }),
+                                            )
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0, if enabled { accent } else { EDGE_DIM })),
+                                        );
+                                        if resp.clicked() {
+                                            city_cmd = Some(CityCmd::MassBuild(b, eligible.iter().copied().take(afford).collect()));
+                                        }
+                                        if enabled {
+                                            resp.on_hover_text(format!(
+                                                "{} ({:.0}g, {:.0}d each)\n{}\nClick to start/queue in {afford} cities ({batch_cost:.0}g total)",
+                                                b.label(),
+                                                b.cost(),
+                                                b.build_days(),
+                                                b.summary(),
+                                            ));
+                                        } else {
+                                            let why = if let Some(req) = b.required_tech().filter(|_| !tech_ok) {
+                                                format!("Requires {} technology", req.label())
+                                            } else if eligible.is_empty() {
+                                                format!("No eligible filtered cities need {}", b.label())
+                                            } else {
+                                                format!(
+                                                    "Need {:.0}g per {} (treasury {:.0}g)",
+                                                    b.cost(),
+                                                    b.label(),
+                                                    treasury
+                                                )
+                                            };
+                                            resp.on_disabled_hover_text(format!("{}\n{}", b.summary(), why));
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(6.0);
+                            if filtered.is_empty() {
+                                ui.label(RichText::new("No cities match the current filter.").color(TEXT_DIM));
+                            } else {
+                                egui::ScrollArea::both()
+                                    .id_source("mass_cities_matrix")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("mass_city_upgrades_grid")
+                                            .num_columns(3 + CityBuilding::ALL.len())
+                                            .spacing([6.0, 5.0])
+                                            .striped(true)
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("City").small().strong().color(BRASS));
+                                                ui.label(RichText::new("Size").small().strong().color(BRASS));
+                                                ui.label(RichText::new("Active / Queue").small().strong().color(BRASS));
+                                                for b in CityBuilding::ALL {
+                                                    let hdr_col = if b.requires_port() {
+                                                        Color32::from_rgb(122, 214, 242)
+                                                    } else {
+                                                        BRASS
+                                                    };
+                                                    let hdr = if b.requires_port() {
+                                                        format!("⚓{}", b.short_tag())
+                                                    } else {
+                                                        b.short_tag().to_string()
+                                                    };
+                                                    ui.label(RichText::new(hdr).small().strong().color(hdr_col))
+                                                        .on_hover_text(format!(
+                                                            "{} — {:.0}g, {:.0}d\n{}",
+                                                            b.label(),
+                                                            b.cost(),
+                                                            b.build_days(),
+                                                            b.summary()
+                                                        ));
+                                                }
+                                                ui.end_row();
+
+                                                for ci in filtered {
+                                                    let mut cname = String::new();
+                                                    if ci.is_capital {
+                                                        cname.push_str("★ ");
+                                                    }
+                                                    if ci.is_port() {
+                                                        cname.push_str("⚓ ");
+                                                    }
+                                                    cname.push_str(&ci.name);
+                                                    let name_col = if ci.is_port() {
+                                                        Color32::from_rgb(176, 232, 248)
+                                                    } else {
+                                                        TEXT_HEAD
+                                                    };
+                                                    if ui
+                                                        .selectable_label(false, RichText::new(cname).small().strong().color(name_col))
+                                                        .on_hover_text("Click to pan & select this city on the globe")
+                                                        .clicked()
+                                                    {
+                                                        focus_capital = Some((ci.lat, ci.lon));
+                                                        select_city = Some(ci.id);
+                                                    }
+
+                                                    let tier = ci.tier_label();
+                                                    let levy_k = c
+                                                        .city_raiseable_army_k(&self.snapshot, me, ci.id)
+                                                        .map_or(0.0, |x| x.0);
+                                                    ui.label(RichText::new(format!("{:.2}", ci.size)).small().monospace().color(TEXT_BODY))
+                                                        .on_hover_text(format!(
+                                                            "{tier}  •  Basin wealth {:.2}  •  Raiseable army ~{levy_k:.0}k",
+                                                            ci.basin_wealth
+                                                        ));
+
+                                                    let status_txt = if let Some(proj) = &ci.building_in_progress {
+                                                        let pct = (proj.progress() * 100.0).round() as i32;
+                                                        if ci.building_queue.is_empty() {
+                                                            format!("{} {pct}%", proj.item.short_tag())
+                                                        } else {
+                                                            format!("{} {pct}% +{}q", proj.item.short_tag(), ci.building_queue.len())
+                                                        }
+                                                    } else {
+                                                        "Idle".to_string()
+                                                    };
+                                                    let status_col = if ci.building_in_progress.is_some() {
+                                                        Color32::from_rgb(245, 214, 120)
+                                                    } else {
+                                                        TEXT_DIM
+                                                    };
+                                                    ui.label(RichText::new(status_txt).small().monospace().color(status_col));
+
+                                                    for b in CityBuilding::ALL {
+                                                        if ci.has_building(b) {
+                                                            ui.label(RichText::new("✓").small().strong().color(GOOD))
+                                                                .on_hover_text(format!("{} built in {}", b.label(), ci.name));
+                                                        } else if let Some(proj) =
+                                                            ci.building_in_progress.as_ref().filter(|p| p.item == b)
+                                                        {
+                                                            let pct = (proj.progress() * 100.0).round() as i32;
+                                                            let btn = ui.add(
+                                                                egui::Button::new(
+                                                                    RichText::new(format!("{pct}%")).small().monospace().color(Color32::from_rgb(255, 224, 130)),
+                                                                )
+                                                                .fill(Color32::from_rgba_unmultiplied(115, 86, 26, 170))
+                                                                .stroke(Stroke::new(1.0, WARN)),
+                                                            );
+                                                            if btn
+                                                                .on_hover_text(format!(
+                                                                    "Building {} ({:.0}/{:.0}d) — click to cancel (50% remaining refund)",
+                                                                    b.label(),
+                                                                    (proj.total_days - proj.remaining_days).max(0.0),
+                                                                    proj.total_days
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                city_cmd = Some(CityCmd::CancelActive(ci.id));
+                                                            }
+                                                        } else if let Some(qidx) =
+                                                            ci.building_queue.iter().position(|&q| q == b)
+                                                        {
+                                                            let btn = ui.add(
+                                                                egui::Button::new(
+                                                                    RichText::new(format!("#{}", qidx + 1))
+                                                                        .small()
+                                                                        .monospace()
+                                                                        .color(Color32::from_rgb(168, 226, 252)),
+                                                                )
+                                                                .fill(Color32::from_rgba_unmultiplied(28, 66, 94, 175))
+                                                                .stroke(Stroke::new(1.0, Color32::from_rgb(102, 188, 232))),
+                                                            );
+                                                            if btn
+                                                                .on_hover_text(format!(
+                                                                    "{} queued (#{}) — click to remove from queue (100% refund)",
+                                                                    b.label(),
+                                                                    qidx + 1
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                city_cmd = Some(CityCmd::CancelQueued(ci.id, qidx));
+                                                            }
+                                                        } else if b.requires_port() && !ci.is_port() {
+                                                            ui.label(RichText::new("·").small().color(Color32::from_rgb(72, 82, 96)))
+                                                                .on_hover_text("Inland city — harbour works require coastline");
+                                                        } else {
+                                                            let can = c.can_build_city_upgrade(me, ci.id, b);
+                                                            let busy = ci.building_in_progress.is_some();
+                                                            let lbl = if busy {
+                                                                format!("+Q {:.0}", b.cost())
+                                                            } else {
+                                                                format!("{:.0}g", b.cost())
+                                                            };
+                                                            let btn = ui.add_enabled(
+                                                                can.is_ok(),
+                                                                egui::Button::new(
+                                                                    RichText::new(if can.is_ok() { lbl } else { "—".to_string() })
+                                                                        .small()
+                                                                        .monospace()
+                                                                        .color(if can.is_ok() { TEXT_HEAD } else { TEXT_DIM }),
+                                                                )
+                                                                .fill(if can.is_ok() {
+                                                                    Color32::from_rgba_unmultiplied(32, 46, 66, 210)
+                                                                } else {
+                                                                    Color32::from_rgba_unmultiplied(20, 24, 32, 120)
+                                                                })
+                                                                .stroke(Stroke::new(
+                                                                    1.0,
+                                                                    if can.is_ok() {
+                                                                        if busy { Color32::from_rgb(106, 174, 218) } else { BRASS_DIM }
+                                                                    } else {
+                                                                        EDGE_DIM
+                                                                    },
+                                                                )),
+                                                            );
+                                                            if btn.clicked() {
+                                                                city_cmd = Some(CityCmd::Build(ci.id, b));
+                                                            }
+                                                            match can {
+                                                                Ok(_) => {
+                                                                    let verb = if busy { "Queue" } else { "Build" };
+                                                                    btn.on_hover_text(format!(
+                                                                        "{verb} {} in {} ({:.0}g, {:.0}d)\n{}",
+                                                                        b.label(),
+                                                                        ci.name,
+                                                                        b.cost(),
+                                                                        b.build_days(),
+                                                                        b.summary()
+                                                                    ));
+                                                                }
+                                                                Err(why) => {
+                                                                    btn.on_disabled_hover_text(format!("{}\n{why}", b.label()));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+                        LedgerTab::Relations => {
+                            let c = &self.campaign;
+                            let n = c.polities.len();
+                            let alive_all: Vec<usize> = (0..n).filter(|&i| c.polities[i].alive).collect();
+
+                            // Keep focused polity valid.
+                            if self.hud.rel_focus.is_some_and(|f| f >= n || !c.polities[f].alive) {
+                                self.hud.rel_focus = None;
+                            }
+                            let default_focus = if !obs && c.polities.get(me).is_some_and(|p| p.alive) {
+                                Some(me)
+                            } else {
+                                alive_all
+                                    .iter()
+                                    .copied()
+                                    .max_by(|&a, &b| c.polities[a].land_mass.total_cmp(&c.polities[b].land_mass))
+                            };
+                            let inspected = self.hud.rel_focus.or(default_focus);
+
+                            // Controls row: layout, scope, edge layer toggles.
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Layout:").small().strong().color(BRASS));
+                                for (web, lbl) in [(false, "Geo Ring"), (true, "Force Web")] {
+                                    let active = self.hud.rel_web_layout == web;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl).small().color(if active { TEXT_HEAD } else { TEXT_DIM }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(1.0, if active { BRASS } else { EDGE_DIM })),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.hud.rel_web_layout = web;
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Scope:").small().strong().color(BRASS));
+                                for (sc, lbl) in [
+                                    (RelGraphScope::Auto, "Auto"),
+                                    (RelGraphScope::All, "All"),
+                                    (RelGraphScope::Top16, "Top 16"),
+                                    (RelGraphScope::FocusWeb, "Focus Web"),
+                                ] {
+                                    let active = self.hud.rel_scope == sc;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl).small().color(if active { TEXT_HEAD } else { TEXT_DIM }),
+                                            )
+                                            .fill(if active {
+                                                Color32::from_rgba_unmultiplied(54, 88, 128, 135)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                if active { Color32::from_rgb(132, 198, 245) } else { EDGE_DIM },
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.hud.rel_scope = sc;
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.checkbox(&mut self.hud.rel_show_wars, RichText::new("Wars").small().color(BAD));
+                                ui.checkbox(&mut self.hud.rel_show_allies, RichText::new("Allies").small().color(GOOD));
+                                ui.checkbox(&mut self.hud.rel_show_truces, RichText::new("Truces").small().color(WARN));
+                                ui.checkbox(
+                                    &mut self.hud.rel_show_tensions,
+                                    RichText::new("Tensions").small().color(Color32::from_rgb(235, 138, 68)),
+                                );
+                                ui.checkbox(
+                                    &mut self.hud.rel_show_cordial,
+                                    RichText::new("Cordial").small().color(Color32::from_rgb(112, 188, 232)),
+                                );
+                            });
+                            ui.add_space(4.0);
+
+                            // Determine visible node subset according to RelGraphScope.
+                            let effective_scope = match self.hud.rel_scope {
+                                RelGraphScope::Auto if alive_all.len() <= 18 => RelGraphScope::All,
+                                RelGraphScope::Auto => RelGraphScope::Top16,
+                                other => other,
+                            };
+                            let mut visible: Vec<usize> = match effective_scope {
+                                RelGraphScope::All | RelGraphScope::Auto => alive_all.clone(),
+                                RelGraphScope::Top16 => {
+                                    let mut ranked = alive_all.clone();
+                                    ranked.sort_by(|&a, &b| {
+                                        let pa = c.polities[a].land_mass + c.polities[a].sea_mass * 0.45;
+                                        let pb = c.polities[b].land_mass + c.polities[b].sea_mass * 0.45;
+                                        pb.total_cmp(&pa)
+                                    });
+                                    let mut out: Vec<usize> = ranked.into_iter().take(16).collect();
+                                    for must in [(!obs).then_some(me), self.hud.rel_focus].into_iter().flatten() {
+                                        if c.polities.get(must).is_some_and(|p| p.alive) && !out.contains(&must) {
+                                            out.push(must);
+                                        }
+                                    }
+                                    out
+                                }
+                                RelGraphScope::FocusWeb => {
+                                    let anchor = inspected.unwrap_or(0);
+                                    let mut out = vec![anchor];
+                                    let mut peers: Vec<(usize, f32)> = alive_all
+                                        .iter()
+                                        .copied()
+                                        .filter(|&i| i != anchor)
+                                        .filter_map(|i| {
+                                            let st = c.dip_state(anchor, i);
+                                            let tr = c.truce_remaining(anchor, i);
+                                            let fr = c.border_friction(anchor, i);
+                                            let op = c.opinion(anchor, i);
+                                            let score = match st {
+                                                DipState::War => 1000.0 + fr,
+                                                DipState::Alliance => 800.0 + op,
+                                                DipState::Peace if tr > 0.5 => 500.0 + tr as f32,
+                                                DipState::Peace if fr >= 6.0 || op.abs() >= 12.0 => fr * 4.0 + op.abs(),
+                                                _ => return None,
+                                            };
+                                            Some((i, score))
+                                        })
+                                        .collect();
+                                    peers.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                    out.extend(peers.into_iter().take(17).map(|(i, _)| i));
+                                    out
+                                }
+                            };
+
+                            // Capital geo anchor per polity for intuitive angular ordering.
+                            let cap_geo = |pid: usize| -> (f32, f32) {
+                                c.cities
+                                    .iter()
+                                    .find(|ci| ci.owner == pid && ci.is_capital)
+                                    .or_else(|| c.cities.iter().find(|ci| ci.owner == pid))
+                                    .map_or((0.0, 0.0), |ci| (ci.lat, ci.lon))
+                            };
+                            let (avg_lat, avg_lon) = if visible.is_empty() {
+                                (0.0, 0.0)
+                            } else {
+                                let (sl, so) = visible.iter().fold((0.0f32, 0.0f32), |(al, ao), &pid| {
+                                    let (la, lo) = cap_geo(pid);
+                                    (al + la, ao + lo)
+                                });
+                                (sl / visible.len() as f32, so / visible.len() as f32)
+                            };
+                            visible.sort_by(|&a, &b| {
+                                let (la, lo) = cap_geo(a);
+                                let (lb, lob) = cap_geo(b);
+                                let aa = (la - avg_lat).atan2(lo - avg_lon);
+                                let ab = (lb - avg_lat).atan2(lob - avg_lon);
+                                aa.total_cmp(&ab)
+                            });
+
+                            #[derive(Clone, Copy, PartialEq, Eq)]
+                            enum EdgeKind {
+                                War,
+                                Alliance,
+                                Truce,
+                                Tension,
+                                Cordial,
+                            }
+                            struct GraphEdge {
+                                u: usize, // index into visible
+                                v: usize,
+                                a: usize, // polity id
+                                b: usize,
+                                kind: EdgeKind,
+                                opinion: f32,
+                                friction: f32,
+                                truce: f64,
+                                days_in_state: f64,
+                            }
+
+                            let mut edges: Vec<GraphEdge> = Vec::new();
+                            let mut war_cnt = 0usize;
+                            let mut ally_cnt = 0usize;
+                            for u in 0..visible.len() {
+                                for v in (u + 1)..visible.len() {
+                                    let a = visible[u];
+                                    let b = visible[v];
+                                    let st = c.dip_state(a, b);
+                                    let truce = c.truce_remaining(a, b);
+                                    let friction = c.border_friction(a, b);
+                                    let opinion = c.opinion(a, b);
+                                    let since = c.relations.get(a).and_then(|r| r.get(b)).map_or(0.0, |r| r.changed_day);
+                                    let days_in_state = (c.sim_days - since).max(0.0);
+                                    let kind = match st {
+                                        DipState::War => {
+                                            war_cnt += 1;
+                                            if !self.hud.rel_show_wars { continue; }
+                                            EdgeKind::War
+                                        }
+                                        DipState::Alliance => {
+                                            ally_cnt += 1;
+                                            if !self.hud.rel_show_allies { continue; }
+                                            EdgeKind::Alliance
+                                        }
+                                        DipState::Peace if truce > 0.5 => {
+                                            if !self.hud.rel_show_truces { continue; }
+                                            EdgeKind::Truce
+                                        }
+                                        DipState::Peace if friction >= 10.0 || opinion <= -15.0 => {
+                                            if !self.hud.rel_show_tensions { continue; }
+                                            EdgeKind::Tension
+                                        }
+                                        DipState::Peace if opinion >= 15.0 => {
+                                            if !self.hud.rel_show_cordial { continue; }
+                                            EdgeKind::Cordial
+                                        }
+                                        DipState::Peace => continue,
+                                    };
+                                    edges.push(GraphEdge {
+                                        u,
+                                        v,
+                                        a,
+                                        b,
+                                        kind,
+                                        opinion,
+                                        friction,
+                                        truce,
+                                        days_in_state,
+                                    });
+                                }
+                            }
+
+                            // Split area: Graph canvas on left, Focused Nation sidebar on right.
+                            let avail = ui.available_size();
+                            let side_w = 248.0_f32.min((avail.x * 0.34).max(210.0));
+                            let canvas_w = (avail.x - side_w - 10.0).max(280.0);
+                            let canvas_h = (avail.y - 6.0).max(280.0);
+
+                            ui.horizontal_top(|ui| {
+                                // Left: interactive graph canvas.
+                                let (canvas_rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::click());
+                                let p = ui.painter_at(canvas_rect);
+                                p.rect_filled(canvas_rect, 6.0, Color32::from_rgba_unmultiplied(10, 15, 24, 240));
+                                p.rect_stroke(canvas_rect, 6.0, Stroke::new(1.0, EDGE_DIM));
+
+                                // Compute node positions & radii.
+                                let total_power: f32 = visible
+                                    .iter()
+                                    .map(|&pid| (c.polities[pid].land_mass + c.polities[pid].sea_mass * 0.45).max(1.0))
+                                    .sum::<f32>()
+                                    .max(1.0);
+                                let radii: Vec<f32> = visible
+                                    .iter()
+                                    .map(|&pid| {
+                                        let pw = (c.polities[pid].land_mass + c.polities[pid].sea_mass * 0.45).max(1.0);
+                                        let share = (pw / total_power).clamp(0.0, 1.0);
+                                        (10.0 + 24.0 * share.sqrt()).clamp(10.5, 22.0)
+                                    })
+                                    .collect();
+
+                                let pad_x = 58.0;
+                                let pad_top = 34.0;
+                                let pad_bot = 40.0;
+                                let center = Pos2::new(
+                                    canvas_rect.center().x,
+                                    canvas_rect.top() + pad_top + (canvas_rect.height() - pad_top - pad_bot) * 0.5,
+                                );
+                                let rx = ((canvas_rect.width() - pad_x * 2.0) * 0.5).max(60.0);
+                                let ry = ((canvas_rect.height() - pad_top - pad_bot) * 0.5).max(60.0);
+
+                                let mut pos: Vec<Pos2> = if visible.len() == 1 {
+                                    vec![center]
+                                } else {
+                                    (0..visible.len())
+                                        .map(|k| {
+                                            let ang = std::f32::consts::TAU * (k as f32 / visible.len() as f32)
+                                                - std::f32::consts::FRAC_PI_2;
+                                            Pos2::new(center.x + rx * ang.cos(), center.y + ry * ang.sin())
+                                        })
+                                        .collect()
+                                };
+
+                                if self.hud.rel_web_layout && visible.len() > 2 {
+                                    // Deterministic spring-force relaxation starting from the geographic ring.
+                                    let area = (rx * 2.0) * (ry * 2.0);
+                                    let k_ideal = (area / visible.len() as f32).sqrt().clamp(52.0, 150.0);
+                                    let mut pts: Vec<Vec2> = pos.iter().map(|pt| *pt - center).collect();
+                                    for iter in 0..48 {
+                                        let step = (1.0 - iter as f32 / 52.0) * 14.0 + 1.5;
+                                        let mut disp = vec![Vec2::ZERO; pts.len()];
+                                        for i in 0..pts.len() {
+                                            for j in (i + 1)..pts.len() {
+                                                let d = pts[i] - pts[j];
+                                                let dist = d.length().max(4.0);
+                                                let dir = d / dist;
+                                                let rep = (k_ideal * k_ideal) / dist;
+                                                disp[i] += dir * rep * 0.55;
+                                                disp[j] -= dir * rep * 0.55;
+                                            }
+                                            // Gentle gravity toward center.
+                                            disp[i] -= pts[i] * 0.08;
+                                        }
+                                        for e in &edges {
+                                            let d = pts[e.v] - pts[e.u];
+                                            let dist = d.length().max(4.0);
+                                            let dir = d / dist;
+                                            let weight = match e.kind {
+                                                EdgeKind::War => 1.35,
+                                                EdgeKind::Alliance => 1.25,
+                                                EdgeKind::Truce => 0.75,
+                                                EdgeKind::Tension => 0.45,
+                                                EdgeKind::Cordial => 0.35,
+                                            };
+                                            let attr = (dist * dist / k_ideal) * weight * 0.32;
+                                            disp[e.u] += dir * attr;
+                                            disp[e.v] -= dir * attr;
+                                        }
+                                        for i in 0..pts.len() {
+                                            let len = disp[i].length();
+                                            if len > 1e-3 {
+                                                pts[i] += disp[i] / len * len.min(step);
+                                            }
+                                            pts[i].x = pts[i].x.clamp(-rx, rx);
+                                            pts[i].y = pts[i].y.clamp(-ry, ry);
+                                        }
+                                    }
+                                    // Normalize spread cleanly into the canvas box.
+                                    let (mut min_x, mut max_x, mut min_y, mut max_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                    for pt in &pts {
+                                        min_x = min_x.min(pt.x);
+                                        max_x = max_x.max(pt.x);
+                                        min_y = min_y.min(pt.y);
+                                        max_y = max_y.max(pt.y);
+                                    }
+                                    let sx = ((max_x - min_x) * 0.5).max(1.0);
+                                    let sy = ((max_y - min_y) * 0.5).max(1.0);
+                                    let mx = (min_x + max_x) * 0.5;
+                                    let my = (min_y + max_y) * 0.5;
+                                    let scale = (rx / sx).min(ry / sy).clamp(0.6, 1.15);
+                                    for (i, pt) in pts.iter().enumerate() {
+                                        pos[i] = Pos2::new(
+                                            (center.x + (pt.x - mx) * scale).clamp(canvas_rect.left() + pad_x, canvas_rect.right() - pad_x),
+                                            (center.y + (pt.y - my) * scale).clamp(canvas_rect.top() + pad_top, canvas_rect.bottom() - pad_bot),
+                                        );
+                                    }
+                                }
+
+                                // Hit test pointer against nodes (priority) and curved edges.
+                                let ptr = resp.hover_pos();
+                                let mut hovered_node: Option<usize> = None;
+                                if let Some(mp) = ptr {
+                                    let mut best_d = f32::INFINITY;
+                                    for (idx, &pt) in pos.iter().enumerate() {
+                                        let d = pt.distance(mp);
+                                        if d <= radii[idx] + 6.0 && d < best_d {
+                                            best_d = d;
+                                            hovered_node = Some(idx);
+                                        }
+                                    }
+                                }
+
+                                let quad_pts = |p0: Pos2, p1: Pos2| -> Vec<Pos2> {
+                                    let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                                    let to_c = center - mid;
+                                    let ctrl = if to_c.length() > 4.0 {
+                                        mid + to_c * 0.18
+                                    } else {
+                                        let perp = Vec2::new(-(p1.y - p0.y), p1.x - p0.x).normalized();
+                                        mid + perp * 22.0
+                                    };
+                                    let steps = 14usize;
+                                    (0..=steps)
+                                        .map(|s| {
+                                            let t = s as f32 / steps as f32;
+                                            let u = 1.0 - t;
+                                            Pos2::new(
+                                                u * u * p0.x + 2.0 * u * t * ctrl.x + t * t * p1.x,
+                                                u * u * p0.y + 2.0 * u * t * ctrl.y + t * t * p1.y,
+                                            )
+                                        })
+                                        .collect()
+                                };
+
+                                let mut hovered_edge: Option<usize> = None;
+                                if hovered_node.is_none() {
+                                    if let Some(mp) = ptr {
+                                        let mut best_d = 9.0f32;
+                                        for (ei, e) in edges.iter().enumerate() {
+                                            let pts = quad_pts(pos[e.u], pos[e.v]);
+                                            for seg in pts.windows(2) {
+                                                let ab = seg[1] - seg[0];
+                                                let ab_len2 = ab.length_sq().max(1e-4);
+                                                let t = ((mp - seg[0]).dot(ab) / ab_len2).clamp(0.0, 1.0);
+                                                let proj = seg[0] + ab * t;
+                                                let d = proj.distance(mp);
+                                                if d < best_d {
+                                                    best_d = d;
+                                                    hovered_edge = Some(ei);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Handle click / double-click on graph nodes or background.
+                                if resp.double_clicked() {
+                                    if let Some(ni) = hovered_node {
+                                        let pid = visible[ni];
+                                        let (la, lo) = cap_geo(pid);
+                                        focus_capital = Some((la, lo));
+                                    }
+                                } else if resp.clicked() {
+                                    if let Some(ni) = hovered_node {
+                                        let pid = visible[ni];
+                                        self.hud.rel_focus = if self.hud.rel_focus == Some(pid) { None } else { Some(pid) };
+                                    } else {
+                                        self.hud.rel_focus = None;
+                                    }
+                                }
+
+                                let focus_pid = self.hud.rel_focus;
+                                let hover_pid = hovered_node.map(|ni| visible[ni]);
+                                let spotlight_pid = hover_pid.or(focus_pid);
+
+                                // Draw edges (secondary first, Wars & Alliances on top).
+                                let mut draw_order: Vec<usize> = (0..edges.len()).collect();
+                                draw_order.sort_by_key(|&ei| match edges[ei].kind {
+                                    EdgeKind::Cordial => 0,
+                                    EdgeKind::Tension => 1,
+                                    EdgeKind::Truce => 2,
+                                    EdgeKind::Alliance => 3,
+                                    EdgeKind::War => 4,
+                                });
+                                for ei in draw_order {
+                                    let e = &edges[ei];
+                                    let connected = spotlight_pid.map_or(true, |sp| e.a == sp || e.b == sp);
+                                    let is_hov = hovered_edge == Some(ei);
+                                    let alpha = if is_hov {
+                                        1.0
+                                    } else if connected {
+                                        0.86
+                                    } else {
+                                        0.14
+                                    };
+                                    let (base_col, base_w, dashed) = match e.kind {
+                                        EdgeKind::War => (Color32::from_rgb(236, 78, 72), 2.6, false),
+                                        EdgeKind::Alliance => (Color32::from_rgb(76, 214, 152), 2.4, false),
+                                        EdgeKind::Truce => (Color32::from_rgb(238, 192, 86), 1.8, true),
+                                        EdgeKind::Tension => (Color32::from_rgb(235, 138, 68), 1.5, true),
+                                        EdgeKind::Cordial => (Color32::from_rgb(104, 178, 224), 1.3, false),
+                                    };
+                                    let col = base_col.gamma_multiply(alpha);
+                                    let width = if is_hov {
+                                        base_w + 1.6
+                                    } else if spotlight_pid.is_some() && connected {
+                                        base_w + 0.7
+                                    } else {
+                                        base_w
+                                    };
+                                    let pts = quad_pts(pos[e.u], pos[e.v]);
+                                    if matches!(e.kind, EdgeKind::War | EdgeKind::Alliance) && (connected || is_hov) {
+                                        p.add(egui::Shape::line(
+                                            pts.clone(),
+                                            Stroke::new(width + 3.0, base_col.gamma_multiply(0.18)),
+                                        ));
+                                    }
+                                    if dashed {
+                                        for (si, seg) in pts.windows(2).enumerate() {
+                                            if si % 2 == 0 {
+                                                p.line_segment([seg[0], seg[1]], Stroke::new(width, col));
+                                            }
+                                        }
+                                    } else {
+                                        p.add(egui::Shape::line(pts, Stroke::new(width, col)));
+                                    }
+                                }
+
+                                // Draw nodes.
+                                for (idx, &pid) in visible.iter().enumerate() {
+                                    let pt = pos[idx];
+                                    let r = radii[idx];
+                                    let pol = &c.polities[pid];
+                                    let is_player = !obs && pid == me;
+                                    let is_focused = focus_pid == Some(pid);
+                                    let is_hovered = hovered_node == Some(idx);
+                                    let connected = spotlight_pid.map_or(true, |sp| {
+                                        sp == pid || edges.iter().any(|e| (e.a == sp && e.b == pid) || (e.b == sp && e.a == pid))
+                                    });
+                                    let fade = if connected || is_hovered || is_focused { 1.0 } else { 0.38 };
+
+                                    if is_focused || is_hovered {
+                                        p.circle_stroke(
+                                            pt,
+                                            r + 5.0,
+                                            Stroke::new(2.0, Color32::from_rgb(255, 226, 132).gamma_multiply(0.9)),
+                                        );
+                                    }
+                                    if is_player {
+                                        p.circle_stroke(pt, r + 2.6, Stroke::new(1.8, BRASS));
+                                    }
+                                    let fill = c32(pol.color, 0.94 * fade);
+                                    let rim = c32(lighten(pol.color, 0.55), 0.95 * fade);
+                                    p.circle_filled(pt, r, fill);
+                                    p.circle_stroke(pt, r, Stroke::new(1.6, rim));
+
+                                    // Short tag inside node + full name below.
+                                    let abbr: String = pol
+                                        .name
+                                        .split_whitespace()
+                                        .take(2)
+                                        .filter_map(|w| w.chars().next())
+                                        .collect::<String>()
+                                        .to_uppercase();
+                                    let abbr = if abbr.len() < 2 {
+                                        pol.name.chars().take(2).collect::<String>().to_uppercase()
+                                    } else {
+                                        abbr
+                                    };
+                                    p.text(
+                                        pt,
+                                        Align2::CENTER_CENTER,
+                                        abbr,
+                                        egui::FontId::proportional((r * 0.72).clamp(8.5, 12.5)),
+                                        Color32::WHITE.gamma_multiply(fade),
+                                    );
+                                    let label_col = if is_focused || is_hovered || is_player {
+                                        TEXT_HEAD
+                                    } else {
+                                        TEXT_BODY.gamma_multiply(fade)
+                                    };
+                                    let lbl_pos = Pos2::new(pt.x, pt.y + r + 8.0);
+                                    p.text(
+                                        lbl_pos,
+                                        Align2::CENTER_CENTER,
+                                        &pol.name,
+                                        egui::FontId::proportional(10.5),
+                                        label_col,
+                                    );
+                                }
+
+                                // Top-left graph status pill & bottom legend strip.
+                                p.text(
+                                    Pos2::new(canvas_rect.left() + 10.0, canvas_rect.top() + 12.0),
+                                    Align2::LEFT_CENTER,
+                                    format!(
+                                        "{} realms  •  {} wars  •  {} alliances   (click node to focus, double-click to pan)",
+                                        visible.len(),
+                                        war_cnt,
+                                        ally_cnt
+                                    ),
+                                    egui::FontId::proportional(10.5),
+                                    TEXT_DIM,
+                                );
+
+                                // Hover tooltip for hovered node or edge.
+                                if let Some(ni) = hovered_node {
+                                    let pid = visible[ni];
+                                    let pol = &c.polities[pid];
+                                    let n_cities = c.cities.iter().filter(|ci| ci.owner == pid).count();
+                                    let n_ports = c.cities.iter().filter(|ci| ci.owner == pid && ci.is_port()).count();
+                                    let w_cnt = alive_all.iter().filter(|&&o| o != pid && c.dip_state(pid, o) == DipState::War).count();
+                                    let a_cnt = alive_all.iter().filter(|&&o| o != pid && c.dip_state(pid, o) == DipState::Alliance).count();
+                                    resp.on_hover_ui_at_pointer(|ui| {
+                                        ui.label(
+                                            RichText::new(&pol.name)
+                                                .strong()
+                                                .color(c32(lighten(pol.color, 0.35), 1.0)),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}  •  {n_cities} cities ({n_ports} coastal)  •  {:.0}g",
+                                                c.polity_era(pid).label(),
+                                                pol.treasury
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("Wars: {w_cnt}  •  Alliances: {a_cnt}"))
+                                                .small()
+                                                .color(TEXT_DIM),
+                                        );
+                                        if !obs && pid != me {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Opinion w/ you: {:+.0}  •  Friction: {:.0}",
+                                                    c.opinion(me, pid),
+                                                    c.border_friction(me, pid)
+                                                ))
+                                                .small()
+                                                .color(TEXT_BODY),
+                                            );
+                                        }
+                                        ui.label(RichText::new("Click to spotlight  •  Double-click to pan").small().color(TEXT_DIM));
+                                    });
+                                } else if let Some(ei) = hovered_edge {
+                                    let e = &edges[ei];
+                                    let na = c.polity_name(e.a);
+                                    let nb = c.polity_name(e.b);
+                                    let (st_lbl, st_col) = match e.kind {
+                                        EdgeKind::War => (format!("AT WAR ({:.0}d)", e.days_in_state), BAD),
+                                        EdgeKind::Alliance => (format!("ALLIED ({:.0}d)", e.days_in_state), GOOD),
+                                        EdgeKind::Truce => (format!("TRUCE ({:.0}d left)", e.truce.ceil()), WARN),
+                                        EdgeKind::Tension => ("BORDER TENSION".to_string(), Color32::from_rgb(235, 138, 68)),
+                                        EdgeKind::Cordial => ("CORDIAL PEACE".to_string(), Color32::from_rgb(104, 178, 224)),
+                                    };
+                                    resp.on_hover_ui_at_pointer(|ui| {
+                                        ui.label(RichText::new(format!("{na}  ↔  {nb}")).strong().color(TEXT_HEAD));
+                                        ui.label(RichText::new(st_lbl).small().strong().color(st_col));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Opinion: {:+.0}  •  Border friction: {:.0}",
+                                                e.opinion, e.friction
+                                            ))
+                                            .small()
+                                            .monospace(),
+                                        );
+                                    });
+                                }
+
+                                // Right: Focused Nation Inspector sidebar.
+                                ui.add_space(6.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(side_w, canvas_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        card_frame(
+                                            Color32::from_rgba_unmultiplied(15, 20, 30, 232),
+                                            EDGE_DIM,
+                                            egui::Margin::same(10.0),
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.set_width((side_w - 22.0).max(180.0));
+                                            ui.set_min_height((canvas_h - 22.0).max(240.0));
+                                            if let Some(fid) = inspected {
+                                                let fp = &c.polities[fid];
+                                                let fcol = c32(lighten(fp.color, 0.35), 1.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(&fp.name).strong().color(fcol));
+                                                    if !obs && fid == me {
+                                                        ui.label(RichText::new("(you)").small().color(BRASS));
+                                                    }
+                                                });
+                                                let nc = c.cities.iter().filter(|ci| ci.owner == fid).count();
+                                                let np = c.cities.iter().filter(|ci| ci.owner == fid && ci.is_port()).count();
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}  •  {nc} cities ({np} coastal)",
+                                                        c.polity_era(fid).label()
+                                                    ))
+                                                    .small()
+                                                    .color(TEXT_DIM),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Land {:.0}k  •  Sea {:.0}k  •  {:.0}g",
+                                                        fp.land_mass, fp.sea_mass, fp.treasury
+                                                    ))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(TEXT_BODY),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui.small_button("Pan to Capital").clicked() {
+                                                        focus_capital = Some(cap_geo(fid));
+                                                    }
+                                                    if self.hud.rel_focus.is_some() && ui.small_button("Clear Focus").clicked() {
+                                                        self.hud.rel_focus = None;
+                                                    }
+                                                });
+
+                                                // Direct player diplomatic actions if inspecting a foreign nation.
+                                                if !obs && fid != me {
+                                                    ui.add_space(4.0);
+                                                    ui.separator();
+                                                    let st = c.dip_state(me, fid);
+                                                    let op = c.opinion(me, fid);
+                                                    let fr = c.border_friction(me, fid);
+                                                    ui.label(
+                                                        RichText::new(format!("With you: opinion {op:+.0}  •  friction {fr:.0}"))
+                                                            .small()
+                                                            .color(if op >= 15.0 { GOOD } else if op <= -15.0 { BAD } else { TEXT_BODY }),
+                                                    );
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        match st {
+                                                            DipState::Peace => {
+                                                                let (will_ally, ally_why) = c.will_accept_alliance(me, fid);
+                                                                let ab = ui.add_enabled(
+                                                                    will_ally,
+                                                                    egui::Button::new(RichText::new("Alliance").small().color(if will_ally { GOOD } else { TEXT_DIM })),
+                                                                );
+                                                                if ab.clicked() {
+                                                                    dip_cmd = Some(DipCmd::ProposeAlliance(fid));
+                                                                }
+                                                                ab.on_hover_text(&ally_why).on_disabled_hover_text(&ally_why);
+
+                                                                let sub_res = c.can_send_subsidy(me, fid);
+                                                                let sub_amt = c.proactive_subsidy_gold(me, fid);
+                                                                let sb = ui.add_enabled(
+                                                                    sub_res.is_ok(),
+                                                                    egui::Button::new(RichText::new(format!("Subsidize {sub_amt}g")).small()),
+                                                                );
+                                                                if sb.clicked() {
+                                                                    dip_cmd = Some(DipCmd::SendSubsidy(fid));
+                                                                }
+                                                                if let Err(why) = sub_res {
+                                                                    sb.on_disabled_hover_text(why);
+                                                                }
+
+                                                                let war_ok = c.can_declare_war(me, fid);
+                                                                let wb = ui.add_enabled(
+                                                                    war_ok.is_ok(),
+                                                                    egui::Button::new(RichText::new("Declare War").small().color(if war_ok.is_ok() { BAD } else { TEXT_DIM })),
+                                                                );
+                                                                if wb.clicked() {
+                                                                    dip_cmd = Some(DipCmd::DeclareWar(fid));
+                                                                }
+                                                                if let Err(why) = war_ok {
+                                                                    wb.on_disabled_hover_text(why);
+                                                                }
+                                                            }
+                                                            DipState::War => {
+                                                                let (will_peace, peace_why) = c.will_accept_peace(me, fid);
+                                                                let pb = ui.add_enabled(
+                                                                    will_peace,
+                                                                    egui::Button::new(RichText::new("Offer Peace").small().color(if will_peace { TEXT_HEAD } else { TEXT_DIM })),
+                                                                );
+                                                                if pb.clicked() {
+                                                                    dip_cmd = Some(DipCmd::OfferPeace(fid));
+                                                                }
+                                                                pb.on_hover_text(&peace_why).on_disabled_hover_text(&peace_why);
+                                                            }
+                                                            DipState::Alliance => {
+                                                                let sub_res = c.can_send_subsidy(me, fid);
+                                                                let sub_amt = c.proactive_subsidy_gold(me, fid);
+                                                                let sb = ui.add_enabled(
+                                                                    sub_res.is_ok(),
+                                                                    egui::Button::new(RichText::new(format!("Subsidize {sub_amt}g")).small()),
+                                                                );
+                                                                if sb.clicked() {
+                                                                    dip_cmd = Some(DipCmd::SendSubsidy(fid));
+                                                                }
+                                                                if let Err(why) = sub_res {
+                                                                    sb.on_disabled_hover_text(why);
+                                                                }
+                                                                if ui.button(RichText::new("Break Alliance").small().color(WARN)).clicked() {
+                                                                    dip_cmd = Some(DipCmd::BreakAlliance(fid));
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+
+                                                ui.add_space(4.0);
+                                                ui.separator();
+                                                egui::ScrollArea::vertical()
+                                                    .id_source("rel_focus_list")
+                                                    .auto_shrink([false, false])
+                                                    .show(ui, |ui| {
+                                                        let mut wars = Vec::new();
+                                                        let mut allies = Vec::new();
+                                                        let mut truces = Vec::new();
+                                                        let mut tensions = Vec::new();
+                                                        let mut cordial = Vec::new();
+                                                        for &o in &alive_all {
+                                                            if o == fid {
+                                                                continue;
+                                                            }
+                                                            match c.dip_state(fid, o) {
+                                                                DipState::War => wars.push(o),
+                                                                DipState::Alliance => allies.push(o),
+                                                                DipState::Peace => {
+                                                                    let tr = c.truce_remaining(fid, o);
+                                                                    let fr = c.border_friction(fid, o);
+                                                                    let op = c.opinion(fid, o);
+                                                                    if tr > 0.5 {
+                                                                        truces.push((o, tr));
+                                                                    } else if fr >= 10.0 || op <= -15.0 {
+                                                                        tensions.push((o, fr, op));
+                                                                    } else if op >= 15.0 {
+                                                                        cordial.push((o, op));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        tensions.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                                        cordial.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+                                                        let mut pick_focus: Option<usize> = None;
+                                                        if !wars.is_empty() {
+                                                            ui.label(RichText::new(format!("AT WAR ({})", wars.len())).small().strong().color(BAD));
+                                                            for o in wars {
+                                                                if ui.selectable_label(false, RichText::new(c.polity_name(o)).small().color(BAD)).clicked() {
+                                                                    pick_focus = Some(o);
+                                                                }
+                                                            }
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        if !allies.is_empty() {
+                                                            ui.label(RichText::new(format!("ALLIED ({})", allies.len())).small().strong().color(GOOD));
+                                                            for o in allies {
+                                                                if ui.selectable_label(false, RichText::new(c.polity_name(o)).small().color(GOOD)).clicked() {
+                                                                    pick_focus = Some(o);
+                                                                }
+                                                            }
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        if !truces.is_empty() {
+                                                            ui.label(RichText::new("TRUCES").small().strong().color(WARN));
+                                                            for (o, tr) in truces {
+                                                                if ui.selectable_label(false, RichText::new(format!("{} ({:.0}d)", c.polity_name(o), tr.ceil())).small().color(WARN)).clicked() {
+                                                                    pick_focus = Some(o);
+                                                                }
+                                                            }
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        if !tensions.is_empty() {
+                                                            ui.label(RichText::new("TENSIONS").small().strong().color(Color32::from_rgb(235, 138, 68)));
+                                                            for (o, fr, op) in tensions.into_iter().take(6) {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        false,
+                                                                        RichText::new(format!("{}  (fr {fr:.0}, {op:+.0})", c.polity_name(o)))
+                                                                            .small()
+                                                                            .color(Color32::from_rgb(235, 168, 112)),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pick_focus = Some(o);
+                                                                }
+                                                            }
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        if !cordial.is_empty() {
+                                                            ui.label(RichText::new("CORDIAL").small().strong().color(Color32::from_rgb(104, 178, 224)));
+                                                            for (o, op) in cordial.into_iter().take(6) {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        false,
+                                                                        RichText::new(format!("{}  ({op:+.0})", c.polity_name(o)))
+                                                                            .small()
+                                                                            .color(Color32::from_rgb(142, 206, 240)),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pick_focus = Some(o);
+                                                                }
+                                                            }
+                                                        }
+                                                        if let Some(pf) = pick_focus {
+                                                            self.hud.rel_focus = Some(pf);
+                                                        }
+                                                    });
+                                            } else {
+                                                ui.label(RichText::new("No active realms.").small().color(TEXT_DIM));
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        }
                         LedgerTab::Chronicle => {
                             let c = &self.campaign;
                             if c.log.is_empty() {
@@ -6274,16 +7735,71 @@ impl App {
                             }
                         }
                     }
-                });
+                };
+                if use_outer_scroll {
+                    egui::ScrollArea::vertical().id_source("ledger_body").auto_shrink([false, false]).show(ui, |ui| {
+                        render_body(ui);
+                    });
+                } else {
+                    render_body(ui);
+                }
             });
         self.hud.ledger_open = open;
         if let Some((la, lo)) = focus_capital {
             self.focus_on(la, lo);
         }
+        if let Some(cid) = select_city {
+            self.selection = Selection::City(cid);
+        }
         if let Some(pid) = take_cmd_pid {
             self.hud.ledger_open = false;
             self.take_command_of(pid);
             return;
+        }
+        if let Some(cmd) = city_cmd {
+            match cmd {
+                CityCmd::Build(cid, b) => {
+                    let r = self.campaign.build_city_upgrade(me, cid, b);
+                    self.log_action("build_city_upgrade", None, &r);
+                    match r {
+                        Ok(m) => self.set_toast(m, true),
+                        Err(e) => self.set_toast(e, false),
+                    }
+                }
+                CityCmd::MassBuild(b, cids) => {
+                    let mut ok = 0usize;
+                    let mut spent = 0.0f32;
+                    for cid in cids {
+                        if self.campaign.build_city_upgrade(me, cid, b).is_ok() {
+                            ok += 1;
+                            spent += b.cost();
+                        }
+                    }
+                    if ok > 0 {
+                        let msg = format!("Ordered {} in {} cit{} ({:.0}g)", b.label(), ok, if ok == 1 { "y" } else { "ies" }, spent);
+                        self.log_action("mass_city_upgrade", None, &Ok(msg.clone()));
+                        self.set_toast(msg, true);
+                    } else {
+                        self.set_toast(format!("No eligible cities could start {}", b.label()), false);
+                    }
+                }
+                CityCmd::CancelActive(cid) => {
+                    let r = self.campaign.cancel_city_upgrade(me, cid);
+                    self.log_action("cancel_city_upgrade", None, &r);
+                    match r {
+                        Ok(m) => self.set_toast(m, true),
+                        Err(e) => self.set_toast(e, false),
+                    }
+                }
+                CityCmd::CancelQueued(cid, qidx) => {
+                    let r = self.campaign.cancel_queued_city_upgrade(me, cid, qidx);
+                    self.log_action("cancel_queued_city_upgrade", None, &r);
+                    match r {
+                        Ok(m) => self.set_toast(m, true),
+                        Err(e) => self.set_toast(e, false),
+                    }
+                }
+            }
         }
         if let Some(cmd) = dip_cmd {
             let r = match cmd {
@@ -6676,8 +8192,10 @@ impl App {
         let mut declare_war_on: Option<usize> = None;
         let mut build_city_b: Option<(u32, CityBuilding)> = None;
         let mut cancel_city_b: Option<u32> = None;
-        let mut build_port_b: Option<(u32, PortBuilding)> = None;
-        let mut cancel_port_b: Option<u32> = None;
+        let mut cancel_queued_city_b: Option<(u32, usize)> = None;
+        let mut muster_pause: Option<(u32, bool)> = None;
+        let mut muster_deploy: Option<u32> = None;
+        let mut muster_cancel: Option<u32> = None;
         let mut build_road_link: Option<(SiteRef, SiteRef, RoadTier)> = None;
         let mut cancel_road_id: Option<u32> = None;
         let mut obs_take_command: Option<usize> = None;
@@ -6687,7 +8205,86 @@ impl App {
             Selection::Army(id) => {
                 let Some(a) = c.army(id) else { return };
                 ui.label(RichText::new(format!("{} — {}", a.name, c.polity_name(a.owner))).strong().color(tint(a.owner)));
-                men_bar(ui, a.men_k);
+                if let Some(m) = a.muster {
+                    let pct = a.muster_progress();
+                    let rate = c.city_muster_rate_k_per_day(a.owner, m.city_id);
+                    let rem_k = (m.target_men_k - a.men_k).max(0.0);
+                    let eta_d = (rem_k / rate.max(0.05)).ceil();
+                    let city_name = c.city(m.city_id).map_or("city", |ci| ci.name.as_str());
+                    let state_tag = if m.paused {
+                        "PAUSED"
+                    } else if m.stalled {
+                        "STALLED (siege / treasury / basin)"
+                    } else {
+                        "MUSTERING"
+                    };
+                    let col = if m.stalled {
+                        BAD
+                    } else if m.paused {
+                        TEXT_DIM
+                    } else {
+                        WARN
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{state_tag} at {city_name} — {} / {} ({:.0}%)",
+                            fmt_men(a.men_k),
+                            fmt_men(m.target_men_k),
+                            pct * 100.0
+                        ))
+                        .small()
+                        .strong()
+                        .color(col),
+                    );
+                    ui.add(egui::ProgressBar::new(pct).desired_height(7.0).fill(if m.paused { TEXT_DIM } else { BRASS }));
+                    ui.label(
+                        RichText::new(format!(
+                            "Rate +{rate:.2}k/d  •  -{:.2}g/d  •  ~{eta_d:.0} d left  •  Spent {:.0}g",
+                            rate * m.gold_per_k,
+                            m.gold_spent
+                        ))
+                        .small()
+                        .color(TEXT_DIM),
+                    );
+                    if owned(a.owner) {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if m.paused {
+                                if ui
+                                    .button(RichText::new("▶ Resume").small().strong().color(GOOD))
+                                    .on_hover_text("Resume continuous mobilization")
+                                    .clicked()
+                                {
+                                    muster_pause = Some((a.id, false));
+                                }
+                            } else if ui
+                                .button(RichText::new("⏸ Pause").small().strong().color(WARN))
+                                .on_hover_text("Pause drawing men & gold (can resume or cancel anytime)")
+                                .clicked()
+                            {
+                                muster_pause = Some((a.id, true));
+                            }
+                            let can_deploy = a.men_k > 1.1;
+                            let dbtn = ui.add_enabled(
+                                can_deploy,
+                                egui::Button::new(RichText::new(format!("Deploy ({})", fmt_men(a.men_k))).small()).small(),
+                            );
+                            if dbtn.on_hover_text("Stop raising and field this army immediately (or right-click to march)").clicked() {
+                                muster_deploy = Some(a.id);
+                            }
+                            let refund = (m.gold_spent * 0.5).round();
+                            if ui
+                                .button(RichText::new("Cancel Muster").small().color(BAD))
+                                .on_hover_text(format!("Return {} to basin & refund +{refund:.0}g (50% of spent)", fmt_men(a.men_k)))
+                                .clicked()
+                            {
+                                muster_cancel = Some(a.id);
+                            }
+                        });
+                    }
+                } else {
+                    men_bar(ui, a.men_k);
+                }
                 supply_line(ui, &a.supply);
                 let mut status = Vec::new();
                 if a.embarked {
@@ -6973,10 +8570,13 @@ impl App {
             Selection::City(id) => {
                 let Some(ci) = c.cities.iter().find(|x| x.id == id) else { return };
                 let cap = if ci.is_capital { "★ " } else { "" };
-                ui.label(RichText::new(format!("{cap}{} — {}", ci.name, c.polity_name(ci.owner))).strong().color(tint(ci.owner)));
-                let trend = if ci.target_size > ci.size + 0.05 {
-                    format!(" -> {:.2}", ci.target_size)
-                } else if ci.target_size + 0.05 < ci.size {
+                let port_tag = if ci.is_port() { "⚓ " } else { "" };
+                ui.label(
+                    RichText::new(format!("{cap}{port_tag}{} — {}", ci.name, c.polity_name(ci.owner)))
+                        .strong()
+                        .color(tint(ci.owner)),
+                );
+                let trend = if ci.target_size > ci.size + 0.05 || ci.target_size + 0.05 < ci.size {
                     format!(" -> {:.2}", ci.target_size)
                 } else {
                     String::new()
@@ -6999,6 +8599,39 @@ impl App {
                     };
                     ui.label(RichText::new(txt).small().color(GOOD));
                 }
+                if let Some(h) = &ci.harbour {
+                    if ci.is_entrepot() {
+                        ui.label(RichText::new("◆ Maritime Waystation / Entrepôt").small().strong().color(GOOD));
+                    }
+                    let wealth_col = if h.export_wealth >= TRUNK_MIN_WEALTH { TEXT_HEAD } else { TEXT_DIM };
+                    ui.label(
+                        RichText::new(format!(
+                            "Sea trade +{:.2}/d  •  Transit +{:.2}/d  •  Exports {:.2}",
+                            h.own_trade, h.transit_cargo, h.export_wealth
+                        ))
+                        .small()
+                        .color(wealth_col),
+                    );
+                    let sb = c.basin_manpower(snap, ci.owner, ci.lat, ci.lon, SAILOR_RADIUS_KM);
+                    ui.label(
+                        RichText::new(format!(
+                            "Harbour: Blockade {:.0}%  •  Sailors {} ({:.0}%)",
+                            h.blockade * 100.0,
+                            fmt_men(sb.available_k),
+                            sb.avg_health * 100.0
+                        ))
+                        .small()
+                        .color(if h.blockade > 0.3 { WARN } else { Color32::from_rgb(175, 215, 245) }),
+                    );
+                    let (yard, ycol) = if ci.shipyard_halted() {
+                        (format!("Shipyard: Halted by blockade ({:.0} d left)", h.shipyard_cooldown.ceil()), BAD)
+                    } else if h.shipyard_cooldown > 0.0 {
+                        (format!("Shipyard: Building — {:.0} d left", h.shipyard_cooldown.ceil()), WARN)
+                    } else {
+                        ("Shipyard: Ready".to_string(), GOOD)
+                    };
+                    ui.label(RichText::new(yard).small().color(ycol));
+                }
                 if let Some((ref hub, hub_owner)) = c.city_shadow(ci.id) {
                     let who = if hub_owner == ci.owner {
                         hub.clone()
@@ -7012,16 +8645,54 @@ impl App {
                     );
                 }
                 let b = c.basin_manpower(snap, ci.owner, ci.lat, ci.lon, LEVY_RADIUS_KM);
+                let raise_k = c.city_raiseable_army_k(snap, ci.owner, ci.id).map_or(0.0, |x| x.0);
                 ui.label(
                     RichText::new(format!(
-                        "Basin levies: {} / {} ({:.0}% healthy)",
+                        "Basin levies: {} / {} ({:.0}% healthy)  •  Raiseable: {}",
                         fmt_men(b.available_k),
                         fmt_men(b.max_k),
-                        b.avg_health * 100.0
+                        b.avg_health * 100.0,
+                        fmt_men(raise_k)
                     ))
                     .small()
                     .color(health_color(b.avg_health)),
                 );
+                if owned(ci.owner) {
+                    if let Some(ma) = c.city_active_muster(ci.id) {
+                        if let Some(m) = ma.muster {
+                            ui.add_space(4.0);
+                            let pct = ma.muster_progress();
+                            let st = if m.paused { " (paused)" } else if m.stalled { " (stalled)" } else { "" };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Raising {}: {} / {}{st}",
+                                        ma.name,
+                                        fmt_men(ma.men_k),
+                                        fmt_men(m.target_men_k)
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(if m.stalled { BAD } else if m.paused { TEXT_DIM } else { WARN }),
+                                );
+                                if m.paused {
+                                    if ui.small_button("▶").on_hover_text("Resume muster").clicked() {
+                                        muster_pause = Some((ma.id, false));
+                                    }
+                                } else if ui.small_button("⏸").on_hover_text("Pause muster").clicked() {
+                                    muster_pause = Some((ma.id, true));
+                                }
+                                if ma.men_k > 1.1 && ui.small_button("Deploy").on_hover_text("Deploy early").clicked() {
+                                    muster_deploy = Some(ma.id);
+                                }
+                                if ui.small_button("×").on_hover_text("Cancel muster").clicked() {
+                                    muster_cancel = Some(ma.id);
+                                }
+                            });
+                            ui.add(egui::ProgressBar::new(pct).desired_height(5.0).fill(BRASS));
+                        }
+                    }
+                }
                 if owned(ci.owner) || c.is_visible_to_player(ci.lat, ci.lon) {
                     let atk = self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by);
                     render_site_attack_panel(ui, c, atk);
@@ -7040,23 +8711,36 @@ impl App {
                     if ci.is_under_construction() {
                         ui.add_space(4.0);
                         let pct = ci.build_progress();
-                        let paused_lbl = if ci.siege > 0.0 { " — PAUSED (under siege)" } else { "" };
+                        let paused_lbl = if ci.siege > 0.0 {
+                            " — PAUSED (under siege)"
+                        } else if ci.is_port() && ci.shipyard_halted() {
+                            " — PAUSED (blockaded)"
+                        } else {
+                            ""
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "FOUNDING SETTLEMENT — {:.0}% ({:.0} d left){paused_lbl}",
+                                "FOUNDING {} — {:.0}% ({:.0} d left){paused_lbl}",
+                                if ci.is_port() { "PORT CITY" } else { "SETTLEMENT" },
                                 pct * 100.0,
                                 ci.build_remaining.ceil()
                             ))
                             .small()
                             .strong()
-                            .color(if ci.siege > 0.0 { BAD } else { WARN }),
+                            .color(if !paused_lbl.is_empty() { BAD } else { WARN }),
                         );
                         ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
                     } else {
                         if let Some(proj) = &ci.building_in_progress {
                             ui.add_space(4.0);
                             let pct = proj.progress();
-                            let paused_lbl = if ci.siege > 0.0 { " (paused)" } else { "" };
+                            let paused_lbl = if ci.siege > 0.0 {
+                                " (siege)"
+                            } else if proj.item.requires_port() && ci.shipyard_halted() {
+                                " (blockaded)"
+                            } else {
+                                ""
+                            };
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -7067,7 +8751,7 @@ impl App {
                                     ))
                                     .small()
                                     .strong()
-                                    .color(if ci.siege > 0.0 { BAD } else { WARN }),
+                                    .color(if !paused_lbl.is_empty() { BAD } else { WARN }),
                                 );
                                 if ci.siege <= 0.0 && ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
                                     cancel_city_b = Some(ci.id);
@@ -7075,16 +8759,46 @@ impl App {
                             });
                             ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
                         }
+                        if !ci.building_queue.is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(format!("BUILD QUEUE ({})", ci.building_queue.len())).small().strong().color(Color32::from_rgb(175, 215, 245)));
+                            for (qidx, &qb) in ci.building_queue.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("#{} {} ({:.0} d)", qidx + 1, qb.label(), qb.build_days()))
+                                            .small()
+                                            .color(TEXT_HEAD),
+                                    );
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text(format!("Remove from queue & refund 100% (+{:.0}g)", qb.cost()))
+                                        .clicked()
+                                    {
+                                        cancel_queued_city_b = Some((ci.id, qidx));
+                                    }
+                                });
+                            }
+                        }
                         ui.add_space(4.0);
-                        ui.label(RichText::new("CITY UPGRADES").small().strong().color(BRASS));
+                        let queue_hint = if ci.building_in_progress.is_some() {
+                            "CITY UPGRADES (click to queue)"
+                        } else {
+                            "CITY UPGRADES"
+                        };
+                        ui.label(RichText::new(queue_hint).small().strong().color(BRASS));
                         ui.horizontal_wrapped(|ui| {
                             for b in CityBuilding::ALL {
-                                if ci.has_building(b) || ci.is_building(b) {
+                                if b.requires_port() && !ci.is_port() {
+                                    continue;
+                                }
+                                if ci.has_or_queued(b) {
                                     continue;
                                 }
                                 let res = c.can_build_city_upgrade(me, ci.id, b);
                                 let ok = res.is_ok();
-                                let lbl = format!("{} ({:.0}g, {:.0}d)", b.label(), b.cost(), b.build_days());
+                                let verb = if ci.building_in_progress.is_some() { "+ " } else { "" };
+                                let coastal_tag = if b.requires_port() { "⚓ " } else { "" };
+                                let lbl = format!("{verb}{coastal_tag}{} ({:.0}g, {:.0}d)", b.label(), b.cost(), b.build_days());
                                 let btn = ui.add_enabled(
                                     ok,
                                     egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
@@ -7225,268 +8939,6 @@ impl App {
                                 wbtn.on_disabled_hover_text(why);
                             } else {
                                 wbtn.on_hover_text(format!("Declare war on {} (triggers allies' calls to arms)", c.polity_name(ci.owner)));
-                            }
-                            if ui.small_button("Diplomacy [D]").clicked() {
-                                open_diplomacy = true;
-                            }
-                        }
-                    });
-                }
-            }
-            Selection::Port(id) => {
-                let Some(p) = c.ports.iter().find(|x| x.id == id) else { return };
-                ui.label(RichText::new(format!("Port of {} — {}", p.name, c.polity_name(p.owner))).strong().color(tint(p.owner)));
-                if p.is_entrepot() {
-                    ui.label(RichText::new("◆ Waystation / Entrepôt").small().strong().color(GOOD));
-                }
-                let wealth_col = if p.export_wealth >= TRUNK_MIN_WEALTH { TEXT_HEAD } else { TEXT_DIM };
-                ui.label(
-                    RichText::new(format!("Export wealth {:.2}{}", p.export_wealth, if p.export_wealth < TRUNK_MIN_WEALTH { " (too barren to anchor trade)" } else { "" }))
-                        .small()
-                        .color(wealth_col),
-                );
-                let trade_line = if p.road_trade > 0.005 {
-                    format!(
-                        "Sea trade +{:.2}/d  •  Transit +{:.2}/d  •  Overland +{:.2}/d",
-                        p.own_trade, p.transit_cargo, p.road_trade
-                    )
-                } else {
-                    format!("Own trade +{:.2}/d  •  Transit cargo +{:.2}/d", p.own_trade, p.transit_cargo)
-                };
-                ui.label(RichText::new(trade_line).small());
-                ui.label(
-                    RichText::new(format!("Lane feed {:.2}  •  Blockade {:.0}%", p.incoming_lane_feed, p.blockade * 100.0))
-                        .small(),
-                );
-                let b = c.basin_manpower(snap, p.owner, p.land_lat, p.land_lon, SAILOR_RADIUS_KM);
-                ui.label(
-                    RichText::new(format!("Coastal sailors: {} ({:.0}% healthy)", fmt_men(b.available_k), b.avg_health * 100.0))
-                        .small()
-                        .color(health_color(b.avg_health)),
-                );
-                let (yard, col) = if p.shipyard_halted() {
-                    (format!("Shipyard: Halted by blockade ({:.0} d left)", p.shipyard_cooldown.ceil()), BAD)
-                } else if p.shipyard_cooldown > 0.0 {
-                    (format!("Shipyard: Building — {:.0} d left", p.shipyard_cooldown.ceil()), WARN)
-                } else {
-                    ("Shipyard: Ready".to_string(), GOOD)
-                };
-                ui.label(RichText::new(yard).small().color(col));
-                if owned(p.owner) || c.is_visible_to_player(p.land_lat, p.land_lon) {
-                    let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
-                    render_site_attack_panel(ui, c, atk);
-                } else {
-                    ui.label(RichText::new("Beyond your sight: garrison and sieges unknown.").small().color(TEXT_DIM));
-                }
-                if !p.buildings.is_empty() && (owned(p.owner) || c.is_visible_to_player(p.land_lat, p.land_lon)) {
-                    let tags: Vec<&str> = p.buildings.iter().map(|b| b.label()).collect();
-                    ui.label(
-                        RichText::new(format!("Upgrades: {}", tags.join(" • ")))
-                            .small()
-                            .color(Color32::from_rgb(190, 232, 200)),
-                    );
-                }
-                if owned(p.owner) {
-                    if p.is_under_construction() {
-                        ui.add_space(4.0);
-                        let pct = p.build_progress();
-                        let paused_lbl = if p.siege > 0.0 {
-                            " — PAUSED (under siege)"
-                        } else if p.shipyard_halted() {
-                            " — PAUSED (blockaded)"
-                        } else {
-                            ""
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "CONSTRUCTING PORT — {:.0}% ({:.0} d left){paused_lbl}",
-                                pct * 100.0,
-                                p.build_remaining.ceil()
-                            ))
-                            .small()
-                            .strong()
-                            .color(if !paused_lbl.is_empty() { BAD } else { WARN }),
-                        );
-                        ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
-                    } else {
-                        if let Some(proj) = &p.building_in_progress {
-                            ui.add_space(4.0);
-                            let pct = proj.progress();
-                            let paused_lbl = if p.siege > 0.0 {
-                                " (siege)"
-                            } else if p.shipyard_halted() {
-                                " (blockaded)"
-                            } else {
-                                ""
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Building {} — {:.0}% ({:.0} d){paused_lbl}",
-                                        proj.item.label(),
-                                        pct * 100.0,
-                                        proj.remaining_days.ceil()
-                                    ))
-                                    .small()
-                                    .strong()
-                                    .color(if !paused_lbl.is_empty() { BAD } else { WARN }),
-                                );
-                                if p.siege <= 0.0 && ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
-                                    cancel_port_b = Some(p.id);
-                                }
-                            });
-                            ui.add(egui::ProgressBar::new(pct).desired_height(6.0).fill(BRASS));
-                        }
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("PORT UPGRADES").small().strong().color(BRASS));
-                        ui.horizontal_wrapped(|ui| {
-                            for b in PortBuilding::ALL {
-                                if p.has_building(b) || p.is_building(b) {
-                                    continue;
-                                }
-                                let res = c.can_build_port_upgrade(me, p.id, b);
-                                let ok = res.is_ok();
-                                let lbl = format!("{} ({:.0}g, {:.0}d)", b.label(), b.cost(), b.build_days());
-                                let btn = ui.add_enabled(
-                                    ok,
-                                    egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
-                                );
-                                let tip = format!("{}  •  Build {:.0} d  •  Upkeep -{:.2}/d", b.summary(), b.build_days(), b.upkeep());
-                                match res {
-                                    Ok(_) => {
-                                        if btn.on_hover_text(tip).clicked() {
-                                            build_port_b = Some((p.id, b));
-                                        }
-                                    }
-                                    Err(why) => {
-                                        btn.on_disabled_hover_text(format!("{why}\n{tip}"));
-                                    }
-                                }
-                            }
-                        });
-                        let from = SiteRef::Port(p.id);
-                        let active_roads: Vec<_> = c
-                            .roads
-                            .iter()
-                            .filter(|r| !r.is_complete() && r.owner == me && (r.from == from || r.to == from))
-                            .collect();
-                        if !active_roads.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("CORRIDORS UNDER CONSTRUCTION").small().strong().color(BRASS));
-                            for r in active_roads {
-                                let other = if r.from == from { r.to } else { r.from };
-                                let oname = c.site_info(other).map_or_else(|| "?".into(), |x| x.3);
-                                let verb = if r.is_upgrading() { "Upgrading" } else { "Laying" };
-                                let stall = if r.build_stalled { " [STALLED]" } else { "" };
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{verb} {} -> {oname}: {:.0}% ({:.0} d){stall}",
-                                            r.tier.label(),
-                                            r.built_frac * 100.0,
-                                            r.remaining_days().ceil()
-                                        ))
-                                        .small()
-                                        .color(if r.build_stalled { BAD } else { WARN }),
-                                    );
-                                    if ui.small_button("Cancel").on_hover_text("Cancel & refund 50% of remaining work").clicked() {
-                                        cancel_road_id = Some(r.id);
-                                    }
-                                });
-                                ui.add(egui::ProgressBar::new(r.built_frac).desired_height(5.0).fill(if r.build_stalled { BAD } else { BRASS }));
-                            }
-                        }
-                        if let Some(tier) = c.polity_effects(me).max_road_tier {
-                            let cands = c.road_candidates_from(&self.world, me, from, tier);
-                            if !cands.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(format!("LAY {}", tier.label().to_uppercase())).small().strong().color(BRASS));
-                                ui.horizontal_wrapped(|ui| {
-                                    for (to, name, cost, km, is_upg, est_tr) in cands.into_iter().take(4) {
-                                        let afford = c.polities[me].treasury >= cost;
-                                        let verb = if is_upg { "Upgrade >" } else { ">" };
-                                        let est_days = if is_upg { tier.upgrade_days(km) } else { tier.build_days(km * 1.12) };
-                                        let lbl = if est_tr >= 0.02 {
-                                            format!("{verb} {name} (~{cost:.0}g, ~{est_days:.0}d, +{est_tr:.2}/d)")
-                                        } else {
-                                            format!("{verb} {name} (~{cost:.0}g, ~{est_days:.0}d)")
-                                        };
-                                        let btn = ui.add_enabled(
-                                            afford,
-                                            egui::Button::new(RichText::new(lbl).small().color(if afford { TEXT_HEAD } else { TEXT_DIM })).small(),
-                                        );
-                                        let spd_note = match tier {
-                                            RoadTier::Road => "2x march for all realms",
-                                            RoadTier::Rail => "7.5x rail speed (requires Railways tech to run)",
-                                        };
-                                        let tip = format!(
-                                            "{} to {name} (~{km:.0} km, ~{est_days:.0} d)  •  Est. trade +{est_tr:.2}/d  •  {spd_note}  •  Upkeep -{:.2}/d",
-                                            tier.label(),
-                                            tier.upkeep()
-                                        );
-                                        if btn.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
-                                            build_road_link = Some((from, to, tier));
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                } else if p.is_under_construction() && c.is_visible_to_player(p.land_lat, p.land_lon) {
-                    ui.label(
-                        RichText::new(format!(
-                            "Under construction ({:.0}%, {:.0} d left)",
-                            p.build_progress() * 100.0,
-                            p.build_remaining.ceil()
-                        ))
-                        .small()
-                        .color(WARN),
-                    );
-                }
-                if !obs && p.owner != me {
-                    let st = c.dip_state(me, p.owner);
-                    let (lbl, col) = match st {
-                        DipState::War => ("AT WAR", BAD),
-                        DipState::Alliance => ("ALLIED (shared port & trade)", GOOD),
-                        DipState::Peace => ("AT PEACE", TEXT_DIM),
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(lbl).small().strong().color(col));
-                        if st == DipState::War && !c.allies_of(me).is_empty() {
-                            let is_cur = c
-                                .war_target_of(me)
-                                .is_some_and(|wt| great_circle_km(wt.lat, wt.lon, p.land_lat, p.land_lon) < 50.0);
-                            if is_cur {
-                                if ui.small_button("Clear Allied Target").clicked() {
-                                    clear_target = true;
-                                }
-                            } else if ui
-                                .small_button("Mark Allied Target")
-                                .on_hover_text("Direct allied armies to converge on this port")
-                                .clicked()
-                            {
-                                mark_target = Some((p.land_lat, p.land_lon, p.name.clone()));
-                            }
-                        } else if st == DipState::Peace {
-                            if !c.allies_of(me).is_empty() {
-                                ui.add_enabled(false, egui::Button::new(RichText::new("Mark Allied Target").small()).small())
-                                    .on_disabled_hover_text(format!(
-                                        "Requires War with {} to mark as an Allied Target",
-                                        c.polity_name(p.owner)
-                                    ));
-                            }
-                            let war_ok = c.can_declare_war(me, p.owner);
-                            let wbtn = ui.add_enabled(
-                                war_ok.is_ok(),
-                                egui::Button::new(RichText::new("Declare War").small().color(if war_ok.is_ok() { BAD } else { TEXT_DIM })).small(),
-                            );
-                            if wbtn.clicked() {
-                                declare_war_on = Some(p.owner);
-                            }
-                            if let Err(why) = war_ok {
-                                wbtn.on_disabled_hover_text(why);
-                            } else {
-                                wbtn.on_hover_text(format!("Declare war on {} (triggers allies' calls to arms)", c.polity_name(p.owner)));
                             }
                             if ui.small_button("Diplomacy [D]").clicked() {
                                 open_diplomacy = true;
@@ -7771,9 +9223,25 @@ impl App {
                 Err(e) => self.set_toast(e, false),
             }
         }
-        if let Some((pid_port, b)) = build_port_b {
-            let r = self.campaign.build_port_upgrade(me, pid_port, b);
-            self.log_action("build_port_upgrade", None, &r);
+        if let Some((cid, qidx)) = cancel_queued_city_b {
+            let r = self.campaign.cancel_queued_city_upgrade(me, cid, qidx);
+            self.log_action("cancel_queued_city_upgrade", None, &r);
+            match r {
+                Ok(m) => self.set_toast(m, true),
+                Err(e) => self.set_toast(e, false),
+            }
+        }
+        if let Some((aid, pause)) = muster_pause {
+            let r = self.campaign.set_army_muster_paused(me, aid, pause);
+            self.log_action("army_muster_pause", None, &r);
+            match r {
+                Ok(m) => self.set_toast(m, true),
+                Err(e) => self.set_toast(e, false),
+            }
+        }
+        if let Some(aid) = muster_deploy {
+            let r = self.campaign.deploy_mustering_army(me, aid);
+            self.log_action("deploy_mustering_army", None, &r);
             match r {
                 Ok(m) => {
                     self.sources_dirty = true;
@@ -7782,11 +9250,18 @@ impl App {
                 Err(e) => self.set_toast(e, false),
             }
         }
-        if let Some(pid_port) = cancel_port_b {
-            let r = self.campaign.cancel_port_upgrade(me, pid_port);
-            self.log_action("cancel_port_upgrade", None, &r);
+        if let Some(aid) = muster_cancel {
+            let r = self.campaign.cancel_army_muster(me, aid, &self.snapshot);
+            self.log_action("cancel_army_muster", None, &r);
             match r {
-                Ok(m) => self.set_toast(m, true),
+                Ok(m) => {
+                    if self.selection == Selection::Army(aid) {
+                        self.selection = Selection::None;
+                    }
+                    self.sources_dirty = true;
+                    self.ribbons_dirty = true;
+                    self.set_toast(m, true);
+                }
                 Err(e) => self.set_toast(e, false),
             }
         }
@@ -7869,7 +9344,6 @@ impl App {
             Selection::Army(id) => self.campaign.army(*id).map(|a| (a.lat, a.lon)),
             Selection::Fleet(id) => self.campaign.fleet(*id).map(|f| (f.lat, f.lon)),
             Selection::City(id) => self.campaign.cities.iter().find(|c| c.id == *id).map(|c| (c.lat, c.lon)),
-            Selection::Port(id) => self.campaign.ports.iter().find(|p| p.id == *id).map(|p| (p.land_lat, p.land_lon)),
             Selection::Scout(id) => self.campaign.scout(*id).map(|s| (s.lat, s.lon)),
             Selection::Group(_) | Selection::Contact(_) | Selection::None => None,
         };
@@ -7881,13 +9355,13 @@ impl App {
         let mut own_armies_here: Vec<PursuitTarget> = Vec::new();
         for ci in &self.campaign.cities {
             if great_circle_km(lat, lon, ci.lat, ci.lon) <= radius_km {
-                let tag = if ci.is_capital { format!("★ {}", ci.name) } else { ci.name.clone() };
-                items.push((Selection::City(ci.id), tag, self.campaign.polities[ci.owner].color, false));
-            }
-        }
-        for p in &self.campaign.ports {
-            if great_circle_km(lat, lon, p.land_lat, p.land_lon) <= radius_km {
-                items.push((Selection::Port(p.id), format!("◆ {}", p.name), self.campaign.polities[p.owner].color, false));
+                let prefix = match (ci.is_capital, ci.is_port()) {
+                    (true, true) => "★⚓ ",
+                    (true, false) => "★ ",
+                    (false, true) => "⚓ ",
+                    (false, false) => "",
+                };
+                items.push((Selection::City(ci.id), format!("{prefix}{}", ci.name), self.campaign.polities[ci.owner].color, false));
             }
         }
         for a in &self.campaign.armies {
@@ -8012,7 +9486,7 @@ impl App {
             }
             ui.add_space(2.0);
         }
-        let name = |id: u32| c.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+        let name = |id: u32| c.cities.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
         for l in mine.into_iter().take(if obs { 40 } else { usize::MAX }) {
             let col = if l.throughput > 0.6 {
                 GOOD
@@ -8219,6 +9693,15 @@ impl App {
                 let gpu = Arc::clone(&self.gpu);
                 let camera = self.camera;
                 let p = self.era.params();
+                let show_heatmap = self.tool == Tool::FoundCity || self.campaign.awaiting_capital;
+                let heatmap_player = if self.campaign.awaiting_capital || self.is_observer() {
+                    -1
+                } else {
+                    self.player() as i32
+                };
+                if response.hovered() && (self.tool != Tool::Command || self.campaign.awaiting_capital) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
                 let opts = GlobePaintOptions {
                     show_coasts: self.overlays.coasts,
                     show_rivers: self.overlays.rivers,
@@ -8230,6 +9713,8 @@ impl App {
                     suez_open: p.suez_open,
                     panama_open: p.panama_open,
                     fog_enabled: self.campaign.fog_active(),
+                    arability_heatmap_alpha: if show_heatmap { 1.0 } else { 0.0 },
+                    heatmap_player_id: heatmap_player,
                 };
                 ui.painter().add(egui::PaintCallback {
                     rect,
@@ -8244,6 +9729,13 @@ impl App {
                 let badges = self.layout_units(rect);
                 self.paint_markers(&painter, rect, &badges);
                 self.paint_overlays(&painter, rect, response.hover_pos(), &badges);
+                // Crisp colored viewport border when in a non-Command tool mode so the active mode is unmistakable.
+                if !self.is_observer() && !self.campaign.awaiting_capital && self.tool != Tool::Command {
+                    let accent = self.tool.accent();
+                    let pulse = 0.72 + 0.28 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
+                    let col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (175.0 * pulse) as u8);
+                    painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(3.0, col));
+                }
             });
     }
 
@@ -8254,7 +9746,6 @@ impl App {
         let map_s = self.settings.map_font_scale;
         let badge_s = (1.0 + (map_s - 1.0) * 0.55).clamp(0.85, 1.35);
         let label_font = FontId::proportional(11.0 * map_s);
-        let port_font = FontId::proportional(10.0 * map_s);
         let human = self.campaign.live_player();
         let fog = c.fog_active();
         // Rival sites outside live vision: dimmed rumor, no siege intel.
@@ -8306,57 +9797,6 @@ impl App {
             painter.add(egui::Shape::line(pts, Stroke::new(width, col)));
         };
         let mut active_sites: Vec<(Pos2, SiteAttackStatus)> = Vec::new();
-        for p in &c.ports {
-            let Some(sp) = self.screen_with(&proj, p.land_lat, p.land_lon) else { continue };
-            let hidden = fogged(p.owner, p.land_lat, p.land_lon);
-            let building_site = p.is_under_construction();
-            let (alpha, rim) = if hidden {
-                (0.6, Color32::from_white_alpha(130))
-            } else if building_site {
-                (0.45, BRASS)
-            } else {
-                (1.0, Color32::WHITE)
-            };
-            let col = c32(lighten(c.polities[p.owner].color, if hidden { 0.35 } else { 0.15 }), alpha);
-            let r = 5.5;
-            let pts = vec![
-                sp + egui::vec2(0.0, -r),
-                sp + egui::vec2(r, 0.0),
-                sp + egui::vec2(0.0, r),
-                sp + egui::vec2(-r, 0.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, col, Stroke::new(1.2, rim)));
-            if hidden {
-                if self.selection == Selection::Port(p.id) {
-                    painter.circle_stroke(sp, 10.5, Stroke::new(2.0, Color32::WHITE));
-                }
-                continue;
-            }
-            if building_site {
-                painter.circle_stroke(sp, 8.5, Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 196, 118, 70)));
-                draw_progress_arc(sp, 8.5, p.build_progress(), BRASS, 2.0);
-            } else if let Some(proj) = &p.building_in_progress {
-                if human == Some(p.owner) || c.is_observer() {
-                    draw_progress_arc(sp, 8.5, proj.progress(), BRASS, 1.8);
-                }
-            }
-            if p.blockade > 0.3 {
-                let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
-                let a = (120.0 + 120.0 * p.blockade) as u8;
-                painter.circle_stroke(sp, 9.0 + 2.0 * pulse, Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 70, 50, a)));
-            }
-            let atk = self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by);
-            if !matches!(atk, SiteAttackStatus::Calm) {
-                active_sites.push((sp, atk));
-            }
-            if self.selection == Selection::Port(p.id) {
-                painter.circle_stroke(sp, 10.5, Stroke::new(2.0, Color32::WHITE));
-            }
-            if self.tool == Tool::BuildRoad && self.hud.road_from == Some(SiteRef::Port(p.id)) {
-                painter.circle_stroke(sp, 12.5, Stroke::new(2.2, BRASS));
-            }
-        }
-
         for ci in &c.cities {
             let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
             let hidden = fogged(ci.owner, ci.lat, ci.lon);
@@ -8379,6 +9819,18 @@ impl App {
                     }
                 }
             }
+            // Coastal port city accent: crisp harbour diamond halo behind the city badge.
+            if ci.is_port() {
+                let hr = if ci.is_capital { 10.2 } else { 5.4 + 1.4 * ci.size };
+                let hpts = vec![
+                    sp + egui::vec2(0.0, -hr),
+                    sp + egui::vec2(hr, 0.0),
+                    sp + egui::vec2(0.0, hr),
+                    sp + egui::vec2(-hr, 0.0),
+                ];
+                let hcol = Color32::from_rgba_unmultiplied(120, 210, 250, if hidden { 110 } else { 215 });
+                painter.add(egui::Shape::closed_line(hpts, Stroke::new(1.3, hcol)));
+            }
             if ci.is_capital {
                 let pts = star(sp, 8.0, 3.6);
                 painter.add(egui::Shape::convex_polygon(star(sp, 3.6, 3.6), col, Stroke::NONE));
@@ -8399,6 +9851,13 @@ impl App {
                     if human == Some(ci.owner) || c.is_observer() {
                         let r_arc = if ci.is_capital { 12.0 } else { 7.8 + 1.6 * ci.size };
                         draw_progress_arc(sp, r_arc, proj.progress(), BRASS, 1.8);
+                    }
+                }
+                if let Some(h) = &ci.harbour {
+                    if h.blockade > 0.3 {
+                        let pulse = 0.5 + 0.5 * (t_anim * 5.0).sin();
+                        let a = (120.0 + 120.0 * h.blockade) as u8;
+                        painter.circle_stroke(sp, 10.5 + 2.0 * pulse, Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 70, 50, a)));
                     }
                 }
             }
@@ -8610,14 +10069,39 @@ impl App {
                         sp + egui::vec2(0.0, 10.0 * badge_s),
                         sp + egui::vec2(-w, 2.0 * badge_s),
                     ];
-                    painter.add(egui::Shape::convex_polygon(shield, col, Stroke::new(1.8, c32(a.supply.color(), 1.0))));
+                    let stroke_col = if let Some(m) = a.muster {
+                        if m.stalled {
+                            BAD
+                        } else if m.paused {
+                            TEXT_DIM
+                        } else {
+                            WARN
+                        }
+                    } else {
+                        c32(a.supply.color(), 1.0)
+                    };
+                    painter.add(egui::Shape::convex_polygon(shield, col, Stroke::new(1.8, stroke_col)));
+                    let shield_txt = if let Some(m) = a.muster {
+                        if m.paused {
+                            format!("⏸{}", fmt_men(a.men_k))
+                        } else {
+                            format!("{}/{}", fmt_men(a.men_k), fmt_men(m.target_men_k))
+                        }
+                    } else {
+                        fmt_men(a.men_k)
+                    };
                     painter.text(
                         sp + egui::vec2(0.0, -2.0 * badge_s),
                         Align2::CENTER_CENTER,
-                        fmt_men(a.men_k),
-                        FontId::proportional(10.0 * badge_s),
+                        shield_txt,
+                        FontId::proportional((if a.is_mustering() { 8.6 } else { 10.0 }) * badge_s),
                         Color32::WHITE,
                     );
+                    if let Some(m) = a.muster {
+                        let arc_col = if m.stalled { BAD } else if m.paused { TEXT_DIM } else { WARN };
+                        painter.circle_stroke(sp, 14.5 * badge_s, Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 196, 118, 65)));
+                        draw_progress_arc(sp, 14.5 * badge_s, a.muster_progress(), arc_col, 2.2);
+                    }
                     if a.embarked {
                         let hull = vec![
                             sp + egui::vec2(-14.0, 11.0),
@@ -8871,26 +10355,12 @@ impl App {
                 anchor: sp,
                 text: &ci.name,
                 font: label_font.clone(),
-                color: Color32::from_rgb(246, 240, 226),
+                color: if ci.is_port() {
+                    Color32::from_rgb(212, 236, 255)
+                } else {
+                    Color32::from_rgb(246, 240, 226)
+                },
                 must_draw: priority <= 1,
-            });
-        }
-        for p in &c.ports {
-            let Some(sp) = self.screen(p.land_lat, p.land_lon, rect) else { continue };
-            let under_atk = !fogged(p.owner, p.land_lat, p.land_lon)
-                && !matches!(self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by), SiteAttackStatus::Calm);
-            let sel = self.selection == Selection::Port(p.id);
-            if !(zoomed || sel || under_atk) {
-                continue;
-            }
-            let priority = if sel || under_atk { 0 } else { 3 };
-            labels.push(PendingLabel {
-                priority,
-                anchor: sp,
-                text: &p.name,
-                font: port_font.clone(),
-                color: Color32::from_rgba_unmultiplied(200, 225, 255, 220),
-                must_draw: priority == 0,
             });
         }
         labels.sort_by_key(|l| l.priority);
@@ -8930,6 +10400,121 @@ impl App {
                 painter.galley(pos + egui::vec2(1.0, 1.0), shadow, Color32::BLACK);
                 painter.galley(pos, galley, Color32::WHITE);
                 occupied.push(r);
+            }
+        }
+
+        // Pass 6: Per-mode on-map affordance pills over player cities (Raise Army size, Fleet shipyard, Scout, Road targets).
+        if let Some(me) = human {
+            if !c.awaiting_capital && self.tool != Tool::Command && self.tool != Tool::FoundCity {
+                let pill_font = FontId::proportional(10.5 * map_s);
+                let accent = self.tool.accent();
+                let pulse = 0.5 + 0.5 * (t_anim * 4.0).sin();
+                let draw_city_pill = |sp: Pos2, text: String, fg: Color32, border: Color32, ring: bool| {
+                    if ring {
+                        painter.circle_stroke(
+                            sp,
+                            13.0 + 2.5 * pulse,
+                            Stroke::new(1.8, Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), 195)),
+                        );
+                    }
+                    let g = painter.layout_no_wrap(text, pill_font.clone(), fg);
+                    let sz = g.size() + egui::vec2(10.0, 4.0);
+                    let r = Rect::from_center_size(sp + egui::vec2(0.0, -21.0), sz);
+                    painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(10, 14, 22, 225));
+                    painter.rect_stroke(r, 4.0, Stroke::new(1.2, border));
+                    painter.galley(r.min + egui::vec2(5.0, 2.0), g, Color32::WHITE);
+                };
+                match self.tool {
+                    Tool::RaiseArmy => {
+                        for ci in c.cities.iter().filter(|ci| ci.owner == me && !ci.is_under_construction()) {
+                            let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
+                            if let Some(ma) = c.city_active_muster(ci.id) {
+                                let m = ma.muster.unwrap();
+                                let icon = if m.paused { "⏸" } else if m.stalled { "!" } else { "⏳" };
+                                let col = if m.stalled { BAD } else if m.paused { TEXT_DIM } else { WARN };
+                                draw_city_pill(
+                                    sp,
+                                    format!("{icon} {}/{}", fmt_men(ma.men_k), fmt_men(m.target_men_k)),
+                                    col,
+                                    col,
+                                    true,
+                                );
+                            } else if ci.siege > 0.0 {
+                                draw_city_pill(sp, "Siege".into(), BAD, BAD, false);
+                            } else if let Some((raise_k, _)) = c.city_raiseable_army_k(&self.snapshot, me, ci.id) {
+                                if raise_k >= MIN_ARMY_LEVY_K {
+                                    let rich = raise_k >= TARGET_ARMY_LEVY_K * 0.85;
+                                    let col = if rich { GOOD } else { accent };
+                                    draw_city_pill(sp, format!("⚔ +{}", fmt_men(raise_k)), col, col, true);
+                                } else {
+                                    draw_city_pill(
+                                        sp,
+                                        format!("low {}", fmt_men(raise_k)),
+                                        TEXT_DIM,
+                                        EDGE_DIM,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Tool::BuildFleet => {
+                        for ci in c.cities.iter().filter(|ci| ci.owner == me && !ci.is_under_construction() && ci.is_port()) {
+                            let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
+                            let h = ci.harbour.as_ref().unwrap();
+                            let sailors = c.basin_manpower(&self.snapshot, me, ci.lat, ci.lon, SAILOR_RADIUS_KM).available_k;
+                            if h.blockade >= 0.55 {
+                                draw_city_pill(sp, "⚓ Blockaded".into(), BAD, BAD, false);
+                            } else if h.shipyard_cooldown > 0.0 {
+                                draw_city_pill(sp, format!("⚓ Busy {:.0}d", h.shipyard_cooldown.ceil()), WARN, WARN, false);
+                            } else if sailors < FLEET_CREW_K {
+                                draw_city_pill(sp, format!("⚓ {} sailors", fmt_men(sailors)), TEXT_DIM, EDGE_DIM, false);
+                            } else {
+                                draw_city_pill(sp, format!("⚓ Ready ({})", fmt_men(sailors)), accent, accent, true);
+                            }
+                        }
+                    }
+                    Tool::RaiseScout => {
+                        for ci in c.cities.iter().filter(|ci| ci.owner == me && !ci.is_under_construction()) {
+                            let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
+                            let avail = c.basin_manpower(&self.snapshot, me, ci.lat, ci.lon, LEVY_RADIUS_KM).available_k;
+                            if avail >= SCOUT_MEN_K {
+                                draw_city_pill(sp, format!("👁 +{}k ({SCOUT_COST:.0}g)", SCOUT_MEN_K), accent, accent, true);
+                            } else {
+                                draw_city_pill(sp, "low levy".into(), TEXT_DIM, EDGE_DIM, false);
+                            }
+                        }
+                    }
+                    Tool::BuildRoad => {
+                        if let Some(tier) = c.polity_effects(me).max_road_tier {
+                            if let Some(from) = self.hud.road_from {
+                                for (to, _, cost, _, is_upg, est_tr) in c.road_candidates_from(&self.world, me, from, tier) {
+                                    let SiteRef::City(tid) = to;
+                                    let Some(ci) = c.city(tid) else { continue };
+                                    let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
+                                    let verb = if is_upg { "↑" } else { "+" };
+                                    let col = if c.polities[me].treasury >= cost { GOOD } else { TEXT_DIM };
+                                    let lbl = if est_tr >= 0.02 {
+                                        format!("{verb}{cost:.0}g (+{est_tr:.2}/d)")
+                                    } else {
+                                        format!("{verb}{cost:.0}g")
+                                    };
+                                    draw_city_pill(sp, lbl, col, col, c.polities[me].treasury >= cost);
+                                }
+                            } else {
+                                for ci in c.cities.iter().filter(|ci| ci.owner == me && !ci.is_under_construction()) {
+                                    let Some(sp) = self.screen_with(&proj, ci.lat, ci.lon) else { continue };
+                                    painter.circle_stroke(
+                                        sp,
+                                        12.0 + 2.0 * pulse,
+                                        Stroke::new(1.6, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 185)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -9004,10 +10589,20 @@ impl App {
                 Selection::City(id) => {
                     if let Some(ci) = c.cities.iter().find(|x| x.id == id) {
                         let cap = if ci.is_capital { "★ " } else { "" };
+                        let ptag = if ci.is_port() { "⚓ " } else { "" };
                         let col = c32(lighten(c.polities[ci.owner].color, 0.35), 1.0);
+                        let extra = if let Some(h) = &ci.harbour {
+                            if h.blockade > 0.05 {
+                                format!("  •  Port (Blockade {:.0}%)", h.blockade * 100.0)
+                            } else {
+                                "  •  Port".to_string()
+                            }
+                        } else {
+                            String::new()
+                        };
                         lines.push((
                             format!(
-                                "{cap}{} ({})  •  {} {:.1}  •  Hold {:.0}%",
+                                "{cap}{ptag}{} ({})  •  {} {:.1}  •  Hold {:.0}%{extra}",
                                 ci.name,
                                 c.polity_name(ci.owner),
                                 ci.tier_label(),
@@ -9018,62 +10613,6 @@ impl App {
                         ));
                         let atk = if sees(ci.owner, ci.lat, ci.lon) {
                             self.site_attack_status(ci.owner, ci.lat, ci.lon, ci.siege, ci.siege_by)
-                        } else {
-                            lines.push(("  Beyond your sight".to_string(), TEXT_DIM));
-                            SiteAttackStatus::Calm
-                        };
-                        match atk {
-                            SiteAttackStatus::UnderSiege {
-                                attacker,
-                                progress,
-                                rate,
-                                ..
-                            } => {
-                                let eta = if rate > 0.0 {
-                                    format!(" ({:.1} d left)", ((CAPTURE_DAYS - progress).max(0.0)) / rate)
-                                } else {
-                                    String::new()
-                                };
-                                lines.push((
-                                    format!(
-                                        "  UNDER SIEGE by {} — {:.0}%{eta}",
-                                        c.polity_name(attacker),
-                                        (progress / CAPTURE_DAYS * 100.0).clamp(0.0, 100.0)
-                                    ),
-                                    BAD,
-                                ));
-                            }
-                            SiteAttackStatus::Contested {
-                                attackers,
-                                defenders,
-                                lead_attacker,
-                            } => {
-                                lines.push((
-                                    format!(
-                                        "  CONTESTED ({} {attackers} vs {defenders} defending)",
-                                        c.polity_name(lead_attacker)
-                                    ),
-                                    WARN,
-                                ));
-                            }
-                            SiteAttackStatus::Calm => {}
-                        }
-                    }
-                }
-                Selection::Port(id) => {
-                    if let Some(p) = c.ports.iter().find(|x| x.id == id) {
-                        let col = c32(lighten(c.polities[p.owner].color, 0.35), 1.0);
-                        lines.push((
-                            format!(
-                                "◆ Port of {} ({})  •  Blockade {:.0}%",
-                                p.name,
-                                c.polity_name(p.owner),
-                                p.blockade * 100.0
-                            ),
-                            col,
-                        ));
-                        let atk = if sees(p.owner, p.land_lat, p.land_lon) {
-                            self.site_attack_status(p.owner, p.land_lat, p.land_lon, p.siege, p.siege_by)
                         } else {
                             lines.push(("  Beyond your sight".to_string(), TEXT_DIM));
                             SiteAttackStatus::Calm
@@ -9232,6 +10771,22 @@ impl App {
                     Ok(cost) => {
                         let out = c.found_city_outlook(&self.snapshot, me, lat, lon);
                         let pot_tier = natural_frontiers::campaign::city_tier_label(out.target_size);
+                        let water = c.coastal_water_for(w, lat, lon);
+                        if let Some((wl, wo)) = water {
+                            if let Some(wsp) = self.screen(wl, wo, rect) {
+                                let cyan = Color32::from_rgb(90, 220, 255);
+                                painter.line_segment([pos, wsp], Stroke::new(1.6, cyan));
+                                painter.circle_filled(wsp, 4.5, cyan);
+                                painter.circle_stroke(pos, 10.0, Stroke::new(1.8, cyan));
+                            }
+                        } else {
+                            painter.circle_stroke(pos, 10.0, Stroke::new(1.8, Tool::FoundCity.accent()));
+                        }
+                        let kind_lbl = if water.is_some() {
+                            "⚓ Coastal Port City"
+                        } else {
+                            "Inland City"
+                        };
                         let note = if let Some((hub, hub_owner)) = out.overshadowed_by {
                             let who = if hub_owner == me {
                                 hub
@@ -9244,23 +10799,18 @@ impl App {
                         } else {
                             format!("open basin -> {pot_tier} {:.1}", out.target_size)
                         };
-                        (format!("✔ Found Village here ({cost:.0}g, {CITY_BUILD_DAYS:.0} d) — {note}"), true)
+                        (format!("✔ Found {kind_lbl} ({cost:.0}g, {CITY_BUILD_DAYS:.0} d) — {note}"), true)
                     }
                     Err(e) => (format!("✖ {e}"), false),
                 }),
-                Tool::BuildPort => {
-                    let (la, lo) = w.nearest_land_near(lat, lon, self.era, 1).unwrap_or((lat, lon));
-                    Some(match c.can_build_port(w, &self.snapshot, me, la, lo) {
-                        Ok((cost, _, _)) => (format!("✔ Build a Port here ({cost:.0}g, {PORT_BUILD_DAYS:.0} d)"), true),
-                        Err(e) => (format!("✖ {e}"), false),
-                    })
-                }
                 Tool::RaiseArmy => Some(match c.can_raise_army(w, &self.snapshot, me, lat, lon) {
                     Ok(m) => (
                         format!(
-                            "✔ Muster {} Army at {} (basin: {} / {}, {:.0}%)",
+                            "✔ Begin Raising {} Army at {} (~{:.0}g over ~{:.0} d; basin {} / {}, {:.0}%)",
                             fmt_men(m.men_k),
                             m.site,
+                            m.cost,
+                            m.est_days,
                             fmt_men(m.basin.available_k),
                             fmt_men(m.basin.max_k),
                             m.basin.avg_health * 100.0
@@ -9313,17 +10863,9 @@ impl App {
                             }
                         }
                     }
-                    for pt in c.ports.iter().filter(|pt| !pt.is_under_construction()) {
-                        if eligible(pt.owner) {
-                            let d = great_circle_km(lat, lon, pt.land_lat, pt.land_lon);
-                            if d <= 120.0 && nearest.as_ref().map_or(true, |b| d < b.0) {
-                                nearest = Some((d, SiteRef::Port(pt.id), pt.name.clone()));
-                            }
-                        }
-                    }
                     Some(match (self.hud.road_from, nearest) {
                         (None, Some((_, _, name))) => (format!("✔ Click to start {} from {name}", tier.label()), true),
-                        (None, None) => ("Click one of your Cities or Ports to start a corridor".into(), false),
+                        (None, None) => ("Click one of your Cities to start a corridor".into(), false),
                         (Some(from), Some((_, to, name))) if from != to => {
                             let d = c
                                 .site_info(from)
@@ -9346,7 +10888,7 @@ impl App {
                                 ok,
                             )
                         }
-                        (Some(_), _) => ("Click a domestic, allied, or peaceful City/Port (Esc to cancel)".into(), true),
+                        (Some(_), _) => ("Click a domestic, allied, or peaceful City (Esc to cancel)".into(), true),
                     })
                 }
                 Tool::Command => None,
@@ -10159,6 +11701,8 @@ impl App {
                     suez_open: p.suez_open,
                     panama_open: p.panama_open,
                     fog_enabled: false,
+                    arability_heatmap_alpha: 0.0,
+                    heatmap_player_id: -1,
                 };
                 ui.painter().add(egui::PaintCallback {
                     rect,
@@ -10275,7 +11819,7 @@ impl App {
         let t_anim = self.start.elapsed().as_secs_f32();
         let c = &self.campaign;
 
-        // 1. Secondary cities & ports as subtle geographic anchors.
+        // 1. Secondary cities as subtle geographic anchors (coastal ports carry a soft cyan ring).
         for ci in &c.cities {
             if ci.is_capital {
                 continue;
@@ -10285,12 +11829,9 @@ impl App {
                 let r = if selected_idx == Some(ci.owner) { 3.3 } else { 2.4 };
                 painter.circle_filled(sp, r, col);
                 painter.circle_stroke(sp, r, Stroke::new(0.8, Color32::from_black_alpha(170)));
-            }
-        }
-        for pt in &c.ports {
-            if let Some(sp) = self.screen(pt.land_lat, pt.land_lon, rect) {
-                let col = c.polities.get(pt.owner).map_or(TEXT_BODY, |p| c32(lighten(p.color, 0.35), 0.85));
-                painter.circle_stroke(sp, 2.8, Stroke::new(1.1, col));
+                if ci.is_port() {
+                    painter.circle_stroke(sp, r + 1.4, Stroke::new(0.9, Color32::from_rgba_unmultiplied(120, 210, 250, 175)));
+                }
             }
         }
 

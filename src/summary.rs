@@ -290,7 +290,7 @@ pub fn compute_polity_score(c: &Campaign, pid: usize) -> PolityScore {
     let s = &p.stats;
     let cities_count = c.cities.iter().filter(|x| x.owner == pid).count() as f32;
     let total_city_size: f32 = c.cities.iter().filter(|x| x.owner == pid).map(|x| x.size).sum();
-    let ports_count = c.ports.iter().filter(|x| x.owner == pid).count() as f32;
+    let ports_count = c.cities.iter().filter(|x| x.owner == pid && x.is_port()).count() as f32;
     let fleets_count = c.fleets.iter().filter(|x| x.owner == pid).count() as f32;
     let market_tax: f32 = c.cities.iter().filter(|x| x.owner == pid).map(|x| x.market_tax()).sum();
     let gross_income = if p.alive {
@@ -346,7 +346,7 @@ pub fn build_history_sample(c: &Campaign) -> HistorySample {
     for pid in 0..c.polities.len() {
         let p = &c.polities[pid];
         let cities = c.cities.iter().filter(|x| x.owner == pid).count().min(u16::MAX as usize) as u16;
-        let ports = c.ports.iter().filter(|x| x.owner == pid).count().min(u16::MAX as usize) as u16;
+        let ports = c.cities.iter().filter(|x| x.owner == pid && x.is_port()).count().min(u16::MAX as usize) as u16;
         let fleets = c.fleets.iter().filter(|x| x.owner == pid).count().min(u16::MAX as usize) as u16;
         let market_tax: f32 = c.cities.iter().filter(|x| x.owner == pid).map(|x| x.market_tax()).sum();
         let income = if p.alive {

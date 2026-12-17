@@ -68,6 +68,8 @@ fn calib_city(owner: usize, lat: f32, lon: f32, world: &ContinuumWorld) -> City 
         build_remaining: 0.0,
         build_total: 0.0,
         building_in_progress: None,
+        building_queue: Vec::new(),
+        harbour: None,
         basin_wealth: 2.5,
         target_size: 1.7,
         road_trade: 0.0,
@@ -437,7 +439,7 @@ impl Smoke {
             );
         }
         for l in &self.campaign.lanes {
-            let port = |id: u32| self.campaign.ports.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+            let port = |id: u32| self.campaign.cities.iter().find(|c| c.id == id).map_or("?", |c| c.name.as_str());
             let choke = l
                 .min_security_pos
                 .map(|(la, lo)| {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 // City & Port Upgrades
 // ---------------------------------------------------------------------------
 
-/// An active construction project inside a City or Port.
+/// An active construction project inside a City.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Construction<T> {
     pub item: T,
@@ -50,10 +50,28 @@ pub enum CityBuilding {
     Depot,
     /// Guildhall / urban exchange (requires Cartography): direct tax + export wealth boost.
     Market,
+    /// Coastal slipways (coastal cities only): -35% shipyard cooldown, +60% fleet refit speed, +3k harbour sailors.
+    Drydock,
+    /// Coastal battery (coastal cities only): stronger siege hold, -35% blockade pressure, fires on blockaders.
+    HarbourFort,
+    /// Maritime exchange (coastal cities, requires Cartography): +35% export wealth & +25% port trade bonus.
+    CustomHouse,
 }
 
 impl CityBuilding {
-    pub const ALL: [CityBuilding; 6] = [
+    pub const ALL: [CityBuilding; 9] = [
+        CityBuilding::Granary,
+        CityBuilding::University,
+        CityBuilding::Depot,
+        CityBuilding::Fortress,
+        CityBuilding::Bastion,
+        CityBuilding::Market,
+        CityBuilding::Drydock,
+        CityBuilding::HarbourFort,
+        CityBuilding::CustomHouse,
+    ];
+
+    pub const LAND_ALL: [CityBuilding; 6] = [
         CityBuilding::Granary,
         CityBuilding::University,
         CityBuilding::Depot,
@@ -61,6 +79,16 @@ impl CityBuilding {
         CityBuilding::Bastion,
         CityBuilding::Market,
     ];
+
+    pub const HARBOUR_ALL: [CityBuilding; 3] = [
+        CityBuilding::Drydock,
+        CityBuilding::HarbourFort,
+        CityBuilding::CustomHouse,
+    ];
+
+    pub fn requires_port(self) -> bool {
+        matches!(self, Self::Drydock | Self::HarbourFort | Self::CustomHouse)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -70,6 +98,9 @@ impl CityBuilding {
             Self::Bastion => "Bastion Citadel",
             Self::Depot => "Supply Depot",
             Self::Market => "Grand Market",
+            Self::Drydock => "Naval Drydock",
+            Self::HarbourFort => "Coastal Battery",
+            Self::CustomHouse => "Custom House",
         }
     }
 
@@ -81,6 +112,9 @@ impl CityBuilding {
             Self::Bastion => "CIT",
             Self::Depot => "DEP",
             Self::Market => "MKT",
+            Self::Drydock => "DCK",
+            Self::HarbourFort => "BAT",
+            Self::CustomHouse => "EXG",
         }
     }
 
@@ -92,6 +126,9 @@ impl CityBuilding {
             Self::Bastion => 95.0,
             Self::Depot => 55.0,
             Self::Market => 70.0,
+            Self::Drydock => 65.0,
+            Self::HarbourFort => 60.0,
+            Self::CustomHouse => 75.0,
         }
     }
 
@@ -103,6 +140,9 @@ impl CityBuilding {
             Self::Bastion => 0.18,
             Self::Depot => 0.10,
             Self::Market => 0.05,
+            Self::Drydock => 0.10,
+            Self::HarbourFort => 0.10,
+            Self::CustomHouse => 0.05,
         }
     }
 
@@ -111,8 +151,11 @@ impl CityBuilding {
         match self {
             Self::Granary => 20.0,
             Self::Depot => 24.0,
+            Self::CustomHouse => 24.0,
             Self::Market => 25.0,
+            Self::Drydock => 28.0,
             Self::Fortress => 30.0,
+            Self::HarbourFort => 30.0,
             Self::University => 35.0,
             Self::Bastion => 45.0,
         }
@@ -122,7 +165,7 @@ impl CityBuilding {
     pub fn required_tech(self) -> Option<TechId> {
         match self {
             Self::Bastion => Some(TechId::Artillery),
-            Self::Market => Some(TechId::Cartography),
+            Self::Market | Self::CustomHouse => Some(TechId::Cartography),
             _ => None,
         }
     }
@@ -136,11 +179,11 @@ impl CityBuilding {
     }
 
     /// Minimum settlement size required to construct this building.
-    /// Military/frontier works (`Fortress`, `Bastion`, `Depot`) can stand even
-    /// in small villages; civic works require an established town or city.
+    /// Military/frontier and harbour works can stand even in small villages;
+    /// civic works require an established town or city.
     pub fn min_city_size(self) -> f32 {
         match self {
-            Self::Fortress | Self::Bastion | Self::Depot => 0.0,
+            Self::Fortress | Self::Bastion | Self::Depot | Self::Drydock | Self::HarbourFort | Self::CustomHouse => 0.0,
             Self::Granary => 0.90,
             Self::Market => 1.10,
             Self::University => 1.45,
@@ -153,7 +196,7 @@ impl CityBuilding {
             Self::Granary => Some("Town"),
             Self::Market => Some("Town"),
             Self::University => Some("City"),
-            Self::Fortress | Self::Bastion | Self::Depot => None,
+            Self::Fortress | Self::Bastion | Self::Depot | Self::Drydock | Self::HarbourFort | Self::CustomHouse => None,
         }
     }
 
@@ -165,80 +208,9 @@ impl CityBuilding {
             Self::Bastion => "3.2x siege hold, +1.15 local defense, +0.95 garrison fire",
             Self::Depot => "+50% nearby reinforce, +25% levy recovery, +20% authority",
             Self::Market => "Town (1.10+): scaled urban tax, +40% city exports, +15% basin pull",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum PortBuilding {
-    /// Expands slipways: -35% shipyard cooldown, +60% fleet refit speed, +3k harbour sailors.
-    Drydock,
-    /// Coastal battery: 2.2x port siege resistance, -35% blockade pressure, fires on blockaders.
-    HarbourFort,
-    /// Maritime exchange (requires Cartography): +35% export wealth & +25% port trade bonus.
-    CustomHouse,
-}
-
-impl PortBuilding {
-    pub const ALL: [PortBuilding; 3] = [
-        PortBuilding::Drydock,
-        PortBuilding::HarbourFort,
-        PortBuilding::CustomHouse,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Drydock => "Naval Drydock",
-            Self::HarbourFort => "Coastal Battery",
-            Self::CustomHouse => "Custom House",
-        }
-    }
-
-    pub fn short_tag(self) -> &'static str {
-        match self {
-            Self::Drydock => "DCK",
-            Self::HarbourFort => "BAT",
-            Self::CustomHouse => "EXG",
-        }
-    }
-
-    pub fn cost(self) -> f32 {
-        match self {
-            Self::Drydock => 65.0,
-            Self::HarbourFort => 60.0,
-            Self::CustomHouse => 75.0,
-        }
-    }
-
-    pub fn upkeep(self) -> f32 {
-        match self {
-            Self::Drydock => 0.10,
-            Self::HarbourFort => 0.10,
-            Self::CustomHouse => 0.05,
-        }
-    }
-
-    /// Sim-days required to complete this port upgrade.
-    pub fn build_days(self) -> f32 {
-        match self {
-            Self::CustomHouse => 24.0,
-            Self::Drydock => 28.0,
-            Self::HarbourFort => 30.0,
-        }
-    }
-
-    pub fn required_tech(self) -> Option<TechId> {
-        match self {
-            Self::CustomHouse => Some(TechId::Cartography),
-            _ => None,
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Self::Drydock => "-35% shipyard days, +60% refit speed, +3k sailors",
-            Self::HarbourFort => "2.2x siege hold, -35% blockade, fires on blockading fleets",
-            Self::CustomHouse => "+35% export wealth, +25% port trade income",
+            Self::Drydock => "Coastal: -35% shipyard days, +60% refit speed, +3k sailors",
+            Self::HarbourFort => "Coastal: +0.8x siege hold, -35% blockade, fires on blockading fleets",
+            Self::CustomHouse => "Coastal: +35% export wealth, +25% port trade income",
         }
     }
 }
@@ -953,11 +925,10 @@ impl RoadTier {
     }
 }
 
-/// Reference to a land site endpoint (City or Port) for road/rail networks.
+/// Reference to a land site endpoint (City) for road/rail networks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SiteRef {
     City(u32),
-    Port(u32),
 }
 
 fn default_road_throughput() -> f32 {

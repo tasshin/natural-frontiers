@@ -221,6 +221,11 @@ pub struct GlobePaintOptions {
     /// Military fog of war: veil terrain and rival washes outside the live
     /// vision mask (see [`ContinuumGlobeRenderer::update_vision`]).
     pub fog_enabled: bool,
+    /// Opacity (`0..1`) of the soil arability heatmap overlay (active in Found City mode).
+    pub arability_heatmap_alpha: f32,
+    /// Polity id (`0..63`) whose >= 16% founding territory is highlighted in the arability
+    /// heatmap, or `-1` to shade all land equally (e.g. capital placement).
+    pub heatmap_player_id: i32,
 }
 
 impl Default for GlobePaintOptions {
@@ -236,6 +241,8 @@ impl Default for GlobePaintOptions {
             suez_open: false,
             panama_open: false,
             fog_enabled: false,
+            arability_heatmap_alpha: 0.0,
+            heatmap_player_id: -1,
         }
     }
 }
@@ -462,6 +469,8 @@ struct GlobeUniforms {
     u_suez_open: Option<glow::UniformLocation>,
     u_panama_open: Option<glow::UniformLocation>,
     u_fog_enabled: Option<glow::UniformLocation>,
+    u_arability_heatmap: Option<glow::UniformLocation>,
+    u_heatmap_player: Option<glow::UniformLocation>,
 }
 
 struct LineUniforms {
@@ -581,6 +590,7 @@ impl ContinuumGlobeRenderer {
                 ("u_sea_ids", 5),
                 ("u_sea_vals", 6),
                 ("u_vision", 7),
+                ("u_terrain", 8),
             ] {
                 crate::gpu_sim::set_sampler(gl, globe_program, name, unit);
             }
@@ -597,6 +607,8 @@ impl ContinuumGlobeRenderer {
                 u_suez_open: gl.get_uniform_location(globe_program, "u_suez_open"),
                 u_panama_open: gl.get_uniform_location(globe_program, "u_panama_open"),
                 u_fog_enabled: gl.get_uniform_location(globe_program, "u_fog_enabled"),
+                u_arability_heatmap: gl.get_uniform_location(globe_program, "u_arability_heatmap"),
+                u_heatmap_player: gl.get_uniform_location(globe_program, "u_heatmap_player"),
             };
             let line_uniforms = LineUniforms {
                 u_vp: gl.get_uniform_location(line_program, "u_vp"),
@@ -793,6 +805,12 @@ impl ContinuumGlobeRenderer {
             if let Some(loc) = &gu.u_suez_open { gl.uniform_1_i32(Some(loc), opts.suez_open as i32); }
             if let Some(loc) = &gu.u_panama_open { gl.uniform_1_i32(Some(loc), opts.panama_open as i32); }
             if let Some(loc) = &gu.u_fog_enabled { gl.uniform_1_f32(Some(loc), if opts.fog_enabled { 1.0 } else { 0.0 }); }
+            if let Some(loc) = &gu.u_arability_heatmap {
+                gl.uniform_1_f32(Some(loc), opts.arability_heatmap_alpha.clamp(0.0, 1.0));
+            }
+            if let Some(loc) = &gu.u_heatmap_player {
+                gl.uniform_1_i32(Some(loc), opts.heatmap_player_id);
+            }
 
             let [l03, l47] = sim.current_land_textures();
             let [s03, s47] = sim.current_sea_textures();
@@ -806,6 +824,7 @@ impl ContinuumGlobeRenderer {
                 s03,
                 s47,
                 self.vision_tex,
+                sim.terrain_tex(),
             ];
             for (i, t) in units.iter().enumerate() {
                 bind_tex(gl, i as u32, Some(*t));
@@ -1060,6 +1079,8 @@ uniform sampler2D u_land_vals;
 uniform usampler2D u_sea_ids;
 uniform sampler2D u_sea_vals;
 uniform sampler2D u_vision;
+// Static sim terrain (0.25 deg): R elev/6000, G arability (0..1), B land_cond, A ruggedness.
+uniform sampler2D u_terrain;
 
 uniform vec3 u_eye;
 uniform vec3 u_sun;
@@ -1070,6 +1091,8 @@ uniform float u_time;
 uniform int u_suez_open;
 uniform int u_panama_open;
 uniform float u_fog_enabled;
+uniform float u_arability_heatmap;
+uniform int u_heatmap_player;
 // 1 when u_albedo / u_elev are the 4K atlas (albedo A = anti-aliased land mask).
 uniform float u_has_4k_mask;
 uniform float u_relief_exag;
@@ -1165,6 +1188,48 @@ void sample_sparse_field(
         else if (x > m2) { m2 = x; }
     }
     col = sum_v > 1e-5 ? col / sum_v : vec3(0.0);
+}
+
+// Bilinearly sample one polity's land influence for the arability founding-zone highlight.
+float sample_polity_land(vec2 uv, uint pid) {
+    ivec2 size = textureSize(u_land_ids, 0);
+    vec2 f = uv * vec2(size) - 0.5;
+    vec2 fl = floor(f);
+    vec2 t = f - fl;
+    ivec2 i0 = ivec2(fl);
+    float acc = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 c = ivec2(((i0.x + o.x) % size.x + size.x) % size.x, clamp(i0.y + o.y, 0, size.y - 1));
+        float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+        uvec4 is_ = texelFetch(u_land_ids, c, 0);
+        vec4 vs = texelFetch(u_land_vals, c, 0) * 1.5;
+        for (int s = 0; s < 4; ++s) {
+            if (is_[s] == pid) {
+                acc += w * max(vs[s], 0.0);
+                break;
+            }
+        }
+    }
+    return acc;
+}
+
+vec3 arability_ramp(float a) {
+    float x = clamp(a, 0.0, 1.0);
+    vec3 c0 = vec3(0.32, 0.22, 0.18); // barren rock / desert
+    vec3 c1 = vec3(0.76, 0.42, 0.18); // marginal / steppe
+    vec3 c2 = vec3(0.92, 0.78, 0.24); // fair farmland
+    vec3 c3 = vec3(0.34, 0.78, 0.28); // fertile plain
+    vec3 c4 = vec3(0.14, 0.94, 0.54); // prime alluvial basin
+    if (x < 0.22) {
+        return mix(c0, c1, x / 0.22);
+    } else if (x < 0.48) {
+        return mix(c1, c2, (x - 0.22) / 0.26);
+    } else if (x < 0.74) {
+        return mix(c2, c3, (x - 0.48) / 0.26);
+    } else {
+        return mix(c3, c4, (x - 0.74) / 0.26);
+    }
 }
 
 void main() {
@@ -1264,12 +1329,14 @@ void main() {
 
     // ---- Live land influence: soft luminous fluid wash ----
     float land_mask = hi_res ? hi_land : (water ? 0.45 : 1.0);
-    if (land_alpha > 0.0 && land_mask > 0.0) {
+    float hm_active = u_arability_heatmap * (hi_res ? hi_land : (water ? 0.0 : 1.0));
+    float eff_land_alpha = land_alpha * mix(1.0, 0.28, hm_active);
+    if (eff_land_alpha > 0.0 && land_mask > 0.0) {
         float sumL, m1, m2;
         vec3 pcol;
         sample_sparse_field(v_uv, true, hi_res, u_land_ids, u_land_vals, sumL, pcol, m1, m2);
         if (sumL > 1e-3) {
-            float wash = smoothstep(0.02, 0.75, sumL) * land_alpha * land_mask;
+            float wash = smoothstep(0.02, 0.75, sumL) * eff_land_alpha * land_mask;
             vec3 lit_pol = pcol * (0.50 + 0.55 * light);
             // Iso-contour ripples on the outer slopes reveal the pressure gradient.
             float slope_band = smoothstep(0.04, 0.22, m1) * (1.0 - smoothstep(0.55, 1.05, m1));
@@ -1277,15 +1344,38 @@ void main() {
             lit_pol *= 1.0 + 0.16 * (ripple - 0.5) * slope_band;
             col = mix(col, mix(col, lit_pol, 0.82), wash);
             // Core glow.
-            col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * land_alpha * (hi_res ? hi_land : 1.0);
+            col += pcol * 0.16 * smoothstep(0.75, 1.3, m1) * eff_land_alpha * (hi_res ? hi_land : 1.0);
             // Contested marchland shimmer.
             float ratio = m2 / max(m1, 1e-4);
             float contested = smoothstep(0.15, 0.30, m2) * smoothstep(0.45, 0.90, ratio);
             if (contested > 0.0) {
                 float shimmer = 0.5 + 0.5 * sin(u_time * 2.6 + dot(up, vec3(173.0, 211.0, 197.0)));
                 col = mix(col, vec3(1.0, 0.80, 0.40) * (0.65 + 0.5 * light),
-                          contested * (0.22 + 0.18 * shimmer) * land_alpha * (hi_res ? hi_land : 1.0));
+                          contested * (0.22 + 0.18 * shimmer) * eff_land_alpha * (hi_res ? hi_land : 1.0));
             }
+        }
+    }
+
+    // ---- Soil arability heatmap overlay (Found City mode) ----
+    if (hm_active > 0.001) {
+        float arab = texture(u_terrain, v_uv).g;
+        vec3 heat = arability_ramp(arab) * (0.48 + 0.62 * light);
+        float in_zone = 1.0;
+        float rim_line = 0.0;
+        if (u_heatmap_player >= 0) {
+            float pinf = sample_polity_land(v_uv, uint(u_heatmap_player));
+            in_zone = smoothstep(0.145, 0.175, pinf);
+            // Crisp luminous contour line at the 16% minimum founding influence threshold.
+            rim_line = smoothstep(0.135, 0.16, pinf) * (1.0 - smoothstep(0.16, 0.185, pinf));
+        }
+        float blend = hm_active * mix(0.32, 0.78, in_zone);
+        vec3 dimmed_heat = mix(vec3(dot(heat, vec3(0.299, 0.587, 0.114))), heat, mix(0.48, 1.0, in_zone));
+        col = mix(col, dimmed_heat, blend);
+        // Subtle fertility iso-bands inside buildable territory make peak basins pop immediately.
+        float band = smoothstep(0.68, 0.92, arab) * in_zone * hm_active;
+        col += vec3(0.12, 0.24, 0.14) * band * 0.45;
+        if (rim_line > 0.001) {
+            col = mix(col, vec3(0.88, 1.0, 0.72), rim_line * hm_active * 0.85);
         }
     }
 

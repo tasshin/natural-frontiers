@@ -94,7 +94,6 @@ impl AlertKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlertSite {
     City(u32),
-    Port(u32),
     Army(u32),
 }
 
@@ -231,18 +230,6 @@ impl Campaign {
                 siege: c.siege,
                 siege_by: c.siege_by,
                 capture_days: c.capture_days(),
-            });
-        }
-        for p in self.ports.iter().filter(|p| p.owner == me) {
-            out.push(SiteInfo {
-                site: AlertSite::Port(p.id),
-                name: format!("port of {}", p.name),
-                lat: p.land_lat,
-                lon: p.land_lon,
-                is_capital: false,
-                siege: p.siege,
-                siege_by: p.siege_by,
-                capture_days: p.capture_days(),
             });
         }
         out

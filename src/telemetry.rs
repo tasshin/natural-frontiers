@@ -320,7 +320,7 @@ pub fn summarize(state: &SaveState, extra: &str) -> String {
         s,
         "entities   {} cities  {} ports  {} lanes  {} armies  {} fleets  {} scouts",
         c.cities.len(),
-        c.ports.len(),
+        c.cities.iter().filter(|x| x.is_port()).count(),
         c.lanes.len(),
         c.armies.len(),
         c.fleets.len(),
@@ -351,7 +351,7 @@ pub fn summarize(state: &SaveState, extra: &str) -> String {
             truncate(&p.name, 18),
             if p.alive { "yes" } else { "no" },
             c.cities.iter().filter(|x| x.owner == p.id).count(),
-            c.ports.iter().filter(|x| x.owner == p.id).count(),
+            c.cities.iter().filter(|x| x.owner == p.id && x.is_port()).count(),
             c.armies.iter().filter(|x| x.owner == p.id).count(),
             c.fleets.iter().filter(|x| x.owner == p.id).count(),
             c.scouts.iter().filter(|x| x.owner == p.id).count(),
@@ -614,7 +614,11 @@ mod tests {
         let drawn = c.draw_basin_manpower(&france, 0, 48.86_f32.to_radians(), 2.35_f32.to_radians(), 350.0, 30.0);
         assert!(drawn > 29.9);
         c.armies.iter_mut().find(|a| a.id == aid).unwrap().men_k = 17.25;
-        c.ports[0].shipyard_cooldown = 12.5;
+        c.cities
+            .iter_mut()
+            .find_map(|ci| ci.harbour.as_mut())
+            .expect("coastal city")
+            .shipyard_cooldown = 12.5;
         SaveState {
             version: SAVE_VERSION,
             saved_at_unix: unix_now(),
@@ -658,7 +662,10 @@ mod tests {
         assert_eq!(a.sim_days, b.sim_days);
         assert_eq!(a.polities.len(), b.polities.len());
         assert_eq!(a.cities.len(), b.cities.len());
-        assert_eq!(a.ports.len(), b.ports.len());
+        assert_eq!(
+            a.cities.iter().filter(|x| x.is_port()).count(),
+            b.cities.iter().filter(|x| x.is_port()).count()
+        );
         assert_eq!(a.lanes.len(), b.lanes.len());
         assert!(!b.lanes.is_empty());
         assert_eq!(a.armies.len(), b.armies.len());
@@ -679,9 +686,15 @@ mod tests {
             assert!((x - y).abs() <= 0.5 / 255.0 + 1e-6);
         }
         assert!(b.manpower_grid().iter().any(|&h| h < 0.9));
-        assert_eq!(b.ports[0].shipyard_cooldown, 12.5);
-        for (x, y) in a.ports.iter().zip(&b.ports) {
-            assert_eq!(x.shipyard_cooldown, y.shipyard_cooldown);
+        assert_eq!(
+            b.cities.iter().find_map(|ci| ci.harbour.as_ref()).unwrap().shipyard_cooldown,
+            12.5
+        );
+        for (x, y) in a.cities.iter().zip(&b.cities) {
+            assert_eq!(
+                x.harbour.as_ref().map(|h| h.shipyard_cooldown),
+                y.harbour.as_ref().map(|h| h.shipyard_cooldown)
+            );
         }
         assert!(b.armies.iter().any(|x| x.men_k == 17.25));
         for (x, y) in a.armies.iter().zip(&b.armies) {
@@ -726,8 +739,10 @@ mod tests {
             a.remove("merge_into");
             a.insert("strength".into(), serde_json::json!(60.0));
         }
-        for p in camp["ports"].as_array_mut().unwrap() {
-            p.as_object_mut().unwrap().remove("shipyard_cooldown");
+        for ci in camp["cities"].as_array_mut().unwrap() {
+            if let Some(h) = ci.as_object_mut().and_then(|o| o.get_mut("harbour")).and_then(|v| v.as_object_mut()) {
+                h.remove("shipyard_cooldown");
+            }
         }
         for p in camp["polities"].as_array_mut().unwrap() {
             let p = p.as_object_mut().unwrap();
@@ -744,7 +759,7 @@ mod tests {
         assert!(c.armies.iter().all(|a| (a.men_k - 15.0).abs() < 1e-4), "strength 60 -> 15k men");
         assert_eq!(c.manpower_grid().len(), crate::gpu_sim::SNAP_W * crate::gpu_sim::SNAP_H);
         assert!(c.manpower_grid().iter().all(|&h| h == 1.0));
-        assert!(c.ports.iter().all(|p| p.shipyard_cooldown == 0.0));
+        assert!(c.cities.iter().filter_map(|ci| ci.harbour.as_ref()).all(|h| h.shipyard_cooldown == 0.0));
         // ...and it keeps simulating, and re-saves in the new format.
         let snap = FieldSnapshot::new();
         for _ in 0..4 {
@@ -764,10 +779,11 @@ mod tests {
         let mut v = serde_json::to_value(&state).unwrap();
         let camp = v["campaign"].as_object_mut().unwrap();
         camp.remove("trunks");
-        for p in camp["ports"].as_array_mut().unwrap() {
-            let p = p.as_object_mut().unwrap();
-            for k in ["export_wealth", "transit_cargo", "own_trade"] {
-                assert!(p.remove(k).is_some(), "{k}");
+        for ci in camp["cities"].as_array_mut().unwrap() {
+            if let Some(h) = ci.as_object_mut().and_then(|o| o.get_mut("harbour")).and_then(|v| v.as_object_mut()) {
+                for k in ["export_wealth", "transit_cargo", "own_trade"] {
+                    assert!(h.remove(k).is_some(), "{k}");
+                }
             }
         }
         for l in camp["lanes"].as_array_mut().unwrap() {
@@ -781,7 +797,13 @@ mod tests {
         let mut back: SaveState = serde_json::from_str(&old).expect("Phase 1 save loads");
         back.campaign.restore_after_load(w);
         let c = &mut back.campaign;
-        assert!(c.trunks.is_empty() && c.ports.iter().all(|p| p.export_wealth == 0.0 && p.transit_cargo == 0.0));
+        assert!(
+            c.trunks.is_empty()
+                && c.cities
+                    .iter()
+                    .filter_map(|ci| ci.harbour.as_ref())
+                    .all(|h| h.export_wealth == 0.0 && h.transit_cargo == 0.0)
+        );
         assert!(c.lanes.iter().all(|l| l.cargo_value == 0.0 && l.trunk_count == 0));
         assert!(c.lanes_dirty, "lane graph re-planned under the new rules");
         // ...and it re-plans its lanes, trades again, and re-saves the new fields.

@@ -1118,4 +1118,88 @@ mod tests {
         relay_stop.store(true, Ordering::Relaxed);
         let _ = relay_thread.join();
     }
+
+    #[test]
+    fn blind_placement_private_map_pings_and_saved_table_slot_reclaim() {
+        let world = load_world();
+        let snap = FieldSnapshot::new();
+
+        // Direct loopback host in "Custom Start" for blind placement + private ping test.
+        let host_ep = HostEndpoint::bind_direct("127.0.0.1:0").expect("bind direct");
+        let addr = host_ep.join_info.clone();
+        let rules = LobbyRules {
+            theater: "Custom Start".into(),
+            era: Era::Napoleonic,
+            fog_enabled: true,
+            max_speed: 2.0,
+            speed_rule: SpeedRule::LowestRequested,
+            pause_quorum: PauseQuorumMode::Majority,
+            ai_backfill: true,
+        };
+        let mut host = HostSession::new(host_ep, "Alice".into(), rules, Vec::new());
+        let mut host_c = Campaign::new(&world, Era::Napoleonic, "Custom Start");
+
+        let mut bob = ClientSession::connect(&addr, "Bob".into(), None).expect("bob join");
+        let mut cara = ClientSession::connect(&addr, "Cara".into(), None).expect("cara join");
+        let mut bob_c = Campaign::new(&world, Era::Napoleonic, "Custom Start");
+        let mut cara_c = Campaign::new(&world, Era::Napoleonic, "Custom Start");
+
+        pump_until(&mut host, &mut host_c, &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)], &world, &snap, |h, cls| {
+            h.lobby.players.len() == 3 && cls[0].0.my_player_id.is_some() && cls[1].0.my_player_id.is_some()
+        });
+        let bob_id = bob.my_player_id.unwrap();
+
+        // Start enters Placement phase; all three submit blind pins (Alice + Bob collide at Paris).
+        assert_eq!(host.start_match(&mut host_c, &world, &snap).unwrap(), SessionPhase::Placement);
+        let paris = (48.86_f32.to_radians(), 2.35_f32.to_radians());
+        let rome = (41.90_f32.to_radians(), 12.50_f32.to_radians());
+        host.local_submit_pin(&mut host_c, &world, paris.0, paris.1).unwrap();
+        bob.submit_placement_pin(paris.0, paris.1).unwrap();
+        cara.submit_placement_pin(rome.0, rome.1).unwrap();
+
+        pump_until(&mut host, &mut host_c, &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)], &world, &snap, |_, cls| {
+            cls[0].0.own_placement_pin.as_ref().is_some_and(|p| p.lat.is_finite())
+                && cls[1].0.own_placement_pin.as_ref().is_some_and(|p| p.lat.is_finite())
+        });
+
+        // Everyone readies up -> host resolves collisions and transitions to Playing!
+        host.local_set_placement_ready(&mut host_c, &world, &snap, true).unwrap();
+        bob.set_placement_ready(true).unwrap();
+        cara.set_placement_ready(true).unwrap();
+        pump_until(&mut host, &mut host_c, &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)], &world, &snap, |h, cls| {
+            h.lobby.phase == SessionPhase::Playing && cls[0].0.view.is_some() && cls[1].0.view.is_some()
+        });
+        assert_eq!(host_c.human_count(), 3);
+
+        // Private map ping between Alice & Bob must arrive at Bob and NEVER at Cara.
+        let priv_ch = ChatChannel::private_with(vec![HOST_PLAYER_ID, bob_id]);
+        host.local_send_ping(priv_ch, 36.14_f32.to_radians(), -5.35_f32.to_radians(), "Gibraltar".into(), 0.0);
+        pump_until(&mut host, &mut host_c, &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)], &world, &snap, |_, cls| {
+            cls[0].0.active_pings.iter().any(|(p, _)| p.label == "Gibraltar")
+        });
+        assert!(cara.active_pings.is_empty(), "Cara must never see Alice-Bob private map ping");
+
+        // Table-wide ping arrives at everyone.
+        host.local_send_ping(ChatChannel::Table, 48.2_f32.to_radians(), 16.3_f32.to_radians(), "Vienna".into(), 0.0);
+        pump_until(&mut host, &mut host_c, &mut [(&mut bob, &mut bob_c), (&mut cara, &mut cara_c)], &world, &snap, |_, cls| {
+            cls[1].0.active_pings.iter().any(|(p, _)| p.label == "Vienna")
+        });
+
+        // Verify player_slots persist & auto-reclaim when hosting from a saved table!
+        let saved_slots = host.player_slots();
+        assert_eq!(saved_slots.len(), 3);
+        let bob_saved_pid = saved_slots.iter().find(|(_, n)| n == "Bob").unwrap().0;
+        drop(bob);
+        drop(cara);
+        drop(host);
+
+        let ep2 = HostEndpoint::bind_direct("127.0.0.1:0").expect("bind direct 2");
+        let addr2 = ep2.join_info.clone();
+        let mut host2 = HostSession::new(ep2, "Alice".into(), LobbyRules::default(), saved_slots);
+        let mut bob2 = ClientSession::connect(&addr2, "Bob".into(), None).expect("bob2 join");
+        let mut bob2_c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        pump_until(&mut host2, &mut host_c, &mut [(&mut bob2, &mut bob2_c)], &world, &snap, |h, _| {
+            h.lobby.players.iter().any(|p| p.name == "Bob" && p.claimed_polity == Some(bob_saved_pid))
+        });
+    }
 }

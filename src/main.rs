@@ -28,8 +28,10 @@ use natural_frontiers::continuum_globe::{
 use natural_frontiers::gpu_sim::{FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
 use natural_frontiers::net::client::ClientSession;
-use natural_frontiers::net::host::{HostSession, HOST_PLAYER_ID};
-use natural_frontiers::net::protocol::{LobbyRules, PauseQuorumMode, PauseTransition, SessionPhase, SpeedRule};
+use natural_frontiers::net::host::{HostSession, HOST_PLAYER_ID, MAP_PING_TTL_SECS};
+use natural_frontiers::net::protocol::{
+    ChatChannel, ChatMessage, LobbyRules, MapPing, PauseQuorumMode, PauseTransition, SessionPhase, SpeedRule,
+};
 use natural_frontiers::net::transport::{HostEndpoint, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT};
 use natural_frontiers::settings::{
     Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
@@ -388,6 +390,16 @@ struct MpUiState {
     speed_rule: SpeedRule,
     since_net_tick: f32,
     roster_open: bool,
+    chat_open: bool,
+    chat_unread: usize,
+    chat_draft: String,
+    chat_channel: ChatChannel,
+    ping_mode: bool,
+    ping_label: String,
+    host_save_open: bool,
+    host_cached_saves: Vec<PathBuf>,
+    pending_host_save: Option<(SaveState, Option<FieldSnapshot>)>,
+    history_requested: bool,
 }
 
 impl Default for MpUiState {
@@ -411,6 +423,16 @@ impl Default for MpUiState {
             speed_rule: SpeedRule::LowestRequested,
             since_net_tick: 0.0,
             roster_open: false,
+            chat_open: false,
+            chat_unread: 0,
+            chat_draft: String::new(),
+            chat_channel: ChatChannel::Table,
+            ping_mode: false,
+            ping_label: String::new(),
+            host_save_open: false,
+            host_cached_saves: Vec::new(),
+            pending_host_save: None,
+            history_requested: false,
         }
     }
 }
@@ -1679,6 +1701,26 @@ impl App {
     }
 
     fn host_multiplayer_table(&mut self) {
+        self.mp.pending_host_save = None;
+        self.host_multiplayer_table_inner(None);
+    }
+
+    fn host_multiplayer_table_from_save(&mut self, path: &Path) {
+        match telemetry::load_game(path) {
+            Ok((mut state, snap)) => {
+                state.campaign.restore_after_load(&self.world);
+                let saved_slots = state.player_slots.clone();
+                let theater = state.theater.clone();
+                let era = state.era;
+                let fog = state.campaign.fog_enabled;
+                self.mp.pending_host_save = Some((state, snap));
+                self.host_multiplayer_table_inner(Some((theater, era, fog, saved_slots)));
+            }
+            Err(e) => self.set_toast(format!("Load for host failed: {e}"), false),
+        }
+    }
+
+    fn host_multiplayer_table_inner(&mut self, saved: Option<(String, Era, bool, Vec<(usize, String)>)>) {
         let ep_res = if self.mp.use_relay {
             let pref = self.mp.preferred_code.trim();
             let pref_opt = (!pref.is_empty()).then(|| pref.to_string());
@@ -1690,22 +1732,32 @@ impl App {
         let endpoint = match ep_res {
             Ok(ep) => ep,
             Err(e) => {
+                self.mp.pending_host_save = None;
                 self.set_toast(format!("Host failed: {e}"), false);
                 return;
             }
         };
-        let scen_id = self.start_menu.current_scenario().id.to_string();
+        let (theater, era, fog, saved_slots, is_custom) = match saved {
+            Some((t, e, f, slots)) => (t, e, f, slots, false),
+            None => (
+                self.start_menu.current_scenario().id.to_string(),
+                self.start_menu.era,
+                true,
+                Vec::new(),
+                self.start_menu.current_scenario().is_custom,
+            ),
+        };
         let rules = LobbyRules {
-            theater: scen_id.clone(),
-            era: self.start_menu.era,
-            fog_enabled: true,
+            theater,
+            era,
+            fog_enabled: fog,
             max_speed: 2.0,
             speed_rule: self.mp.speed_rule,
             pause_quorum: self.mp.pause_quorum,
             ai_backfill: true,
         };
-        let mut host = HostSession::new(endpoint, self.mp.player_name.clone(), rules, Vec::new());
-        if !self.start_menu.current_scenario().is_custom {
+        let mut host = HostSession::new(endpoint, self.mp.player_name.clone(), rules, saved_slots);
+        if !is_custom && host.local_polity().is_none() {
             let _ = host.local_claim_polity(Some(self.start_menu.nation_idx));
         }
         let info = host.join_info().to_string();
@@ -1714,6 +1766,9 @@ impl App {
         self.paused = true;
         self.prev_paused = true;
         self.mp.since_net_tick = 0.0;
+        self.mp.chat_unread = 0;
+        self.mp.chat_channel = ChatChannel::Table;
+        self.mp.ping_mode = false;
         self.set_toast(format!("Hosting table: {info}"), true);
     }
 
@@ -1754,6 +1809,11 @@ impl App {
             }
         }
         self.mp.roster_open = false;
+        self.mp.chat_open = false;
+        self.mp.chat_unread = 0;
+        self.mp.ping_mode = false;
+        self.mp.pending_host_save = None;
+        self.mp.history_requested = false;
         self.open_start_screen();
     }
 
@@ -2025,10 +2085,23 @@ impl App {
                     self.paused = h.pause.paused;
                     self.speed = h.lobby.active_speed;
                 }
+                if res.new_chat_count > 0 && !self.mp.chat_open {
+                    self.mp.chat_unread += res.new_chat_count;
+                }
                 net_toasts.extend(res.toasts);
             }
             NetSession::Client(cl) => {
                 let res = cl.poll(&mut self.campaign, &self.world, real_dt);
+                if res.new_chat_count > 0 && !self.mp.chat_open {
+                    self.mp.chat_unread += res.new_chat_count;
+                }
+                if self.hud.summary.open && !self.mp.history_requested && self.campaign.history.samples.is_empty() {
+                    if cl.request_history().is_ok() {
+                        self.mp.history_requested = true;
+                    }
+                } else if !self.hud.summary.open {
+                    self.mp.history_requested = false;
+                }
                 if res.needs_field_seed {
                     client_seed_field = true;
                     self.snapshot = cl.host_snapshot.clone();
@@ -4714,6 +4787,47 @@ impl App {
                             toggle_pause_btn = true;
                         }
                         if mp_active {
+                            let chat_active = self.mp.chat_open;
+                            let unread = self.mp.chat_unread;
+                            let chat_lbl = if unread > 0 {
+                                format!("Chat ({unread})")
+                            } else {
+                                "Chat".to_string()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(chat_lbl)
+                                            .small()
+                                            .strong()
+                                            .color(if chat_active || unread > 0 { TEXT_HEAD } else { TEXT_BODY }),
+                                    )
+                                    .fill(if chat_active {
+                                        Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                    } else if unread > 0 {
+                                        Color32::from_rgba_unmultiplied(44, 92, 62, 200)
+                                    } else {
+                                        PILL_BG
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if chat_active {
+                                            BRASS
+                                        } else if unread > 0 {
+                                            GOOD
+                                        } else {
+                                            EDGE_DIM
+                                        },
+                                    )),
+                                )
+                                .on_hover_text("Table Chat, Private Backroom DMs & Map Pings")
+                                .clicked()
+                            {
+                                self.mp.chat_open = !self.mp.chat_open;
+                                if self.mp.chat_open {
+                                    self.mp.chat_unread = 0;
+                                }
+                            }
                             let count = match &self.net {
                                 NetSession::Host(h) => h.lobby.players.len(),
                                 NetSession::Client(cl) => cl.lobby.as_ref().map_or(1, |l| l.players.len()),
@@ -10317,7 +10431,28 @@ impl App {
                     self.camera.pick_sphere(ndc_x, ndc_y, aspect)
                 });
                 if response.clicked_by(egui::PointerButton::Primary) {
-                    if let Some(pos) = response.interact_pointer_pos() {
+                    if self.is_mp() && (self.mp.ping_mode || modifiers.alt) {
+                        if let Some((la, lo)) = self.hover {
+                            let lbl = if self.mp.ping_label.trim().is_empty() {
+                                "Ping".to_string()
+                            } else {
+                                self.mp.ping_label.trim().to_string()
+                            };
+                            let ch = self.mp.chat_channel.clone();
+                            let day = self.campaign.sim_days as f32;
+                            match &mut self.net {
+                                NetSession::Host(h) => {
+                                    h.local_send_ping(ch, la, lo, lbl, day);
+                                }
+                                NetSession::Client(cl) => {
+                                    let _ = cl.send_map_ping(ch, la, lo, lbl);
+                                }
+                                NetSession::Offline => {}
+                            }
+                            self.mp.ping_mode = false;
+                            self.mp.ping_label.clear();
+                        }
+                    } else if let Some(pos) = response.interact_pointer_pos() {
                         self.primary_click(pos, rect, modifiers.shift);
                     }
                 }
@@ -10364,6 +10499,7 @@ impl App {
                 let badges = self.layout_units(rect);
                 self.paint_markers(&painter, rect, &badges);
                 self.paint_overlays(&painter, rect, response.hover_pos(), &badges);
+                self.paint_mp_pings(&painter, rect);
                 // Crisp colored viewport border when in a non-Command tool mode so the active mode is unmistakable.
                 if !self.is_observer() && !self.campaign.awaiting_capital && self.tool != Tool::Command {
                     let accent = self.tool.accent();
@@ -11777,6 +11913,7 @@ impl App {
         let mut pick_era: Option<Era> = None;
         let mut begin_game = false;
         let mut do_host = false;
+        let mut do_host_save: Option<PathBuf> = None;
         let mut do_join = false;
         let mut load_path: Option<PathBuf> = None;
 
@@ -12254,6 +12391,40 @@ impl App {
                                     {
                                         do_host = true;
                                     }
+                                    ui.add_space(4.0);
+                                    let hs_lbl = if self.mp.host_save_open {
+                                        "v Host Saved Table..."
+                                    } else {
+                                        "> Host Saved Table..."
+                                    };
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 22.0],
+                                            egui::Button::new(RichText::new(hs_lbl).small().color(TEXT_BODY))
+                                                .fill(PILL_BG)
+                                                .stroke(Stroke::new(1.0, EDGE_DIM)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.mp.host_save_open = !self.mp.host_save_open;
+                                        if self.mp.host_save_open {
+                                            self.mp.host_cached_saves = telemetry::list_saves();
+                                        }
+                                    }
+                                    if self.mp.host_save_open {
+                                        for p in self.mp.host_cached_saves.iter().take(6) {
+                                            if ui
+                                                .add_sized(
+                                                    [ui.available_width(), 20.0],
+                                                    egui::Button::new(RichText::new(telemetry::save_label(p)).small())
+                                                        .truncate(),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_host_save = Some(p.clone());
+                                            }
+                                        }
+                                    }
                                     ui.add_space(6.0);
                                     ui.separator();
                                     ui.add_space(4.0);
@@ -12348,6 +12519,9 @@ impl App {
         }
         if do_host {
             self.host_multiplayer_table();
+        }
+        if let Some(sp) = do_host_save {
+            self.host_multiplayer_table_from_save(&sp);
         }
         if do_join {
             self.join_multiplayer_table();
@@ -12541,7 +12715,24 @@ impl App {
             });
 
         if let Some(nidx) = clicked_nation {
-            self.select_start_nation(nidx);
+            if self.screen == Screen::Lobby {
+                let res = match &mut self.net {
+                    NetSession::Host(h) => {
+                        let next = if h.local_polity() == Some(nidx) { None } else { Some(nidx) };
+                        h.local_claim_polity(next)
+                    }
+                    NetSession::Client(cl) => {
+                        let next = if cl.my_polity() == Some(nidx) { None } else { Some(nidx) };
+                        cl.claim_polity(next)
+                    }
+                    NetSession::Offline => Ok(()),
+                };
+                if let Err(e) = res {
+                    self.set_toast(e, false);
+                }
+            } else {
+                self.select_start_nation(nidx);
+            }
         }
     }
 
@@ -12925,13 +13116,23 @@ impl App {
             }
         }
         if start_match {
+            let pending_save = self.mp.pending_host_save.take();
             if let NetSession::Host(h) = &mut self.net {
-                let theater = h.lobby.rules.theater.clone();
-                let era = h.lobby.rules.era;
-                self.era = era;
-                self.theater = theater.clone();
-                self.campaign = Campaign::new(&self.world, era, &theater);
-                self.snapshot = FieldSnapshot::new();
+                if let Some((saved_state, saved_snap)) = pending_save {
+                    self.era = saved_state.era;
+                    self.theater = saved_state.theater;
+                    self.campaign = saved_state.campaign;
+                    self.snapshot = saved_snap.clone().unwrap_or_default();
+                    self.pending_seed = saved_snap;
+                } else {
+                    let theater = h.lobby.rules.theater.clone();
+                    let era = h.lobby.rules.era;
+                    self.era = era;
+                    self.theater = theater.clone();
+                    self.campaign = Campaign::new(&self.world, era, &theater);
+                    self.snapshot = FieldSnapshot::new();
+                    self.pending_seed = None;
+                }
                 self.sim_clock.reset();
                 self.alert_tracker.reset();
                 match h.start_match(&mut self.campaign, &self.world, &self.snapshot) {
@@ -13056,6 +13257,295 @@ impl App {
             self.leave_multiplayer_table();
         }
     }
+
+    /// Floating Table Chat & Private Backroom DM drawer (with channel-scoped Map Ping trigger).
+    fn mp_chat_window(&mut self, ctx: &egui::Context) {
+        if !self.mp.chat_open || !self.is_mp() {
+            return;
+        }
+        let (my_pid, lobby_opt, messages, pings): (
+            Option<natural_frontiers::campaign::PlayerId>,
+            Option<natural_frontiers::net::protocol::LobbySnapshot>,
+            Vec<ChatMessage>,
+            Vec<(MapPing, f32)>,
+        ) = match &self.net {
+            NetSession::Host(h) => (
+                Some(HOST_PLAYER_ID),
+                Some(h.lobby.clone()),
+                h.chat_log.clone(),
+                h.active_pings.clone(),
+            ),
+            NetSession::Client(cl) => (
+                cl.my_player_id,
+                cl.lobby.clone(),
+                cl.chat_log.clone(),
+                cl.active_pings.clone(),
+            ),
+            NetSession::Offline => return,
+        };
+
+        let mut open = self.mp.chat_open;
+        let mut send_now = false;
+        let mut jump_to: Option<(f32, f32)> = None;
+        let mut new_channel: Option<ChatChannel> = None;
+
+        egui::Window::new("Table & Backroom Dispatches")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_size([340.0, 290.0])
+            .anchor(Align2::LEFT_BOTTOM, [12.0, -76.0])
+            .frame(
+                egui::Frame::none()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.1, BRASS_DIM))
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::same(10.0)),
+            )
+            .show(ctx, |ui| {
+                // Channel selector: Public Table + quick private 1-on-1 / multi-party chips.
+                ui.horizontal_wrapped(|ui| {
+                    let is_table = self.mp.chat_channel == ChatChannel::Table;
+                    if ui
+                        .selectable_label(is_table, RichText::new("Table (All)").small().strong())
+                        .clicked()
+                    {
+                        new_channel = Some(ChatChannel::Table);
+                    }
+                    if let (Some(me), Some(lobby)) = (my_pid, &lobby_opt) {
+                        for pl in &lobby.players {
+                            if pl.player_id == me {
+                                continue;
+                            }
+                            let in_priv = match &self.mp.chat_channel {
+                                ChatChannel::Table => false,
+                                ChatChannel::Private(ms) => ms.contains(&pl.player_id),
+                            };
+                            let lbl = format!("DM: {}", pl.name);
+                            if ui
+                                .selectable_label(
+                                    in_priv,
+                                    RichText::new(lbl)
+                                        .small()
+                                        .color(if in_priv { Color32::from_rgb(120, 232, 224) } else { TEXT_BODY }),
+                                )
+                                .on_hover_text("Click to toggle this player in a secret DM / coalition thread")
+                                .clicked()
+                            {
+                                let mut next_members = match &self.mp.chat_channel {
+                                    ChatChannel::Table => vec![me, pl.player_id],
+                                    ChatChannel::Private(ms) => {
+                                        let mut v = ms.clone();
+                                        if let Some(pos) = v.iter().position(|&id| id == pl.player_id) {
+                                            v.remove(pos);
+                                        } else {
+                                            v.push(pl.player_id);
+                                        }
+                                        if !v.contains(&me) {
+                                            v.push(me);
+                                        }
+                                        v
+                                    }
+                                };
+                                next_members.sort();
+                                next_members.dedup();
+                                if next_members.len() <= 1 {
+                                    new_channel = Some(ChatChannel::Table);
+                                } else {
+                                    new_channel = Some(ChatChannel::Private(next_members));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Unmistakable banner for private vs public channel.
+                let is_private = matches!(self.mp.chat_channel, ChatChannel::Private(_));
+                if is_private {
+                    let names: Vec<String> = match (&self.mp.chat_channel, &lobby_opt) {
+                        (ChatChannel::Private(ms), Some(l)) => ms
+                            .iter()
+                            .filter_map(|id| l.players.iter().find(|p| p.player_id == *id).map(|p| p.name.clone()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    ui.label(
+                        RichText::new(format!("PRIVATE THREAD: {}", names.join(", ")))
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(120, 232, 224)),
+                    );
+                }
+                ui.separator();
+
+                // Active channel pings (clickable camera jumps).
+                let scoped_pings: Vec<&MapPing> = pings
+                    .iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| p.channel == self.mp.chat_channel)
+                    .collect();
+                if !scoped_pings.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for p in scoped_pings {
+                            let tag = format!("◎ {}: {}", p.from_name, p.label);
+                            if ui.small_button(RichText::new(tag).color(BRASS)).clicked() {
+                                jump_to = Some((p.lat, p.lon));
+                            }
+                        }
+                    });
+                    ui.separator();
+                }
+
+                // Message feed filtered to the selected channel.
+                let avail_h = (ui.available_height() - 36.0).max(90.0);
+                egui::ScrollArea::vertical()
+                    .id_source("mp_chat_feed")
+                    .max_height(avail_h)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        let mut shown = 0usize;
+                        for m in messages.iter().filter(|m| m.channel == self.mp.chat_channel) {
+                            shown += 1;
+                            let name_col = m
+                                .from_polity
+                                .and_then(|pid| self.campaign.polities.get(pid))
+                                .map_or(TEXT_HEAD, |p| c32(lighten(p.color, 0.35), 1.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("[D{:.0}]", m.sim_day)).small().monospace().color(TEXT_DIM));
+                                ui.label(RichText::new(format!("{}:", m.from_name)).small().strong().color(name_col));
+                                ui.label(RichText::new(&m.text).small().color(TEXT_BODY));
+                            });
+                        }
+                        if shown == 0 {
+                            ui.label(
+                                RichText::new(if is_private {
+                                    "No secret dispatches in this thread yet."
+                                } else {
+                                    "Table chat is quiet. Send a message or Alt+Click the globe to ping."
+                                })
+                                .small()
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ping_on = self.mp.ping_mode;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("◎")
+                                    .strong()
+                                    .color(if ping_on { Color32::from_rgb(16, 18, 24) } else { BRASS }),
+                            )
+                            .fill(if ping_on { BRASS } else { PILL_BG })
+                            .stroke(Stroke::new(1.0, if ping_on { BRASS } else { EDGE_DIM })),
+                        )
+                        .on_hover_text("Click then click globe (or Alt+Click) to drop a scoped Map Ping")
+                        .clicked()
+                    {
+                        self.mp.ping_mode = !self.mp.ping_mode;
+                        if self.mp.ping_mode {
+                            self.set_toast("Click the globe to drop a Map Ping for this channel", true);
+                        }
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.mp.chat_draft)
+                            .hint_text(if is_private { "Whisper..." } else { "Message table..." })
+                            .desired_width((ui.available_width() - 56.0).max(80.0)),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        send_now = true;
+                        resp.request_focus();
+                    }
+                    if ui.button("Send").clicked() {
+                        send_now = true;
+                    }
+                });
+            });
+
+        self.mp.chat_open = open;
+        if self.mp.chat_open {
+            self.mp.chat_unread = 0;
+        }
+        if let Some(ch) = new_channel {
+            self.mp.chat_channel = ch;
+        }
+        if let Some((la, lo)) = jump_to {
+            self.focus_on(la, lo);
+        }
+        if send_now && !self.mp.chat_draft.trim().is_empty() {
+            let text = std::mem::take(&mut self.mp.chat_draft);
+            let ch = self.mp.chat_channel.clone();
+            let day = self.campaign.sim_days as f32;
+            let res = match &mut self.net {
+                NetSession::Host(h) => {
+                    h.local_send_chat(ch, text, day);
+                    Ok(())
+                }
+                NetSession::Client(cl) => cl.send_chat(ch, text),
+                NetSession::Offline => Ok(()),
+            };
+            if let Err(e) = res {
+                self.set_toast(format!("Chat failed: {e}"), false);
+            }
+        }
+    }
+
+    /// Render active channel-scoped multiplayer Map Pings as pulsing concentric rings on the 3D globe.
+    fn paint_mp_pings(&self, painter: &egui::Painter, rect: Rect) {
+        let pings: &[(MapPing, f32)] = match &self.net {
+            NetSession::Host(h) => &h.active_pings,
+            NetSession::Client(cl) => &cl.active_pings,
+            NetSession::Offline => return,
+        };
+        if pings.is_empty() {
+            return;
+        }
+        let proj = self.camera.projector(rect);
+        for (ping, age) in pings {
+            let Some(sp) = self.screen_with(&proj, ping.lat, ping.lon) else { continue };
+            let fade = (1.0 - (*age / MAP_PING_TTL_SECS)).clamp(0.0, 1.0);
+            let is_priv = matches!(ping.channel, ChatChannel::Private(_));
+            let base = if is_priv {
+                Color32::from_rgb(100, 232, 224)
+            } else {
+                BRASS
+            };
+            let phase = (*age * 2.4).fract();
+            let r_outer = 10.0 + phase * 26.0;
+            let a_outer = ((1.0 - phase) * fade * 220.0) as u8;
+            let a_inner = (fade * 235.0) as u8;
+            painter.circle_stroke(
+                sp,
+                r_outer,
+                Stroke::new(2.0, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a_outer)),
+            );
+            painter.circle_stroke(
+                sp,
+                6.5,
+                Stroke::new(1.8, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a_inner)),
+            );
+            painter.circle_filled(
+                sp,
+                3.0,
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a_inner),
+            );
+            let tag = if is_priv {
+                format!("[DM] {}: {}", ping.from_name, ping.label)
+            } else {
+                format!("{}: {}", ping.from_name, ping.label)
+            };
+            painter.text(
+                sp + egui::vec2(10.0, -8.0),
+                Align2::LEFT_BOTTOM,
+                tag,
+                FontId::proportional(self.settings.ui_pt(11.5)),
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a_inner),
+            );
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -13082,6 +13572,7 @@ impl eframe::App for App {
         if self.screen == Screen::Lobby {
             self.lobby_panel(ctx);
             self.central_start_preview(ctx);
+            self.mp_chat_window(ctx);
             self.settings_window(ctx);
             self.debug_panel(ctx);
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -13142,6 +13633,7 @@ impl eframe::App for App {
         }
         self.campaign_banners(ctx);
         self.mp_roster_window(ctx);
+        self.mp_chat_window(ctx);
         self.settings_window(ctx);
         self.debug_panel(ctx);
         if let Some((after, false)) = self.auto_report {

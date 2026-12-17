@@ -1,6 +1,6 @@
 # Plan: Online Multiplayer ("Friends Around the Table")
 
-*Status: Planned (baseline `main` @ `c05d212`).*
+*Status: Implemented (Phases 1–5 complete).*
 
 ## Goals & Locked Design Decisions
 
@@ -136,7 +136,7 @@ Every phase preserves single-player parity—local play runs the exact same `Pla
 *Verification:*
 - Automated loopback integration test (1 host + 3 clients running 100 sim-days): concurrent orders, quorum pause and inverse quorum resume, mid-war disconnect -> AI Caretaker -> reconnect, and save/reload resumption.
 
-### Phase 5 — Table Chat, Secret DMs & Polish
+### Phase 5 — Table Chat, Secret DMs & Polish *(Done)*
 *Scope:* `src/net/chat.rs` (new), `src/main.rs`, `src/music.rs`
 
 1. Build the collapsible **Table & Dispatches** drawer: public Table channel, private 1-on-1 and multi-party DM threads, unread badges, and channel-scoped **Map Pings**.

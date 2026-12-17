@@ -61,6 +61,9 @@ pub struct SaveState {
     pub hover_deg: Option<(f32, f32)>,
     pub fps: f32,
     pub last_substeps: u32,
+    /// Optional multiplayer `(polity_id, player_name)` roster for resuming a table across evenings.
+    #[serde(default)]
+    pub player_slots: Vec<(usize, String)>,
     pub campaign: Campaign,
 }
 
@@ -631,6 +634,7 @@ mod tests {
             hover_deg: Some((48.5, 2.25)),
             fps: 118.0,
             last_substeps: 3,
+            player_slots: Vec::new(),
             campaign: c,
         }
     }

@@ -1,10 +1,17 @@
-//! Online multiplayer networking, wire protocol, and fog-filtered views.
+//! Online multiplayer networking, wire protocol, fog-filtered views, and
+//! Listen-Server / Relay session runtimes.
 //!
-//! * [`protocol`]: framed binary messages (`postcard` + `lz4_flex`), lobby rules,
+//! * [`protocol`]: framed binary messages (`rmp-serde` + `flate2`), lobby rules,
 //!   chat/DM envelopes, and the symmetric quorum pause/resume voting machine.
 //! * [`view`]: fog-filtered [`view::PolityView`], [`view::StateDelta`],
 //!   [`view::FogFieldTracker`], [`view::FieldSnapshotDelta`], and
 //!   [`view::UnitInterpolator`].
+//! * [`transport`]: non-blocking TCP + room-code Relay (`nf-relay`) endpoints.
+//! * [`host`]: authoritative Listen-Server [`host::HostSession`].
+//! * [`client`]: remote peer [`client::ClientSession`].
 
+pub mod client;
+pub mod host;
 pub mod protocol;
+pub mod transport;
 pub mod view;

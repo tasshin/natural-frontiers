@@ -707,6 +707,7 @@ fn main() {
             hover_deg: None,
             fps: 0.0,
             last_substeps: 0,
+            player_slots: Vec::new(),
             campaign: c,
         };
         match telemetry::save_game(&out, &state, Some(&snap)) {

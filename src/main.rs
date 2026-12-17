@@ -27,6 +27,10 @@ use natural_frontiers::continuum_globe::{
 };
 use natural_frontiers::gpu_sim::{FieldCell, FieldSnapshot, GpuFieldSim, SIM_H, SIM_W};
 use natural_frontiers::music::{self, MoodSignals, MusicPlayer};
+use natural_frontiers::net::client::ClientSession;
+use natural_frontiers::net::host::{HostSession, HOST_PLAYER_ID};
+use natural_frontiers::net::protocol::{LobbyRules, PauseQuorumMode, PauseTransition, SessionPhase, SpeedRule};
+use natural_frontiers::net::transport::{HostEndpoint, DEFAULT_DIRECT_PORT, DEFAULT_RELAY_PORT};
 use natural_frontiers::settings::{
     Settings, MAP_FONT_MAX, MAP_FONT_MIN, MAP_FONT_PRESETS, UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESETS, UI_SCALE_MAX, UI_SCALE_MIN,
 };
@@ -362,7 +366,53 @@ enum MenuSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Start,
+    Lobby,
     Playing,
+}
+
+enum NetSession {
+    Offline,
+    Host(HostSession),
+    Client(ClientSession),
+}
+
+struct MpUiState {
+    panel_open: bool,
+    player_name: String,
+    use_relay: bool,
+    relay_addr: String,
+    preferred_code: String,
+    direct_port: String,
+    join_target: String,
+    pause_quorum: PauseQuorumMode,
+    speed_rule: SpeedRule,
+    since_net_tick: f32,
+    roster_open: bool,
+}
+
+impl Default for MpUiState {
+    fn default() -> Self {
+        let default_name = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "Commander".into());
+        let relay_addr = std::env::var("NF_RELAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_RELAY_PORT}"));
+        Self {
+            panel_open: false,
+            player_name: default_name,
+            use_relay: true,
+            relay_addr,
+            preferred_code: String::new(),
+            direct_port: DEFAULT_DIRECT_PORT.to_string(),
+            join_target: String::new(),
+            pause_quorum: PauseQuorumMode::Majority,
+            speed_rule: SpeedRule::LowestRequested,
+            since_net_tick: 0.0,
+            roster_open: false,
+        }
+    }
 }
 
 struct StartMenuState {
@@ -499,6 +549,10 @@ struct App {
     cmd_seq: u32,
     /// Fixed-timestep accumulator decoupling `Campaign::tick` from render FPS.
     sim_clock: FixedStepClock,
+    /// Active multiplayer session (`Offline`, authoritative `Host`, or remote `Client`).
+    net: NetSession,
+    /// Multiplayer lobby / connection UI state.
+    mp: MpUiState,
     camera: Camera,
     era: Era,
     theater: String,
@@ -914,6 +968,8 @@ impl App {
             alert_tracker: AlertTracker::new(),
             cmd_seq: 0,
             sim_clock: FixedStepClock::default(),
+            net: NetSession::Offline,
+            mp: MpUiState::default(),
             camera,
             era,
             theater,
@@ -1191,6 +1247,10 @@ impl App {
             hover_deg: self.hover.map(|(a, b)| (a.to_degrees(), b.to_degrees())),
             fps: 1.0 / self.frame_time.max(1e-3),
             last_substeps: self.last_substeps,
+            player_slots: match &self.net {
+                NetSession::Host(h) => h.player_slots(),
+                _ => Vec::new(),
+            },
             campaign: self.campaign.clone(),
         }
     }
@@ -1547,8 +1607,17 @@ impl App {
         self.dispatch_command_as(self.player(), action)
     }
 
-    /// Build a [`PlayerCommand`] for `actor` and execute it via [`Campaign::apply_command`].
+    /// Build a [`PlayerCommand`] for `actor` and execute it via [`Campaign::apply_command`],
+    /// or dispatch it over the network when connected as a multiplayer client.
     fn dispatch_command_as(&mut self, actor: usize, action: CommandAction) -> Result<CommandAck, String> {
+        if let NetSession::Client(cl) = &mut self.net {
+            let seq = cl.send_command(action)?;
+            return Ok(CommandAck {
+                seq,
+                message: "Order sent...".into(),
+                payload: AckPayload::None,
+            });
+        }
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
         let cmd = PlayerCommand::new(actor, self.cmd_seq, action.clone());
         let res = self.campaign.apply_command(&self.world, &self.snapshot, cmd);
@@ -1558,6 +1627,134 @@ impl App {
             }
         }
         res
+    }
+
+    fn is_mp(&self) -> bool {
+        !matches!(self.net, NetSession::Offline)
+    }
+
+    fn is_net_client(&self) -> bool {
+        matches!(self.net, NetSession::Client(_))
+    }
+
+    fn toggle_pause_or_vote(&mut self) {
+        match &mut self.net {
+            NetSession::Offline => {
+                self.paused = !self.paused;
+            }
+            NetSession::Host(h) => {
+                let tr = h.local_toggle_pause();
+                self.paused = h.pause.paused;
+                match tr {
+                    PauseTransition::PausedByQuorum => self.set_toast("Table paused by quorum", true),
+                    PauseTransition::CountdownStarted => self.set_toast("Resume quorum reached — resuming in 3s...", true),
+                    PauseTransition::CountdownCancelled => self.set_toast("Resume countdown cancelled", false),
+                    _ => {}
+                }
+            }
+            NetSession::Client(cl) => {
+                if let Err(e) = cl.toggle_pause_vote() {
+                    self.set_toast(format!("Vote failed: {e}"), false);
+                }
+            }
+        }
+    }
+
+    fn request_speed_or_set(&mut self, speed: f32) {
+        match &mut self.net {
+            NetSession::Offline => {
+                self.speed = speed;
+                self.paused = false;
+            }
+            NetSession::Host(h) => {
+                h.local_request_speed(speed);
+                self.speed = h.lobby.active_speed;
+            }
+            NetSession::Client(cl) => {
+                if let Err(e) = cl.request_speed(speed) {
+                    self.set_toast(format!("Speed request failed: {e}"), false);
+                }
+            }
+        }
+    }
+
+    fn host_multiplayer_table(&mut self) {
+        let ep_res = if self.mp.use_relay {
+            let pref = self.mp.preferred_code.trim();
+            let pref_opt = (!pref.is_empty()).then(|| pref.to_string());
+            HostEndpoint::connect_relay(self.mp.relay_addr.trim(), pref_opt)
+        } else {
+            let port = self.mp.direct_port.trim().parse::<u16>().unwrap_or(DEFAULT_DIRECT_PORT);
+            HostEndpoint::bind_direct(&format!("0.0.0.0:{port}"))
+        };
+        let endpoint = match ep_res {
+            Ok(ep) => ep,
+            Err(e) => {
+                self.set_toast(format!("Host failed: {e}"), false);
+                return;
+            }
+        };
+        let scen_id = self.start_menu.current_scenario().id.to_string();
+        let rules = LobbyRules {
+            theater: scen_id.clone(),
+            era: self.start_menu.era,
+            fog_enabled: true,
+            max_speed: 2.0,
+            speed_rule: self.mp.speed_rule,
+            pause_quorum: self.mp.pause_quorum,
+            ai_backfill: true,
+        };
+        let mut host = HostSession::new(endpoint, self.mp.player_name.clone(), rules, Vec::new());
+        if !self.start_menu.current_scenario().is_custom {
+            let _ = host.local_claim_polity(Some(self.start_menu.nation_idx));
+        }
+        let info = host.join_info().to_string();
+        self.net = NetSession::Host(host);
+        self.screen = Screen::Lobby;
+        self.paused = true;
+        self.prev_paused = true;
+        self.mp.since_net_tick = 0.0;
+        self.set_toast(format!("Hosting table: {info}"), true);
+    }
+
+    fn join_multiplayer_table(&mut self) {
+        let raw = self.mp.join_target.trim();
+        if raw.is_empty() {
+            self.set_toast("Enter a Room Code or host:port first", false);
+            return;
+        }
+        let target = if raw.starts_with("relay://") || raw.contains(':') {
+            raw.to_string()
+        } else {
+            format!("relay://{}/{}", self.mp.relay_addr.trim(), raw.to_ascii_uppercase())
+        };
+        match ClientSession::connect(&target, self.mp.player_name.clone(), None) {
+            Ok(cl) => {
+                self.net = NetSession::Client(cl);
+                self.screen = Screen::Lobby;
+                self.paused = true;
+                self.prev_paused = true;
+                self.set_toast(format!("Connecting to {target}..."), true);
+            }
+            Err(e) => {
+                self.set_toast(format!("Join failed: {e}"), false);
+            }
+        }
+    }
+
+    fn leave_multiplayer_table(&mut self) {
+        match std::mem::replace(&mut self.net, NetSession::Offline) {
+            NetSession::Offline => {}
+            NetSession::Host(_) => {
+                self.set_toast("Closed hosted multiplayer table", true);
+            }
+            NetSession::Client(cl) => {
+                cl.leave();
+                self.set_toast("Left multiplayer table", true);
+            }
+        }
+        self.mp.roster_open = false;
+        self.open_start_screen();
     }
 
     fn selected_owner(&self) -> Option<usize> {
@@ -1803,7 +2000,82 @@ impl App {
     // ---- GPU pipeline -----------------------------------------------------
 
     fn gpu_frame(&mut self, gl: &glow::Context, real_dt: f32) {
-        if self.campaign.lanes_dirty {
+        // 0. Poll multiplayer runtime (host or client) before GPU work.
+        let mut client_seed_field = false;
+        let mut client_nudge_field = false;
+        let mut net_toasts: Vec<(String, bool)> = Vec::new();
+        match &mut self.net {
+            NetSession::Offline => {}
+            NetSession::Host(h) => {
+                let res = h.poll(&mut self.campaign, &self.world, &self.snapshot, real_dt);
+                if res.sources_dirty {
+                    self.sources_dirty = true;
+                }
+                if res.ribbons_dirty {
+                    self.ribbons_dirty = true;
+                }
+                if res.entered_playing {
+                    self.screen = Screen::Playing;
+                    self.needs_warmup = true;
+                    if let Some(pid) = h.local_polity() {
+                        self.player_idx = pid;
+                    }
+                }
+                if h.lobby.phase == SessionPhase::Playing {
+                    self.paused = h.pause.paused;
+                    self.speed = h.lobby.active_speed;
+                }
+                net_toasts.extend(res.toasts);
+            }
+            NetSession::Client(cl) => {
+                let res = cl.poll(&mut self.campaign, &self.world, real_dt);
+                if res.needs_field_seed {
+                    client_seed_field = true;
+                    self.snapshot = cl.host_snapshot.clone();
+                }
+                if res.needs_field_nudge {
+                    client_nudge_field = true;
+                    self.snapshot = cl.host_snapshot.clone();
+                }
+                if res.state_updated {
+                    self.sources_dirty = true;
+                    self.ribbons_dirty = true;
+                    self.vision_dirty = true;
+                    self.lanes_ribbon_dirty = true;
+                    self.roads_ribbon_dirty = true;
+                    self.era = self.campaign.era;
+                }
+                if res.entered_playing {
+                    self.screen = Screen::Playing;
+                    self.selection = Selection::None;
+                    self.alert_tracker.reset();
+                    if let Some(pid) = cl.my_polity() {
+                        self.player_idx = pid;
+                        if let Some(cap) = self.campaign.cities.iter().find(|c| c.owner == pid && c.is_capital) {
+                            self.camera.lat = cap.lat.clamp(-1.2, 1.2);
+                            self.camera.lon = cap.lon;
+                            self.camera.distance = 1.85;
+                        }
+                    }
+                } else if cl.phase() == SessionPhase::Placement && self.screen == Screen::Lobby {
+                    self.screen = Screen::Playing;
+                    self.campaign.awaiting_capital = true;
+                }
+                if cl.phase() == SessionPhase::Playing {
+                    self.paused = cl.pause.paused;
+                    self.speed = cl.active_speed;
+                    if let Some(pid) = cl.my_polity() {
+                        self.player_idx = pid;
+                    }
+                }
+                net_toasts.extend(res.toasts);
+            }
+        }
+        for (msg, ok) in net_toasts {
+            self.set_toast(msg, ok);
+        }
+
+        if self.campaign.lanes_dirty && !self.is_net_client() {
             self.campaign.rebuild_lanes(&self.world);
             self.lanes_ribbon_dirty = true;
         }
@@ -1814,6 +2086,23 @@ impl App {
             let rects = self.campaign.road_dirty_rects.take();
             gpu.sim.set_infra_rects(gl, &self.campaign.road_grid, rects.as_deref());
             self.roads_ribbon_dirty = true;
+        }
+        if client_seed_field {
+            let (land, sea) = self.campaign.build_gpu_sources();
+            gpu.sim.reset(gl);
+            gpu.sim.set_infra(gl, &self.campaign.road_grid);
+            gpu.sim.set_sources(gl, &land, &sea);
+            if gpu.sim.seed_from_snapshot(gl, &self.snapshot).is_ok() {
+                let params = self.campaign.gpu_sim_params(WARMUP_DT);
+                gpu.sim.seed_burst(gl, &params, LOAD_SETTLE_SUBSTEPS);
+            }
+            self.sources_dirty = false;
+            self.vision_dirty = true;
+            self.ribbons_dirty = true;
+            self.needs_warmup = false;
+            self.bloom_left = 0;
+        } else if client_nudge_field {
+            let _ = gpu.sim.nudge_from_snapshot(gl, &self.snapshot, 0.22, 0.06);
         }
         if self.needs_warmup {
             self.needs_warmup = false;
@@ -1880,9 +2169,37 @@ impl App {
             && !self.campaign.awaiting_capital
             && self.campaign.game_over.is_none();
         self.last_substeps = 0;
-        if running {
+        if self.is_net_client() {
+            // Remote client: never run Campaign::tick locally; run visual-only 1440x720 PDE
+            // on known cities, roads, and fog-visible units for sharp river tendrils.
+            if running {
+                self.since_sources += real_dt;
+                if self.sources_dirty || self.since_sources >= SOURCE_PERIOD {
+                    let (land, sea) = self.campaign.build_gpu_sources();
+                    gpu.sim.set_sources(gl, &land, &sea);
+                    self.since_sources = 0.0;
+                    self.sources_dirty = false;
+                }
+                let frame_days = real_dt * DAYS_PER_SECOND * self.speed;
+                if frame_days > 0.0 {
+                    let max_dt = self.campaign.max_gpu_substep_days();
+                    let n = ((frame_days / max_dt).ceil() as u32).clamp(1, MAX_SUBSTEPS_PER_FRAME);
+                    let dt = (frame_days / n as f32).min(0.25);
+                    let params = self.campaign.gpu_sim_params(dt);
+                    gpu.sim.step(gl, &params, n);
+                    self.last_substeps = n;
+                }
+                self.since_ribbons += real_dt;
+                if self.since_ribbons >= 0.1 {
+                    self.since_ribbons = 0.0;
+                    self.paths_dirty = true;
+                }
+            }
+        } else if running {
             // Collect any completed async PBO readback before stepping the campaign (zero GPU stall).
+            let mut got_fresh_snapshot = false;
             if gpu.sim.poll_readback(gl, &mut self.snapshot) {
+                got_fresh_snapshot = true;
                 self.campaign.on_snapshot(&self.snapshot);
                 self.vision_dirty = true;
                 self.lanes_ribbon_dirty = true;
@@ -1941,6 +2258,13 @@ impl App {
                     self.roads_ribbon_dirty = true;
                 }
             }
+            if let NetSession::Host(h) = &mut self.net {
+                self.mp.since_net_tick += real_dt;
+                if self.mp.since_net_tick >= 0.10 || got_fresh_snapshot {
+                    self.mp.since_net_tick = 0.0;
+                    h.broadcast_tick(&self.campaign, &self.snapshot, got_fresh_snapshot);
+                }
+            }
         } else {
             self.sim_clock.reset_remainder();
             if self.sources_dirty {
@@ -1950,6 +2274,13 @@ impl App {
                 self.sources_dirty = false;
                 self.campaign.refresh_vision();
                 self.vision_dirty = true;
+            }
+            if let NetSession::Host(h) = &mut self.net {
+                self.mp.since_net_tick += real_dt;
+                if self.mp.since_net_tick >= 0.25 {
+                    self.mp.since_net_tick = 0.0;
+                    h.broadcast_tick(&self.campaign, &self.snapshot, false);
+                }
             }
         }
         // Upload live vision mask only when vision changed.
@@ -1978,7 +2309,7 @@ impl App {
             self.paths_dirty = true;
         }
         if self.roads_ribbon_dirty || self.lanes_ribbon_dirty || self.paths_dirty {
-            if self.screen == Screen::Start {
+            if matches!(self.screen, Screen::Start | Screen::Lobby) {
                 if self.roads_ribbon_dirty {
                     gpu.globe.update_roads(gl, &[]);
                     self.roads_ribbon_dirty = false;
@@ -2268,6 +2599,9 @@ impl App {
             self.set_toast(format!("UI font size: {:.0}%", self.settings.ui_font_scale * 100.0), true);
         }
 
+        if self.screen == Screen::Lobby {
+            return;
+        }
         if self.screen == Screen::Start {
             let mut begin = false;
             let mut step_nation: i32 = 0;
@@ -2312,9 +2646,10 @@ impl App {
         let mut combine = false;
         let mut halt = false;
         let mut toggle_posture = false;
+        let mut toggle_pause = false;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) {
-                self.paused = !self.paused;
+                toggle_pause = true;
             }
             if i.key_pressed(egui::Key::F9) {
                 self.debug = !self.debug;
@@ -2467,6 +2802,9 @@ impl App {
                 let next = if any_engage { UnitPosture::Hold } else { UnitPosture::Engage };
                 self.apply_unit_action(UnitAction::SetPosture(mine, next));
             }
+        }
+        if toggle_pause {
+            self.toggle_pause_or_vote();
         }
         if deselect {
             if self.hud.settings_open {
@@ -2750,6 +3088,22 @@ impl App {
         let me = self.player();
         if self.campaign.awaiting_capital {
             if let Some((lat, lon)) = self.hover {
+                if self.is_mp() {
+                    let res = match &mut self.net {
+                        NetSession::Host(h) => h
+                            .local_submit_pin(&mut self.campaign, &self.world, lat, lon)
+                            .map(|_| "Capital pin placed — click Ready when set".to_string()),
+                        NetSession::Client(cl) => cl
+                            .submit_placement_pin(lat, lon)
+                            .map(|_| "Capital pin sent — click Ready when set".to_string()),
+                        NetSession::Offline => unreachable!(),
+                    };
+                    match res {
+                        Ok(m) => self.set_toast(m, true),
+                        Err(e) => self.set_toast(e, false),
+                    }
+                    return;
+                }
                 let r = self
                     .dispatch_command(CommandAction::FoundCustomCapital { lat, lon })
                     .map(|ack| ack.message);
@@ -4247,13 +4601,27 @@ impl App {
                         ui.separator();
 
                         // Speed buttons & Pause + Day counter (rendered right-to-left).
-                        let speeds: &[f32] = if obs { &SPEEDS_OBSERVER } else { &SPEEDS };
+                        let mp_active = self.is_mp();
+                        let speeds: &[f32] = if mp_active {
+                            &[0.5, 1.0, 2.0]
+                        } else if obs {
+                            &SPEEDS_OBSERVER
+                        } else {
+                            &SPEEDS
+                        };
+                        let mut req_speed: Option<f32> = None;
+                        let mut toggle_pause_btn = false;
                         for &s in speeds.iter().rev() {
                             let active = !self.paused && (self.speed - s).abs() < 0.01;
+                            let lbl = if (s - 0.5).abs() < 0.01 {
+                                "0.5x".to_string()
+                            } else {
+                                format!("{s:.0}x")
+                            };
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(format!("{s:.0}x"))
+                                        RichText::new(lbl)
                                             .small()
                                             .monospace()
                                             .color(if active { TEXT_HEAD } else { TEXT_DIM }),
@@ -4267,29 +4635,111 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                self.speed = s;
-                                self.paused = false;
+                                req_speed = Some(s);
                             }
                         }
-                        let pause_lbl = if self.paused { "▶" } else { "⏸" };
+                        let (pause_lbl, pause_tip, pause_voted) = match &self.net {
+                            NetSession::Offline => (
+                                if self.paused { "▶".to_string() } else { "⏸".to_string() },
+                                "Pause / Resume (Space)".to_string(),
+                                false,
+                            ),
+                            NetSession::Host(h) => {
+                                let n = h.active_human_ids().len().max(1);
+                                let q = h.pause.quorum_needed(n);
+                                let v = h.pause.current_votes().len();
+                                let voted = h.pause.has_voted(HOST_PLAYER_ID);
+                                let lbl = if let Some(cd) = h.pause.resume_countdown_secs {
+                                    format!("▶ {:.0}s", cd.ceil().max(1.0))
+                                } else if h.pause.paused {
+                                    format!("▶ {v}/{q}")
+                                } else if v > 0 {
+                                    format!("⏸ {v}/{q}")
+                                } else {
+                                    "⏸".to_string()
+                                };
+                                (lbl, "Vote Pause / Resume (Space) — quorum required".to_string(), voted)
+                            }
+                            NetSession::Client(cl) => {
+                                let n = cl.active_human_count();
+                                let q = cl.pause.quorum_needed(n);
+                                let v = cl.pause.current_votes().len();
+                                let voted = cl.my_player_id.is_some_and(|id| cl.pause.has_voted(id));
+                                let lbl = if let Some(cd) = cl.pause.resume_countdown_secs {
+                                    format!("▶ {:.0}s", cd.ceil().max(1.0))
+                                } else if cl.pause.paused {
+                                    format!("▶ {v}/{q}")
+                                } else if v > 0 {
+                                    format!("⏸ {v}/{q}")
+                                } else {
+                                    "⏸".to_string()
+                                };
+                                (lbl, "Vote Pause / Resume (Space) — quorum required".to_string(), voted)
+                            }
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(pause_lbl)
                                         .strong()
-                                        .color(if self.paused { WARN } else { TEXT_HEAD }),
+                                        .color(if pause_voted {
+                                            GOOD
+                                        } else if self.paused {
+                                            WARN
+                                        } else {
+                                            TEXT_HEAD
+                                        }),
                                 )
-                                .fill(if self.paused {
+                                .fill(if pause_voted {
+                                    Color32::from_rgba_unmultiplied(44, 92, 62, 210)
+                                } else if self.paused {
                                     Color32::from_rgba_unmultiplied(110, 78, 20, 190)
                                 } else {
                                     PILL_BG
                                 })
-                                .stroke(Stroke::new(1.0, if self.paused { WARN } else { BRASS_DIM })),
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if pause_voted {
+                                        GOOD
+                                    } else if self.paused {
+                                        WARN
+                                    } else {
+                                        BRASS_DIM
+                                    },
+                                )),
                             )
-                            .on_hover_text("Pause / Resume (Space)")
+                            .on_hover_text(pause_tip)
                             .clicked()
                         {
-                            self.paused = !self.paused;
+                            toggle_pause_btn = true;
+                        }
+                        if mp_active {
+                            let count = match &self.net {
+                                NetSession::Host(h) => h.lobby.players.len(),
+                                NetSession::Client(cl) => cl.lobby.as_ref().map_or(1, |l| l.players.len()),
+                                NetSession::Offline => 1,
+                            };
+                            let active = self.mp.roster_open;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Table ({count})"))
+                                            .small()
+                                            .strong()
+                                            .color(if active { TEXT_HEAD } else { TEXT_BODY }),
+                                    )
+                                    .fill(if active {
+                                        Color32::from_rgba_unmultiplied(150, 122, 62, 125)
+                                    } else {
+                                        PILL_BG
+                                    })
+                                    .stroke(Stroke::new(1.0, if active { BRASS } else { EDGE_DIM })),
+                                )
+                                .on_hover_text("View connected players, pause votes & AI Caretaker")
+                                .clicked()
+                            {
+                                self.mp.roster_open = !self.mp.roster_open;
+                            }
                         }
                         let day_txt = if self.paused && !self.campaign.awaiting_capital {
                             format!("PAUSED · Day {:.0}", self.campaign.sim_days)
@@ -4303,6 +4753,12 @@ impl App {
                                 .size(self.settings.ui_pt(13.5))
                                 .color(if self.paused { WARN } else { TEXT_HEAD }),
                         );
+                        if let Some(s) = req_speed {
+                            self.request_speed_or_set(s);
+                        }
+                        if toggle_pause_btn {
+                            self.toggle_pause_or_vote();
+                        }
                     });
                 });
             });
@@ -8170,6 +8626,93 @@ impl App {
     fn campaign_banners(&mut self, ctx: &egui::Context) {
         if self.campaign.awaiting_capital {
             let banner_y = (42.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).max(38.0) + 16.0;
+            if self.is_mp() {
+                let (has_pin, is_ready, ready_n, total_n) = match &self.net {
+                    NetSession::Host(_) => {
+                        let pin = self.campaign.placement.pins.iter().find(|p| p.player_id == HOST_PLAYER_ID);
+                        let has = pin.is_some_and(|p| p.lat.is_finite() && p.lon.is_finite());
+                        let rdy = pin.is_some_and(|p| p.ready);
+                        let rn = self.campaign.placement.pins.iter().filter(|p| p.ready).count();
+                        (has, rdy, rn, self.campaign.placement.pins.len().max(1))
+                    }
+                    NetSession::Client(cl) => {
+                        let has = cl
+                            .own_placement_pin
+                            .as_ref()
+                            .is_some_and(|p| p.lat.is_finite() && p.lon.is_finite());
+                        let rdy = cl.own_placement_pin.as_ref().is_some_and(|p| p.ready);
+                        (has, rdy, cl.placement_ready_players.len(), cl.placement_total.max(1))
+                    }
+                    NetSession::Offline => unreachable!(),
+                };
+                let mut toggle_ready: Option<bool> = None;
+                egui::Area::new(egui::Id::new("mp_placement_banner"))
+                    .anchor(Align2::CENTER_TOP, [0.0, banner_y])
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(CARD_BG)
+                            .stroke(Stroke::new(1.2, BRASS))
+                            .rounding(6.0)
+                            .inner_margin(egui::Margin::symmetric(16.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("BLIND CAPITAL PLACEMENT · Ready {ready_n}/{total_n}"))
+                                            .strong()
+                                            .color(BRASS),
+                                    );
+                                    ui.label(
+                                        RichText::new(if has_pin {
+                                            "Pin placed secretly! Click elsewhere to move it, or click Ready to reveal together."
+                                        } else {
+                                            "Click any land on Earth to place your secret starting capital pin."
+                                        })
+                                        .small()
+                                        .color(TEXT_BODY),
+                                    );
+                                    ui.add_space(4.0);
+                                    let btn_lbl = if is_ready { "Unready" } else { "Lock Pin & Ready" };
+                                    if ui
+                                        .add_enabled(
+                                            has_pin,
+                                            egui::Button::new(RichText::new(btn_lbl).small().strong().color(TEXT_HEAD))
+                                                .fill(if is_ready {
+                                                    Color32::from_rgba_unmultiplied(44, 92, 62, 210)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(148, 118, 56, 155)
+                                                })
+                                                .stroke(Stroke::new(1.0, if is_ready { GOOD } else { BRASS })),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_ready = Some(!is_ready);
+                                    }
+                                });
+                            });
+                    });
+                if let Some(next_rdy) = toggle_ready {
+                    let res = match &mut self.net {
+                        NetSession::Host(h) => {
+                            let r = h.local_set_placement_ready(&mut self.campaign, &self.world, &self.snapshot, next_rdy);
+                            if matches!(r, Ok(true)) {
+                                self.needs_warmup = true;
+                                self.ribbons_dirty = true;
+                                if let Some(pid) = h.local_polity() {
+                                    self.player_idx = pid;
+                                }
+                            }
+                            r.map(|_| ())
+                        }
+                        NetSession::Client(cl) => cl.set_placement_ready(next_rdy),
+                        NetSession::Offline => Ok(()),
+                    };
+                    if let Err(e) = res {
+                        self.set_toast(e, false);
+                    }
+                }
+                return;
+            }
             let (hdr, body) = if self.is_observer() {
                 (
                     "CUSTOM START (OBSERVER)",
@@ -11233,6 +11776,8 @@ impl App {
         let mut pick_nation: Option<usize> = None;
         let mut pick_era: Option<Era> = None;
         let mut begin_game = false;
+        let mut do_host = false;
+        let mut do_join = false;
         let mut load_path: Option<PathBuf> = None;
 
         let ui_s = self.settings.ui_font_scale;
@@ -11632,6 +12177,108 @@ impl App {
                                 }
                             }
                         }
+
+                        // 5. Multiplayer Table (Host / Join via Relay or Direct TCP)
+                        ui.add_space(10.0);
+                        let mp_lbl = if self.mp.panel_open {
+                            "v Multiplayer Table (Online / LAN)"
+                        } else {
+                            "> Multiplayer Table (Online / LAN)"
+                        };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 24.0],
+                                egui::Button::new(RichText::new(mp_lbl).small().strong().color(BRASS))
+                                    .fill(Color32::from_rgba_unmultiplied(24, 30, 44, 195))
+                                    .stroke(Stroke::new(1.0, BRASS_DIM)),
+                            )
+                            .clicked()
+                        {
+                            self.mp.panel_open = !self.mp.panel_open;
+                        }
+                        if self.mp.panel_open {
+                            ui.add_space(6.0);
+                            egui::Frame::none()
+                                .fill(Color32::from_rgba_unmultiplied(15, 20, 30, 210))
+                                .stroke(Stroke::new(1.0, EDGE_DIM))
+                                .rounding(5.0)
+                                .inner_margin(egui::Margin::same(8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Name:").small().color(TEXT_DIM));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.mp.player_name)
+                                                .desired_width(ui.available_width()),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.mp.use_relay, true, "Relay (Room Code)");
+                                        ui.selectable_value(&mut self.mp.use_relay, false, "Direct TCP");
+                                    });
+                                    ui.add_space(4.0);
+                                    if self.mp.use_relay {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Relay:").small().color(TEXT_DIM));
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.mp.relay_addr)
+                                                    .desired_width(ui.available_width()),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Code (opt):").small().color(TEXT_DIM));
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.mp.preferred_code)
+                                                    .hint_text("auto e.g. ALPS-42")
+                                                    .desired_width(ui.available_width()),
+                                            );
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Port:").small().color(TEXT_DIM));
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.mp.direct_port)
+                                                    .desired_width(72.0),
+                                            );
+                                        });
+                                    }
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 26.0],
+                                            egui::Button::new(RichText::new("Host Table").small().strong().color(TEXT_HEAD))
+                                                .fill(Color32::from_rgba_unmultiplied(128, 102, 48, 170))
+                                                .stroke(Stroke::new(1.0, BRASS)),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_host = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Join:").small().color(TEXT_DIM));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.mp.join_target)
+                                                .hint_text("ALPS-42 or host:7879")
+                                                .desired_width(ui.available_width()),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 24.0],
+                                            egui::Button::new(RichText::new("Join Table").small().strong().color(TEXT_HEAD))
+                                                .fill(Color32::from_rgba_unmultiplied(40, 82, 62, 185))
+                                                .stroke(Stroke::new(1.0, GOOD)),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_join = true;
+                                    }
+                                });
+                        }
                     });
 
                 // Pinned bottom Begin Campaign CTA
@@ -11698,6 +12345,12 @@ impl App {
         }
         if begin_game {
             self.begin_selected_campaign();
+        }
+        if do_host {
+            self.host_multiplayer_table();
+        }
+        if do_join {
+            self.join_multiplayer_table();
         }
         if let Some(p) = load_path {
             if let Err(e) = self.load_from(&p) {
@@ -12033,6 +12686,376 @@ impl App {
             }
         }
     }
+
+    /// Multiplayer Lobby left side panel (Host rules + Room Code + Player Roster + Nation Claiming).
+    fn lobby_panel(&mut self, ctx: &egui::Context) {
+        let ui_s = self.settings.ui_font_scale;
+        let panel_w = (400.0 * (1.0 + (ui_s - 1.0) * 0.52))
+            .clamp(360.0, (ctx.screen_rect().width() * 0.48).max(360.0).min(520.0));
+
+        let is_host = matches!(self.net, NetSession::Host(_));
+        let mut copy_info: Option<String> = None;
+        let mut claim_polity: Option<Option<usize>> = None;
+        let mut toggle_ready: Option<bool> = None;
+        let mut update_rules: Option<LobbyRules> = None;
+        let mut start_match = false;
+        let mut leave = false;
+
+        let (join_info, lobby_opt, my_pid) = match &self.net {
+            NetSession::Host(h) => (h.join_info().to_string(), Some(h.lobby.clone()), Some(HOST_PLAYER_ID)),
+            NetSession::Client(cl) => (cl.target_addr.clone(), cl.lobby.clone(), cl.my_player_id),
+            NetSession::Offline => (String::new(), None, None),
+        };
+
+        egui::SidePanel::left("mp_lobby_panel")
+            .resizable(false)
+            .exact_width(panel_w)
+            .frame(
+                egui::Frame::none()
+                    .fill(BAR_BG)
+                    .stroke(Stroke::new(1.0, BRASS_DIM))
+                    .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if is_host { "MULTIPLAYER TABLE (HOST)" } else { "MULTIPLAYER TABLE" })
+                                .size(19.0 * ui_s)
+                                .strong()
+                                .color(TEXT_HEAD),
+                        );
+                        ui.label(RichText::new(&join_info).small().monospace().color(BRASS));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        if ui
+                            .button(RichText::new("Leave").small().color(BAD))
+                            .clicked()
+                        {
+                            leave = true;
+                        }
+                        if ui
+                            .button(RichText::new("Copy").small().color(TEXT_HEAD))
+                            .on_hover_text("Copy room link / address for friends")
+                            .clicked()
+                        {
+                            copy_info = Some(join_info.clone());
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let Some(lobby) = lobby_opt else {
+                    ui.label(RichText::new("Connecting to host...").color(TEXT_DIM));
+                    return;
+                };
+
+                egui::ScrollArea::vertical()
+                    .id_source("mp_lobby_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Rules summary (editable by host).
+                        ui.label(RichText::new("TABLE RULES").small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        let mut rules = lobby.rules.clone();
+                        let mut rules_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{} · {}", rules.theater, rules.era.label())).strong().color(TEXT_HEAD));
+                        });
+                        if is_host {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Pause quorum:").small().color(TEXT_DIM));
+                                if ui.selectable_label(rules.pause_quorum == PauseQuorumMode::Majority, "Majority").clicked() {
+                                    rules.pause_quorum = PauseQuorumMode::Majority;
+                                    rules_changed = true;
+                                }
+                                if ui.selectable_label(rules.pause_quorum == PauseQuorumMode::Unanimous, "Unanimous").clicked() {
+                                    rules.pause_quorum = PauseQuorumMode::Unanimous;
+                                    rules_changed = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Speed:").small().color(TEXT_DIM));
+                                if ui.selectable_label(rules.speed_rule == SpeedRule::LowestRequested, "Slowest vote").clicked() {
+                                    rules.speed_rule = SpeedRule::LowestRequested;
+                                    rules_changed = true;
+                                }
+                                if ui.selectable_label(rules.speed_rule == SpeedRule::HostLocked, "Host locked").clicked() {
+                                    rules.speed_rule = SpeedRule::HostLocked;
+                                    rules_changed = true;
+                                }
+                            });
+                            if ui.checkbox(&mut rules.fog_enabled, "Military Fog of War").changed() {
+                                rules_changed = true;
+                            }
+                            if rules_changed {
+                                update_rules = Some(rules);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Fog: {}  ·  Pause: {} quorum",
+                                    if rules.fog_enabled { "On" } else { "Off" },
+                                    rules.pause_quorum.label()
+                                ))
+                                .small()
+                                .color(TEXT_DIM),
+                            );
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(format!("PLAYERS ({})", lobby.players.len())).small().strong().color(BRASS));
+                        ui.add_space(4.0);
+                        let scen = natural_frontiers::campaign::scenario_info(&lobby.rules.theater);
+                        for pl in &lobby.players {
+                            let nation_lbl = pl
+                                .claimed_polity
+                                .and_then(|pid| scen.nations.get(pid).map(|n| n.name))
+                                .unwrap_or(if scen.is_custom { "Blind Placement" } else { "Unclaimed" });
+                            let status = if !pl.connected {
+                                "Offline"
+                            } else if pl.ready {
+                                "Ready"
+                            } else {
+                                "Waiting"
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&pl.name).strong().color(TEXT_HEAD));
+                                ui.label(RichText::new(format!("— {nation_lbl}")).small().color(TEXT_BODY));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(status)
+                                            .small()
+                                            .color(if pl.ready { GOOD } else { TEXT_DIM }),
+                                    );
+                                });
+                            });
+                        }
+
+                        if !scen.is_custom && !scen.nations.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("CLAIM A REALM").small().strong().color(BRASS));
+                            ui.add_space(4.0);
+                            for n in &scen.nations {
+                                let owner = lobby.players.iter().find(|p| p.claimed_polity == Some(n.index));
+                                let mine = owner.is_some_and(|p| Some(p.player_id) == my_pid);
+                                let taken_other = owner.is_some() && !mine;
+                                let txt = match owner {
+                                    Some(p) => format!("{}  ({})", n.name, p.name),
+                                    None => format!("{}  ·  {}", n.name, n.capital),
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !taken_other,
+                                        egui::Button::new(RichText::new(txt).small().color(if mine { TEXT_HEAD } else { TEXT_BODY }))
+                                            .fill(if mine {
+                                                Color32::from_rgba_unmultiplied(146, 118, 58, 95)
+                                            } else {
+                                                PILL_BG
+                                            })
+                                            .stroke(Stroke::new(1.0, if mine { BRASS } else { EDGE_DIM })),
+                                    )
+                                    .clicked()
+                                {
+                                    claim_polity = Some(if mine { None } else { Some(n.index) });
+                                }
+                            }
+                        }
+
+                        ui.add_space(14.0);
+                        if is_host {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 36.0],
+                                    egui::Button::new(RichText::new("▶  Start Multiplayer Match").strong().color(TEXT_HEAD))
+                                        .fill(Color32::from_rgba_unmultiplied(148, 118, 56, 165))
+                                        .stroke(Stroke::new(1.4, BRASS)),
+                                )
+                                .clicked()
+                            {
+                                start_match = true;
+                            }
+                        } else if let Some(me_pl) = lobby.players.iter().find(|p| Some(p.player_id) == my_pid) {
+                            let lbl = if me_pl.ready { "Cancel Ready" } else { "Ready Up" };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 34.0],
+                                    egui::Button::new(RichText::new(lbl).strong().color(TEXT_HEAD))
+                                        .fill(if me_pl.ready {
+                                            Color32::from_rgba_unmultiplied(44, 92, 62, 210)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(148, 118, 56, 155)
+                                        })
+                                        .stroke(Stroke::new(1.2, if me_pl.ready { GOOD } else { BRASS })),
+                                )
+                                .clicked()
+                            {
+                                toggle_ready = Some(!me_pl.ready);
+                            }
+                        }
+                    });
+            });
+
+        if let Some(txt) = copy_info {
+            ctx.output_mut(|o| o.copied_text = txt);
+            self.set_toast("Copied join info to clipboard", true);
+        }
+        if let Some(rules) = update_rules {
+            if let NetSession::Host(h) = &mut self.net {
+                h.update_rules(rules);
+            }
+        }
+        if let Some(pol) = claim_polity {
+            let res = match &mut self.net {
+                NetSession::Host(h) => h.local_claim_polity(pol),
+                NetSession::Client(cl) => cl.claim_polity(pol),
+                NetSession::Offline => Ok(()),
+            };
+            if let Err(e) = res {
+                self.set_toast(e, false);
+            }
+        }
+        if let Some(rdy) = toggle_ready {
+            if let NetSession::Client(cl) = &self.net {
+                if let Err(e) = cl.set_ready(rdy) {
+                    self.set_toast(e, false);
+                }
+            }
+        }
+        if start_match {
+            if let NetSession::Host(h) = &mut self.net {
+                let theater = h.lobby.rules.theater.clone();
+                let era = h.lobby.rules.era;
+                self.era = era;
+                self.theater = theater.clone();
+                self.campaign = Campaign::new(&self.world, era, &theater);
+                self.snapshot = FieldSnapshot::new();
+                self.sim_clock.reset();
+                self.alert_tracker.reset();
+                match h.start_match(&mut self.campaign, &self.world, &self.snapshot) {
+                    Ok(SessionPhase::Placement) => {
+                        self.screen = Screen::Playing;
+                        self.paused = true;
+                        self.set_toast("Blind placement started — click Earth to pin your capital", true);
+                    }
+                    Ok(SessionPhase::Playing) => {
+                        self.screen = Screen::Playing;
+                        self.paused = h.pause.paused;
+                        self.speed = h.lobby.active_speed;
+                        self.player_idx = h.local_polity().unwrap_or(0);
+                        self.needs_warmup = true;
+                        self.ribbons_dirty = true;
+                        self.set_toast("Match started — press Space to vote Resume", true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.set_toast(e, false),
+                }
+            }
+        }
+        if leave {
+            self.leave_multiplayer_table();
+        }
+    }
+
+    /// Compact floating Table Roster popover showing connected players, pause votes,
+    /// disconnect status, and host AI Caretaker toggles.
+    fn mp_roster_window(&mut self, ctx: &egui::Context) {
+        if !self.mp.roster_open || !self.is_mp() {
+            return;
+        }
+        let is_host = matches!(self.net, NetSession::Host(_));
+        let mut toggle_caretaker: Option<(natural_frontiers::campaign::PlayerId, bool)> = None;
+        let mut do_leave = false;
+        let mut open = self.mp.roster_open;
+
+        let (lobby_opt, pause_copy, join_info) = match &self.net {
+            NetSession::Host(h) => (Some(h.lobby.clone()), h.pause.clone(), h.join_info().to_string()),
+            NetSession::Client(cl) => (cl.lobby.clone(), cl.pause.clone(), cl.target_addr.clone()),
+            NetSession::Offline => return,
+        };
+
+        egui::Window::new("Multiplayer Table")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::RIGHT_TOP, [-12.0, 52.0])
+            .frame(
+                egui::Frame::none()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.1, BRASS_DIM))
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::same(10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(270.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&join_info).small().monospace().color(BRASS));
+                    if ui.small_button("Copy").clicked() {
+                        ctx.output_mut(|o| o.copied_text = join_info.clone());
+                    }
+                });
+                if let Some(reason) = &pause_copy.reason {
+                    ui.label(RichText::new(reason).small().color(WARN));
+                }
+                if let Some(g) = pause_copy.disconnect_grace_secs {
+                    ui.label(RichText::new(format!("Disconnect grace: {:.0}s", g.ceil())).small().color(BAD));
+                }
+                ui.separator();
+                if let Some(lobby) = lobby_opt {
+                    for pl in &lobby.players {
+                        let realm = pl
+                            .claimed_polity
+                            .map(|pid| self.campaign.polity_name(pid))
+                            .unwrap_or("Spectator");
+                        let voted = pause_copy.has_voted(pl.player_id);
+                        ui.horizontal(|ui| {
+                            let dot_col = if !pl.connected {
+                                BAD
+                            } else if pl.ai_caretaker {
+                                WARN
+                            } else {
+                                GOOD
+                            };
+                            ui.label(RichText::new("●").color(dot_col));
+                            ui.label(RichText::new(&pl.name).strong().color(TEXT_HEAD));
+                            ui.label(RichText::new(format!("({realm})")).small().color(TEXT_DIM));
+                            if voted {
+                                ui.label(
+                                    RichText::new(if pause_copy.paused { "▶" } else { "⏸" })
+                                        .small()
+                                        .color(GOOD),
+                                );
+                            }
+                            if is_host && pl.player_id != HOST_PLAYER_ID {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let lbl = if pl.ai_caretaker { "AI On" } else { "AI Off" };
+                                    if ui.small_button(lbl).clicked() {
+                                        toggle_caretaker = Some((pl.player_id, !pl.ai_caretaker));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                if ui.button(RichText::new("Leave Table").small().color(BAD)).clicked() {
+                    do_leave = true;
+                }
+            });
+
+        self.mp.roster_open = open;
+        if let Some((pid, en)) = toggle_caretaker {
+            if let NetSession::Host(h) = &mut self.net {
+                h.set_ai_caretaker(pid, en, &mut self.campaign);
+            }
+        }
+        if do_leave {
+            self.leave_multiplayer_table();
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -12056,6 +13079,14 @@ impl eframe::App for App {
         }
 
         self.update_music(real_dt);
+        if self.screen == Screen::Lobby {
+            self.lobby_panel(ctx);
+            self.central_start_preview(ctx);
+            self.settings_window(ctx);
+            self.debug_panel(ctx);
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return;
+        }
         if self.screen == Screen::Start {
             self.start_screen_panel(ctx);
             self.central_start_preview(ctx);
@@ -12110,6 +13141,7 @@ impl eframe::App for App {
             self.tech_window(ctx);
         }
         self.campaign_banners(ctx);
+        self.mp_roster_window(ctx);
         self.settings_window(ctx);
         self.debug_panel(ctx);
         if let Some((after, false)) = self.auto_report {

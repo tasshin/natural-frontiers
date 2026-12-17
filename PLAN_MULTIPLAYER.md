@@ -123,7 +123,7 @@ Every phase preserves single-player parity—local play runs the exact same `Pla
 - Fog-leak invariant tests asserting zero hidden enemy IDs or coordinates appear anywhere in serialized `PolityView` or `StateDelta` bytes.
 - Real-GPU visual calibration test comparing host `1440×720` fluid against reconciled client fluid along the Nile, Danube, and Alps to verify river sharpness and bounded drift.
 
-### Phase 4 — `iroh` Transport, Lobby & Session Lifecycle
+### Phase 4 — Transport (`nf-relay` + Direct TCP), Lobby & Session Lifecycle *(Done)*
 *Scope:* `src/net/transport.rs` (new), `src/net/host.rs` (new), `src/net/client.rs` (new), `src/main.rs`
 
 1. Add `tokio` (background async runtime bridged to `egui` via non-blocking channels) and `iroh`.

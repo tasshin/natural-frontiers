@@ -17,6 +17,7 @@ use natural_frontiers::campaign::{
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
     SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
+use natural_frontiers::command::{AckPayload, CommandAction, CommandAck, FixedStepClock, PlayerCommand};
 use natural_frontiers::continuum::{
     canal_label, great_circle_km, latlon_to_unit, ContinuumWorld, Era, VisualAtlas, MAX_POLITIES, WATER_COASTAL, WATER_LAKE, WATER_LAND,
     WATER_OPEN_OCEAN, WATER_PANAMA, WATER_SEA_ICE, WATER_SUEZ,
@@ -492,6 +493,10 @@ struct App {
     start_menu: StartMenuState,
     campaign: Campaign,
     snapshot: FieldSnapshot,
+    /// Client-monotonic sequence counter for [`PlayerCommand`].
+    cmd_seq: u32,
+    /// Fixed-timestep accumulator decoupling `Campaign::tick` from render FPS.
+    sim_clock: FixedStepClock,
     camera: Camera,
     era: Era,
     theater: String,
@@ -904,6 +909,8 @@ impl App {
             start_menu,
             campaign,
             snapshot: FieldSnapshot::new(),
+            cmd_seq: 0,
+            sim_clock: FixedStepClock::default(),
             camera,
             era,
             theater,
@@ -1238,6 +1245,7 @@ impl App {
         }
         self.paused = true;
         self.prev_paused = true;
+        self.sim_clock.reset();
         self.prev_speed = self.speed;
         self.selection = Selection::parse(&state.selection);
         self.tool = Tool::Command;
@@ -1530,6 +1538,18 @@ impl App {
         self.campaign.is_observer()
     }
 
+    /// Build a [`PlayerCommand`] for the local player and execute it via [`Campaign::apply_command`].
+    fn dispatch_command(&mut self, action: CommandAction) -> Result<CommandAck, String> {
+        self.dispatch_command_as(self.player(), action)
+    }
+
+    /// Build a [`PlayerCommand`] for `actor` and execute it via [`Campaign::apply_command`].
+    fn dispatch_command_as(&mut self, actor: usize, action: CommandAction) -> Result<CommandAck, String> {
+        self.cmd_seq = self.cmd_seq.wrapping_add(1);
+        let cmd = PlayerCommand::new(actor, self.cmd_seq, action);
+        self.campaign.apply_command(&self.world, &self.snapshot, cmd)
+    }
+
     fn selected_owner(&self) -> Option<usize> {
         match &self.selection {
             Selection::Army(id) => self.campaign.army(*id).map(|a| a.owner),
@@ -1557,6 +1577,7 @@ impl App {
         self.speed = 2.0;
         self.paused = self.campaign.awaiting_capital;
         self.prev_paused = self.paused;
+        self.sim_clock.reset();
         self.prev_speed = self.speed;
         self.selection = Selection::None;
         self.box_select = None;
@@ -1635,6 +1656,7 @@ impl App {
         self.player_idx = self.campaign.player_id();
         self.paused = true;
         self.prev_paused = true;
+        self.sim_clock.reset();
         self.selection = Selection::None;
         self.box_select = None;
         self.tool = Tool::Command;
@@ -1673,6 +1695,7 @@ impl App {
         self.screen = Screen::Start;
         self.paused = true;
         self.prev_paused = true;
+        self.sim_clock.reset();
         self.selection = Selection::None;
         self.box_select = None;
         self.tool = Tool::Command;
@@ -1852,10 +1875,23 @@ impl App {
                     self.roads_ribbon_dirty = true;
                 }
             }
-            let sim_days = real_dt * DAYS_PER_SECOND * self.speed;
-            self.campaign.tick(sim_days, &self.world, &self.snapshot);
-            self.vision_dirty = true;
-            self.era = self.campaign.era;
+            let frame_sim_days = real_dt * DAYS_PER_SECOND * self.speed;
+            let ticks = self.sim_clock.consume(frame_sim_days);
+            let step_days = self.sim_clock.step_days();
+            let mut executed = 0u32;
+            for _ in 0..ticks {
+                self.campaign.tick(step_days, &self.world, &self.snapshot);
+                executed += 1;
+                if self.campaign.game_over.is_some() {
+                    self.sim_clock.reset_remainder();
+                    break;
+                }
+            }
+            let stepped_days = executed as f32 * step_days;
+            if executed > 0 {
+                self.vision_dirty = true;
+                self.era = self.campaign.era;
+            }
             if self.campaign.roads_dirty {
                 self.campaign.roads_dirty = false;
                 let rects = self.campaign.road_dirty_rects.take();
@@ -1869,12 +1905,14 @@ impl App {
                 self.since_sources = 0.0;
                 self.sources_dirty = false;
             }
-            let max_dt = self.campaign.max_gpu_substep_days();
-            let n = ((sim_days / max_dt).ceil() as u32).clamp(1, MAX_SUBSTEPS_PER_FRAME);
-            let dt = (sim_days / n as f32).min(0.25);
-            let params = self.campaign.gpu_sim_params(dt);
-            gpu.sim.step(gl, &params, n);
-            self.last_substeps = n;
+            if stepped_days > 0.0 {
+                let max_dt = self.campaign.max_gpu_substep_days();
+                let n = ((stepped_days / max_dt).ceil() as u32).clamp(1, MAX_SUBSTEPS_PER_FRAME);
+                let dt = (stepped_days / n as f32).min(0.25);
+                let params = self.campaign.gpu_sim_params(dt);
+                gpu.sim.step(gl, &params, n);
+                self.last_substeps = n;
+            }
             self.since_readback += real_dt;
             self.since_ribbons += real_dt;
             if self.since_readback >= READBACK_PERIOD {
@@ -1888,13 +1926,16 @@ impl App {
                     self.roads_ribbon_dirty = true;
                 }
             }
-        } else if self.sources_dirty {
-            // Paused edits (new city / port / army) show up immediately.
-            let (land, sea) = self.campaign.build_gpu_sources();
-            gpu.sim.set_sources(gl, &land, &sea);
-            self.sources_dirty = false;
-            self.campaign.refresh_vision();
-            self.vision_dirty = true;
+        } else {
+            self.sim_clock.reset_remainder();
+            if self.sources_dirty {
+                // Paused edits (new city / port / army) show up immediately.
+                let (land, sea) = self.campaign.build_gpu_sources();
+                gpu.sim.set_sources(gl, &land, &sea);
+                self.sources_dirty = false;
+                self.campaign.refresh_vision();
+                self.vision_dirty = true;
+            }
         }
         // Upload live vision mask only when vision changed.
         if self.vision_dirty && self.campaign.fog_active() {
@@ -2695,9 +2736,8 @@ impl App {
         if self.campaign.awaiting_capital {
             if let Some((lat, lon)) = self.hover {
                 let r = self
-                    .campaign
-                    .found_custom_capital(&self.world, lat, lon)
-                    .map(|()| "Capital founded".to_string());
+                    .dispatch_command(CommandAction::FoundCustomCapital { lat, lon })
+                    .map(|ack| ack.message);
                 self.log_action("found_capital", Some((lat, lon)), &r);
                 match r {
                     Ok(_) => {
@@ -2788,36 +2828,38 @@ impl App {
         }
         let Some((lat, lon)) = self.hover else { return };
         let r = match self.tool {
-            Tool::FoundCity => {
-                let is_coastal = self.campaign.coastal_water_for(&self.world, lat, lon).is_some();
-                self.campaign
-                    .found_city(&self.world, &self.snapshot, me, lat, lon)
-                    .map(|id| {
-                        self.selection = Selection::City(id);
-                        if is_coastal {
-                            format!("Founding coastal port city ({CITY_BUILD_DAYS:.0} d)")
-                        } else {
-                            format!("Founding city ({CITY_BUILD_DAYS:.0} d)")
-                        }
-                    })
-            }
-            Tool::RaiseArmy => self.campaign.try_raise_army(&self.world, &self.snapshot, me, lat, lon).map(|id| {
-                self.selection = Selection::Army(id);
-                let a = self.campaign.army(id).unwrap();
-                let tgt = a.muster.map_or(a.men_k, |m| m.target_men_k);
-                format!("Muster started: {} (target {})", a.name, fmt_men(tgt))
-            }),
-            Tool::BuildFleet => self.campaign.try_build_fleet(&self.world, &self.snapshot, me, lat, lon).map(|id| {
-                self.selection = Selection::Fleet(id);
-                let f = self.campaign.fleet(id).unwrap();
-                format!("{} launched: {} sailors", f.name, fmt_men(f.crew_k()))
-            }),
-            Tool::RaiseScout => self.campaign.try_raise_scout(&self.world, &self.snapshot, me, lat, lon).map(|id| {
-                self.selection = Selection::Scout(id);
-                let s = self.campaign.scout(id).unwrap();
-                let vis = self.campaign.unit_vision_km(PursuitTarget::Scout(id), s.lat, s.lon);
-                format!("{} ride out ({} riders, {vis:.0} km sight)", s.name, fmt_men(SCOUT_MEN_K))
-            }),
+            Tool::FoundCity => self
+                .dispatch_command(CommandAction::FoundCity { lat, lon })
+                .map(|ack| {
+                    if let AckPayload::CityFounded { city_id, .. } = ack.payload {
+                        self.selection = Selection::City(city_id);
+                    }
+                    ack.message
+                }),
+            Tool::RaiseArmy => self
+                .dispatch_command(CommandAction::RaiseArmy { lat, lon })
+                .map(|ack| {
+                    if let AckPayload::ArmyRaised { army_id } = ack.payload {
+                        self.selection = Selection::Army(army_id);
+                    }
+                    ack.message
+                }),
+            Tool::BuildFleet => self
+                .dispatch_command(CommandAction::BuildFleet { lat, lon })
+                .map(|ack| {
+                    if let AckPayload::FleetBuilt { fleet_id } = ack.payload {
+                        self.selection = Selection::Fleet(fleet_id);
+                    }
+                    ack.message
+                }),
+            Tool::RaiseScout => self
+                .dispatch_command(CommandAction::RaiseScout { lat, lon })
+                .map(|ack| {
+                    if let AckPayload::ScoutRaised { scout_id } = ack.payload {
+                        self.selection = Selection::Scout(scout_id);
+                    }
+                    ack.message
+                }),
             Tool::BuildRoad => {
                 let Some(tier) = self.campaign.polity_effects(me).max_road_tier else {
                     self.set_toast("Research Imperial Highways [T] to build Roads", false);
@@ -2854,7 +2896,9 @@ impl App {
                         self.set_toast("Road origin cleared", true);
                         return;
                     }
-                    let res = self.campaign.build_road(&self.world, me, from, clicked, tier);
+                    let res = self
+                        .dispatch_command(CommandAction::BuildRoad { from, to: clicked, tier })
+                        .map(|ack| ack.message);
                     self.log_action("build_road", Some((lat, lon)), &res);
                     match res {
                         Ok(msg) => {
@@ -2928,24 +2972,9 @@ impl App {
                 let mut first_ok: Option<String> = None;
                 let mut first_err: Option<String> = None;
                 for &unit in &own_units {
-                    let res = match (unit, target) {
-                        (PursuitTarget::Fleet(id), _) => self.campaign.order_fleet_pursue(&self.world, id, target),
-                        (PursuitTarget::Army(id), PursuitTarget::Army(_) | PursuitTarget::Scout(_)) => {
-                            if overland {
-                                self.campaign.order_army_pursue_overland(&self.world, id, target)
-                            } else {
-                                self.campaign.order_army_pursue(&self.world, id, target)
-                            }
-                        }
-                        (PursuitTarget::Army(_), PursuitTarget::Fleet(_)) => Err("Armies cannot chase fleets: select a squadron".to_string()),
-                        (PursuitTarget::Scout(id), _) => {
-                            if overland {
-                                self.campaign.order_scout_pursue_overland(&self.world, id, target)
-                            } else {
-                                self.campaign.order_scout_pursue(&self.world, id, target)
-                            }
-                        }
-                    };
+                    let res = self
+                        .dispatch_command(CommandAction::OrderPursue { unit, target, overland })
+                        .map(|ack| ack.message);
                     match res {
                         Ok(m) => {
                             ok_units.push(unit);
@@ -2998,11 +3027,12 @@ impl App {
             let (log_ll, r) = match unit {
                 PursuitTarget::Army(id) => {
                     let t = Instant::now();
-                    let ord = if overland {
-                        self.campaign.order_army_overland(&self.world, id, land_goal.0, land_goal.1)
-                    } else {
-                        self.campaign.order_army(&self.world, id, land_goal.0, land_goal.1)
-                    };
+                    let ord = self.dispatch_command(CommandAction::OrderArmy {
+                        army_id: id,
+                        lat: land_goal.0,
+                        lon: land_goal.1,
+                        overland,
+                    });
                     let res = ord.map(|_| {
                         let a = self.campaign.army(id).unwrap();
                         let sea = a.waypoints.iter().any(|w| w.2);
@@ -3019,22 +3049,29 @@ impl App {
                     (land_goal, res)
                 }
                 PursuitTarget::Fleet(id) => {
-                    let res = self.campaign.order_fleet(&self.world, id, sea_goal.0, sea_goal.1).map(|_| {
-                        let f = self.campaign.fleet(id).unwrap();
-                        if let Some(site) = snapped_site.as_ref().filter(|s| s.water.is_some()) {
-                            format!("{} sails to {}", f.name, site.name)
-                        } else {
-                            format!("{} sets sail", f.name)
-                        }
-                    });
+                    let res = self
+                        .dispatch_command(CommandAction::OrderFleet {
+                            fleet_id: id,
+                            lat: sea_goal.0,
+                            lon: sea_goal.1,
+                        })
+                        .map(|_| {
+                            let f = self.campaign.fleet(id).unwrap();
+                            if let Some(site) = snapped_site.as_ref().filter(|s| s.water.is_some()) {
+                                format!("{} sails to {}", f.name, site.name)
+                            } else {
+                                format!("{} sets sail", f.name)
+                            }
+                        });
                     (sea_goal, res)
                 }
                 PursuitTarget::Scout(id) => {
-                    let ord = if overland {
-                        self.campaign.order_scout_overland(&self.world, id, land_goal.0, land_goal.1)
-                    } else {
-                        self.campaign.order_scout(&self.world, id, land_goal.0, land_goal.1)
-                    };
+                    let ord = self.dispatch_command(CommandAction::OrderScout {
+                        scout_id: id,
+                        lat: land_goal.0,
+                        lon: land_goal.1,
+                        overland,
+                    });
                     let res = ord.map(|_| {
                         let s = self.campaign.scout(id).unwrap();
                         let sea = s.waypoints.iter().any(|w| w.2);
@@ -3074,15 +3111,27 @@ impl App {
         let mut failed = 0usize;
         let mut first_err: Option<String> = None;
         for &unit in &own_units {
-            let res = match unit {
-                PursuitTarget::Army(id) if overland => self.campaign.order_army_overland(&self.world, id, land_goal.0, land_goal.1),
-                PursuitTarget::Army(id) => self.campaign.order_army(&self.world, id, land_goal.0, land_goal.1),
-                PursuitTarget::Fleet(id) => self.campaign.order_fleet(&self.world, id, sea_goal.0, sea_goal.1),
-                PursuitTarget::Scout(id) if overland => self.campaign.order_scout_overland(&self.world, id, land_goal.0, land_goal.1),
-                PursuitTarget::Scout(id) => self.campaign.order_scout(&self.world, id, land_goal.0, land_goal.1),
+            let cmd = match unit {
+                PursuitTarget::Army(id) => CommandAction::OrderArmy {
+                    army_id: id,
+                    lat: land_goal.0,
+                    lon: land_goal.1,
+                    overland,
+                },
+                PursuitTarget::Fleet(id) => CommandAction::OrderFleet {
+                    fleet_id: id,
+                    lat: sea_goal.0,
+                    lon: sea_goal.1,
+                },
+                PursuitTarget::Scout(id) => CommandAction::OrderScout {
+                    scout_id: id,
+                    lat: land_goal.0,
+                    lon: land_goal.1,
+                    overland,
+                },
             };
-            match res {
-                Ok(()) => moved.push(unit),
+            match self.dispatch_command(cmd) {
+                Ok(_) => moved.push(unit),
                 Err(e) => {
                     failed += 1;
                     if first_err.is_none() {
@@ -3121,61 +3170,33 @@ impl App {
         if self.is_observer() {
             return;
         }
-        let me = self.player();
-        let snap = &self.snapshot;
         let (action, at, r) = match act {
             UnitAction::DisbandArmy(id) => {
                 let at = self.campaign.army(id).map(|a| (a.lat, a.lon));
-                let r = match self.campaign.army(id) {
-                    Some(a) if a.owner != me => Err("That army is not yours".to_string()),
-                    Some(a) => {
-                        let name = a.name.clone();
-                        self.campaign
-                            .disband_army(snap, id)
-                            .map(|k| if k > 0.0 { format!("{name} disbanded: ~{} men return home", fmt_men(k)) } else { format!("{name} disbanded behind enemy lines") })
-                    }
-                    None => Err("No such army".to_string()),
-                };
+                let r = self
+                    .dispatch_command(CommandAction::DisbandArmy { army_id: id })
+                    .map(|ack| ack.message);
                 ("disband_army", at, r)
             }
             UnitAction::DisbandFleet(id) => {
                 let at = self.campaign.fleet(id).map(|f| (f.lat, f.lon));
-                let r = match self.campaign.fleet(id) {
-                    Some(f) if f.owner != me => Err("That fleet is not yours".to_string()),
-                    Some(f) => {
-                        let name = f.name.clone();
-                        self.campaign
-                            .disband_fleet(snap, id)
-                            .map(|k| if k > 0.0 { format!("{name} decommissioned: ~{} sailors return home", fmt_men(k)) } else { format!("{name} scuttled far from port") })
-                    }
-                    None => Err("No such fleet".to_string()),
-                };
+                let r = self
+                    .dispatch_command(CommandAction::DisbandFleet { fleet_id: id })
+                    .map(|ack| ack.message);
                 ("disband_fleet", at, r)
             }
             UnitAction::DisbandScout(id) => {
                 let at = self.campaign.scout(id).map(|s| (s.lat, s.lon));
-                let r = match self.campaign.scout(id) {
-                    Some(s) if s.owner != me => Err("Those scouts are not yours".to_string()),
-                    Some(s) => {
-                        let name = s.name.clone();
-                        self.campaign
-                            .disband_scout(snap, id)
-                            .map(|k| if k > 0.0 { format!("{name} recalled: ~{} riders return home", fmt_men(k)) } else { format!("{name} disbanded far from home") })
-                    }
-                    None => Err("No such scouts".to_string()),
-                };
+                let r = self
+                    .dispatch_command(CommandAction::DisbandScout { scout_id: id })
+                    .map(|ack| ack.message);
                 ("disband_scout", at, r)
             }
             UnitAction::Merge(into, other) => {
                 let at = self.campaign.army(into).map(|a| (a.lat, a.lon));
-                let r = match (self.campaign.army(into), self.campaign.army(other)) {
-                    (Some(a), Some(_)) if a.owner != me => Err("That army is not yours".to_string()),
-                    (Some(a), Some(b)) => {
-                        let (an, bn) = (a.name.clone(), b.name.clone());
-                        self.campaign.merge_army(into, other).map(|k| format!("{bn} merged into {an}: {} men", fmt_men(k)))
-                    }
-                    _ => Err("No such army".to_string()),
-                };
+                let r = self
+                    .dispatch_command(CommandAction::MergeArmy { into, other })
+                    .map(|ack| ack.message);
                 ("merge_army", at, r)
             }
             UnitAction::SplitArmies(ref ids) => {
@@ -3184,21 +3205,13 @@ impl App {
                 let mut first_msg: Option<String> = None;
                 let mut first_err: Option<String> = None;
                 for &id in ids {
-                    let Some(a) = self.campaign.army(id) else { continue };
-                    if a.owner != me {
-                        continue;
-                    }
-                    let orig_name = a.name.clone();
-                    match self.campaign.split_army(id, 0.5) {
-                        Ok(new_id) => {
-                            created.push(PursuitTarget::Army(new_id));
+                    match self.dispatch_command(CommandAction::SplitArmy { army_id: id, frac: 0.5 }) {
+                        Ok(ack) => {
+                            if let AckPayload::ArmySplit { new_army_id } = ack.payload {
+                                created.push(PursuitTarget::Army(new_army_id));
+                            }
                             if first_msg.is_none() {
-                                let child = self.campaign.army(new_id).unwrap();
-                                first_msg = Some(format!(
-                                    "Split {orig_name} > {} ({} men) — new detachment selected",
-                                    child.name,
-                                    fmt_men(child.men_k)
-                                ));
+                                first_msg = Some(ack.message);
                             }
                         }
                         Err(e) => {
@@ -3222,22 +3235,24 @@ impl App {
             }
             UnitAction::CombineArmies(ref ids) => {
                 let at = ids.first().and_then(|&id| self.campaign.army(id)).map(|a| (a.lat, a.lon));
-                let r = self.campaign.combine_armies(&self.world, ids).map(|out| {
-                    self.selection = Selection::from_units(out.survivors.iter().copied().map(PursuitTarget::Army));
-                    match (out.merged_count, out.rallying_count) {
-                        (m, 0) => format!("Combined into {} ({} men, {m} merged)", out.lead_name, fmt_men(out.lead_men_k)),
-                        (0, r) => format!("{r} {} marching to merge into {}", if r == 1 { "army" } else { "armies" }, out.lead_name),
-                        (m, r) => format!("{m} merged into {}; {r} marching to join", out.lead_name),
-                    }
-                });
+                let r = self
+                    .dispatch_command(CommandAction::CombineArmies { army_ids: ids.clone() })
+                    .map(|ack| {
+                        if let AckPayload::ArmiesCombined { survivors, .. } = ack.payload {
+                            self.selection = Selection::from_units(survivors.into_iter().map(PursuitTarget::Army));
+                        }
+                        ack.message
+                    });
                 ("combine_armies", at, r)
             }
             UnitAction::HaltUnits(ref units) => {
                 let at = units.first().and_then(|&u| self.campaign.target_info(u)).map(|i| (i.1, i.2));
                 let mut halted = 0usize;
                 for &u in units {
-                    if self.campaign.target_info(u).is_some_and(|i| i.0 == me) && self.campaign.halt_unit(u) {
-                        halted += 1;
+                    if let Ok(ack) = self.dispatch_command(CommandAction::HaltUnit { unit: u }) {
+                        if matches!(ack.payload, AckPayload::Changed(true)) {
+                            halted += 1;
+                        }
                     }
                 }
                 let r = if halted > 0 {
@@ -3252,11 +3267,9 @@ impl App {
                 let mut changed = 0usize;
                 let mut eligible = 0usize;
                 for &u in units {
-                    if matches!(u, PursuitTarget::Army(_) | PursuitTarget::Fleet(_))
-                        && self.campaign.target_info(u).is_some_and(|i| i.0 == me)
-                    {
+                    if let Ok(ack) = self.dispatch_command(CommandAction::SetUnitPosture { unit: u, posture }) {
                         eligible += 1;
-                        if self.campaign.set_unit_posture(u, posture) {
+                        if matches!(ack.payload, AckPayload::Changed(true)) {
                             changed += 1;
                         }
                     }
@@ -4318,7 +4331,7 @@ impl App {
             self.save_now();
         }
         if do_resign {
-            self.campaign.resign();
+            let _ = self.dispatch_command(CommandAction::Resign);
             self.paused = true;
             self.hud.summary.open = true;
             self.hud.summary.auto_opened_for_game_over = true;
@@ -7759,7 +7772,9 @@ impl App {
         if let Some(cmd) = city_cmd {
             match cmd {
                 CityCmd::Build(cid, b) => {
-                    let r = self.campaign.build_city_upgrade(me, cid, b);
+                    let r = self
+                        .dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id: cid, building: b })
+                        .map(|ack| ack.message);
                     self.log_action("build_city_upgrade", None, &r);
                     match r {
                         Ok(m) => self.set_toast(m, true),
@@ -7770,7 +7785,10 @@ impl App {
                     let mut ok = 0usize;
                     let mut spent = 0.0f32;
                     for cid in cids {
-                        if self.campaign.build_city_upgrade(me, cid, b).is_ok() {
+                        if self
+                            .dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id: cid, building: b })
+                            .is_ok()
+                        {
                             ok += 1;
                             spent += b.cost();
                         }
@@ -7784,7 +7802,9 @@ impl App {
                     }
                 }
                 CityCmd::CancelActive(cid) => {
-                    let r = self.campaign.cancel_city_upgrade(me, cid);
+                    let r = self
+                        .dispatch_command_as(me, CommandAction::CancelCityUpgrade { city_id: cid })
+                        .map(|ack| ack.message);
                     self.log_action("cancel_city_upgrade", None, &r);
                     match r {
                         Ok(m) => self.set_toast(m, true),
@@ -7792,7 +7812,15 @@ impl App {
                     }
                 }
                 CityCmd::CancelQueued(cid, qidx) => {
-                    let r = self.campaign.cancel_queued_city_upgrade(me, cid, qidx);
+                    let r = self
+                        .dispatch_command_as(
+                            me,
+                            CommandAction::CancelQueuedCityUpgrade {
+                                city_id: cid,
+                                queue_idx: qidx,
+                            },
+                        )
+                        .map(|ack| ack.message);
                     self.log_action("cancel_queued_city_upgrade", None, &r);
                     match r {
                         Ok(m) => self.set_toast(m, true),
@@ -7802,19 +7830,17 @@ impl App {
             }
         }
         if let Some(cmd) = dip_cmd {
-            let r = match cmd {
-                DipCmd::DeclareWar(t) => self.campaign.declare_war(me, t),
-                DipCmd::ProposeAlliance(t) => self.campaign.propose_alliance(me, t),
-                DipCmd::OfferPeace(t) => self.campaign.offer_peace(me, t),
-                DipCmd::BreakAlliance(t) => self.campaign.break_alliance(me, t),
-                DipCmd::SendSubsidy(t) => self.campaign.send_subsidy(me, t),
-                DipCmd::AcceptProp(id) => self.campaign.accept_proposal(id),
-                DipCmd::DeclineProp(id) => self.campaign.decline_proposal(id),
-                DipCmd::ClearTarget => {
-                    self.campaign.clear_war_target(me);
-                    Ok("Allied War Target cleared".to_string())
-                }
+            let action = match cmd {
+                DipCmd::DeclareWar(target) => CommandAction::DeclareWar { target },
+                DipCmd::ProposeAlliance(target) => CommandAction::ProposeAlliance { target },
+                DipCmd::OfferPeace(target) => CommandAction::OfferPeace { target },
+                DipCmd::BreakAlliance(target) => CommandAction::BreakAlliance { target },
+                DipCmd::SendSubsidy(target) => CommandAction::SendSubsidy { target },
+                DipCmd::AcceptProp(proposal_id) => CommandAction::AcceptProposal { proposal_id },
+                DipCmd::DeclineProp(proposal_id) => CommandAction::DeclineProposal { proposal_id },
+                DipCmd::ClearTarget => CommandAction::ClearWarTarget,
             };
+            let r = self.dispatch_command_as(me, action).map(|ack| ack.message);
             self.log_action("diplomacy", None, &r);
             match r {
                 Ok(m) => {
@@ -8100,12 +8126,16 @@ impl App {
             self.hud.observer_tech_pid = Some(pid);
         }
         if !obs {
-            if let Some(f) = pick_funding {
-                self.campaign.set_research_funding(view_pid, f);
-                self.set_toast(format!("Research patronage set to {} (+{:.1} RP/d)", f.label(), f.bonus_rp_per_day()), true);
+            if let Some(funding) = pick_funding {
+                match self.dispatch_command_as(view_pid, CommandAction::SetResearchFunding { funding }) {
+                    Ok(ack) => self.set_toast(ack.message, true),
+                    Err(e) => self.set_toast(e, false),
+                }
             }
-            if let Some(t) = pick_tech {
-                let r = self.campaign.set_active_tech(view_pid, t);
+            if let Some(tech) = pick_tech {
+                let r = self
+                    .dispatch_command_as(view_pid, CommandAction::SetActiveTech { tech })
+                    .map(|ack| ack.message);
                 self.log_action("research_tech", None, &r);
                 match r {
                     Ok(m) => self.set_toast(m, true),
@@ -9182,19 +9212,32 @@ impl App {
             self.ribbons_dirty = true;
         }
         if let Some((la, lo, lbl)) = mark_target {
-            self.campaign.set_war_target(me, la, lo, lbl.clone());
-            self.set_toast(format!("Allied War Target set: {lbl}"), true);
+            match self.dispatch_command_as(
+                me,
+                CommandAction::SetWarTarget {
+                    lat: la,
+                    lon: lo,
+                    label: lbl,
+                },
+            ) {
+                Ok(ack) => self.set_toast(ack.message, true),
+                Err(e) => self.set_toast(e, false),
+            }
         }
         if clear_target {
-            self.campaign.clear_war_target(me);
-            self.set_toast("Allied War Target cleared", true);
+            match self.dispatch_command_as(me, CommandAction::ClearWarTarget) {
+                Ok(ack) => self.set_toast(ack.message, true),
+                Err(e) => self.set_toast(e, false),
+            }
         }
         if open_diplomacy {
             self.hud.ledger_open = true;
             self.hud.ledger_tab = LedgerTab::Diplomacy;
         }
         if let Some(target) = declare_war_on {
-            let r = self.campaign.declare_war(me, target);
+            let r = self
+                .dispatch_command_as(me, CommandAction::DeclareWar { target })
+                .map(|ack| ack.message);
             self.log_action("diplomacy", None, &r);
             match r {
                 Ok(m) => {
@@ -9205,7 +9248,9 @@ impl App {
             }
         }
         if let Some((cid, b)) = build_city_b {
-            let r = self.campaign.build_city_upgrade(me, cid, b);
+            let r = self
+                .dispatch_command_as(me, CommandAction::BuildCityUpgrade { city_id: cid, building: b })
+                .map(|ack| ack.message);
             self.log_action("build_city_upgrade", None, &r);
             match r {
                 Ok(m) => {
@@ -9216,7 +9261,9 @@ impl App {
             }
         }
         if let Some(cid) = cancel_city_b {
-            let r = self.campaign.cancel_city_upgrade(me, cid);
+            let r = self
+                .dispatch_command_as(me, CommandAction::CancelCityUpgrade { city_id: cid })
+                .map(|ack| ack.message);
             self.log_action("cancel_city_upgrade", None, &r);
             match r {
                 Ok(m) => self.set_toast(m, true),
@@ -9224,7 +9271,15 @@ impl App {
             }
         }
         if let Some((cid, qidx)) = cancel_queued_city_b {
-            let r = self.campaign.cancel_queued_city_upgrade(me, cid, qidx);
+            let r = self
+                .dispatch_command_as(
+                    me,
+                    CommandAction::CancelQueuedCityUpgrade {
+                        city_id: cid,
+                        queue_idx: qidx,
+                    },
+                )
+                .map(|ack| ack.message);
             self.log_action("cancel_queued_city_upgrade", None, &r);
             match r {
                 Ok(m) => self.set_toast(m, true),
@@ -9232,7 +9287,15 @@ impl App {
             }
         }
         if let Some((aid, pause)) = muster_pause {
-            let r = self.campaign.set_army_muster_paused(me, aid, pause);
+            let r = self
+                .dispatch_command_as(
+                    me,
+                    CommandAction::SetArmyMusterPaused {
+                        army_id: aid,
+                        paused: pause,
+                    },
+                )
+                .map(|ack| ack.message);
             self.log_action("army_muster_pause", None, &r);
             match r {
                 Ok(m) => self.set_toast(m, true),
@@ -9240,7 +9303,9 @@ impl App {
             }
         }
         if let Some(aid) = muster_deploy {
-            let r = self.campaign.deploy_mustering_army(me, aid);
+            let r = self
+                .dispatch_command_as(me, CommandAction::DeployMusteringArmy { army_id: aid })
+                .map(|ack| ack.message);
             self.log_action("deploy_mustering_army", None, &r);
             match r {
                 Ok(m) => {
@@ -9251,7 +9316,9 @@ impl App {
             }
         }
         if let Some(aid) = muster_cancel {
-            let r = self.campaign.cancel_army_muster(me, aid, &self.snapshot);
+            let r = self
+                .dispatch_command_as(me, CommandAction::CancelArmyMuster { army_id: aid })
+                .map(|ack| ack.message);
             self.log_action("cancel_army_muster", None, &r);
             match r {
                 Ok(m) => {
@@ -9266,7 +9333,9 @@ impl App {
             }
         }
         if let Some((from, to, tier)) = build_road_link {
-            let r = self.campaign.build_road(&self.world, me, from, to, tier);
+            let r = self
+                .dispatch_command_as(me, CommandAction::BuildRoad { from, to, tier })
+                .map(|ack| ack.message);
             self.log_action("build_road", None, &r);
             match r {
                 Ok(m) => {
@@ -9277,7 +9346,9 @@ impl App {
             }
         }
         if let Some(rid) = cancel_road_id {
-            let r = self.campaign.cancel_road_construction(&self.world, me, rid);
+            let r = self
+                .dispatch_command_as(me, CommandAction::CancelRoadConstruction { road_id: rid })
+                .map(|ack| ack.message);
             self.log_action("cancel_road_construction", None, &r);
             match r {
                 Ok(m) => {

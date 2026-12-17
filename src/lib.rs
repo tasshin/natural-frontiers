@@ -14,6 +14,7 @@
 
 pub mod alerts;
 pub mod campaign;
+pub mod command;
 pub mod continuum;
 pub mod continuum_globe;
 pub mod gpu_sim;

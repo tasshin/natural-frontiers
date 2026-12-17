@@ -77,7 +77,7 @@ Measured on `saves/20261211_160404_global_64_d0828.field`, a full `240×120` spa
 
 Every phase preserves single-player parity—local play runs the exact same `PlayerCommand` execution path in-process.
 
-### Phase 1 — Typed `PlayerCommand` Bus & Fixed-Step Core
+### Phase 1 — Typed `PlayerCommand` Bus & Fixed-Step Core *(Done)*
 *Scope:* `src/command.rs` (new), `src/campaign.rs`, `src/main.rs`
 
 1. Define serializable `PlayerCommand { actor: usize, seq: u32, action: CommandAction }` covering every player mutation currently called directly in `src/main.rs`:

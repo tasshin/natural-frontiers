@@ -457,6 +457,392 @@ impl Campaign {
     }
 }
 
+/// Standalone client-side alert tracker that derives alerts and threats for any
+/// chosen `viewer_pid` strictly from observable campaign state (works identically
+/// for local single-player and remote multiplayer clients).
+#[derive(Clone, Debug, Default)]
+pub struct AlertTracker {
+    pub alerts: Vec<Alert>,
+    watch: AlertWatch,
+    viewer_pid: Option<usize>,
+    known_cities: HashMap<u32, (usize, bool, String, f32, f32)>,
+    known_armies: HashMap<u32, (String, f32, f32)>,
+    known_fleets: HashMap<u32, (String, f32, f32)>,
+}
+
+impl AlertTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sequence number of the newest alert raised by this tracker (0 = none).
+    pub fn seq(&self) -> u64 {
+        self.watch.seq
+    }
+
+    /// Reset all tracked state (call on new campaign, load, or switching realm).
+    pub fn reset(&mut self) {
+        self.alerts.clear();
+        self.watch = AlertWatch::default();
+        self.viewer_pid = None;
+        self.known_cities.clear();
+        self.known_armies.clear();
+        self.known_fleets.clear();
+    }
+
+    /// Suppress a `WarDeclared` alert for a war the local player initiated.
+    pub fn note_war(&mut self, other: usize) {
+        if self.watch.wars.len() <= other {
+            self.watch.wars.resize(other + 1, false);
+        }
+        self.watch.wars[other] = true;
+    }
+
+    fn push(
+        &mut self,
+        day: f32,
+        kind: AlertKind,
+        text: String,
+        other: Option<usize>,
+        at: Option<(f32, f32)>,
+        site: Option<AlertSite>,
+    ) {
+        self.watch.seq += 1;
+        self.alerts.push(Alert {
+            seq: self.watch.seq,
+            day,
+            kind,
+            text,
+            other,
+            at,
+            site,
+        });
+        if self.alerts.len() > ALERT_CAP {
+            let drop = self.alerts.len() - ALERT_CAP;
+            self.alerts.drain(0..drop);
+        }
+    }
+
+    /// Compute live threats to `viewer_pid`'s cities using symmetric fog checks.
+    pub fn threats(campaign: &Campaign, snap: &FieldSnapshot, viewer_pid: usize) -> Vec<Threat> {
+        if !campaign.polities.get(viewer_pid).is_some_and(|p| p.alive) {
+            return Vec::new();
+        }
+        let hostiles = hostile_armies_for(campaign, snap, viewer_pid);
+        let mut out = Vec::new();
+        for s in campaign.player_sites(viewer_pid) {
+            let near: Vec<_> = hostiles
+                .iter()
+                .map(|h| (h, great_circle_km(s.lat, s.lon, h.2, h.3)))
+                .collect();
+            if let (Some(att), true) = (s.siege_by, s.siege > 0.0) {
+                let besiegers: Vec<_> = near.iter().filter(|(_, d)| *d < CAPTURE_KM).collect();
+                let active = besiegers.iter().any(|(h, _)| h.1 == att) || !campaign.fog_enabled;
+                let rate = if active && !besiegers.is_empty() {
+                    campaign.siege_rate(snap, att, viewer_pid, s.lat, s.lon)
+                } else {
+                    0.0
+                };
+                let remaining = (s.capture_days - s.siege).max(0.0);
+                out.push(Threat {
+                    site: s.site,
+                    name: s.name.clone(),
+                    lat: s.lat,
+                    lon: s.lon,
+                    is_capital: s.is_capital,
+                    enemy: att,
+                    armies: besiegers.len().max(1),
+                    men_k: besiegers.iter().map(|(h, _)| h.4).sum(),
+                    kind: ThreatKind::Siege {
+                        progress: (s.siege / s.capture_days.max(1e-3)).clamp(0.0, 1.0),
+                        eta_days: (rate > 0.0).then(|| remaining / rate),
+                    },
+                });
+                continue;
+            }
+            let mut marching: Vec<(&(u32, usize, f32, f32, f32, Option<(f32, f32)>), f32)> = Vec::new();
+            for &(h, d) in &near {
+                let speed = campaign.polity_effects(h.1).army_speed_km_per_day;
+                if d < approach_radius_km(speed) && Campaign::closing_on(h.5, (s.lat, s.lon), d) {
+                    marching.push((h, d));
+                }
+            }
+            if marching.is_empty() {
+                continue;
+            }
+            marching.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let (lead, dist) = marching[0];
+            let speed = campaign.polity_effects(lead.1).army_speed_km_per_day.max(1.0);
+            out.push(Threat {
+                site: s.site,
+                name: s.name.clone(),
+                lat: s.lat,
+                lon: s.lon,
+                is_capital: s.is_capital,
+                enemy: lead.1,
+                armies: marching.len(),
+                men_k: marching.iter().map(|(h, _)| h.4).sum(),
+                kind: ThreatKind::Approach {
+                    dist_km: dist,
+                    eta_days: Some(((dist - CAPTURE_KM).max(0.0)) / speed),
+                },
+            });
+        }
+        out.sort_by(|a, b| a.kind.urgency().total_cmp(&b.kind.urgency()));
+        out
+    }
+
+    /// Edge-detect wars, sieges, approaching enemies, captures, and losses for `viewer_pid`.
+    pub fn update(&mut self, campaign: &Campaign, snap: &FieldSnapshot, viewer_pid: usize) {
+        if !campaign.polities.get(viewer_pid).is_some_and(|p| p.alive) {
+            return;
+        }
+        if self.viewer_pid != Some(viewer_pid) {
+            self.reset();
+            self.viewer_pid = Some(viewer_pid);
+        }
+        let n = campaign.polities.len();
+        let day = campaign.sim_days;
+        let day_f32 = day as f32;
+
+        if self.watch.wars.len() < n {
+            self.watch.wars.resize(n, false);
+        }
+        let first = !self.watch.initialized;
+        self.watch.initialized = true;
+
+        // --- New wars against viewer_pid.
+        for p in 0..n {
+            if p == viewer_pid {
+                continue;
+            }
+            let at_war = campaign.polities[p].alive && campaign.are_at_war(viewer_pid, p);
+            let known = self.watch.wars[p];
+            self.watch.wars[p] = at_war;
+            if at_war && !known && !first {
+                let pn = campaign.polity_name(p).to_string();
+                let cap = campaign
+                    .cities
+                    .iter()
+                    .find(|c| c.owner == p && c.is_capital)
+                    .map(|c| (c.lat, c.lon));
+                self.push(
+                    day_f32,
+                    AlertKind::WarDeclared,
+                    format!("{pn} is now at war with you!"),
+                    Some(p),
+                    cap,
+                    None,
+                );
+            }
+        }
+
+        // --- City captures / losses (state diff).
+        if !first {
+            let mut pending: Vec<(AlertKind, String, Option<usize>, Option<(f32, f32)>, Option<AlertSite>)> = Vec::new();
+            for c in &campaign.cities {
+                if let Some(&(old_owner, was_cap, _, _, _)) = self.known_cities.get(&c.id) {
+                    if old_owner != c.owner {
+                        if old_owner == viewer_pid {
+                            let an = campaign.polity_name(c.owner).to_string();
+                            let (kind, txt) = if was_cap {
+                                (AlertKind::CapitalLost, format!("{an} has taken your capital {}!", c.name))
+                            } else {
+                                (AlertKind::SiteLost, format!("{an} has captured {}!", c.name))
+                            };
+                            pending.push((kind, txt, Some(c.owner), Some((c.lat, c.lon)), Some(AlertSite::City(c.id))));
+                        } else if c.owner == viewer_pid {
+                            let on = campaign.polity_name(old_owner).to_string();
+                            pending.push((
+                                AlertKind::SiteCaptured,
+                                format!("Your armies take {} from {on}.", c.name),
+                                Some(old_owner),
+                                Some((c.lat, c.lon)),
+                                Some(AlertSite::City(c.id)),
+                            ));
+                        }
+                    }
+                }
+            }
+            // Razed / missing cities previously owned by viewer.
+            for (&cid, &(old_owner, was_cap, ref name, la, lo)) in &self.known_cities {
+                if old_owner == viewer_pid && !campaign.cities.iter().any(|c| c.id == cid) {
+                    let kind = if was_cap { AlertKind::CapitalLost } else { AlertKind::SiteLost };
+                    pending.push((kind, format!("{name} has been lost!"), None, Some((la, lo)), None));
+                }
+            }
+            for (kind, txt, other, at, site) in pending {
+                self.push(day_f32, kind, txt, other, at, site);
+            }
+        }
+        self.known_cities.clear();
+        for c in &campaign.cities {
+            self.known_cities.insert(c.id, (c.owner, c.is_capital, c.name.clone(), c.lat, c.lon));
+        }
+
+        // --- Destroyed viewer armies / fleets (excluding intentional disbands: simple presence diff).
+        if !first {
+            let mut lost: Vec<(String, f32, f32)> = Vec::new();
+            for (&aid, (name, la, lo)) in &self.known_armies {
+                if !campaign.armies.iter().any(|a| a.id == aid) && campaign.polities[viewer_pid].alive {
+                    // Skip raising a destruction alert if a friendly army sits right on top (merge/combine).
+                    let merged_near = campaign
+                        .armies
+                        .iter()
+                        .any(|a| a.owner == viewer_pid && great_circle_km(a.lat, a.lon, *la, *lo) <= 130.0);
+                    if !merged_near {
+                        lost.push((name.clone(), *la, *lo));
+                    }
+                }
+            }
+            for (&fid, (name, la, lo)) in &self.known_fleets {
+                if !campaign.fleets.iter().any(|f| f.id == fid) && campaign.polities[viewer_pid].alive {
+                    lost.push((name.clone(), *la, *lo));
+                }
+            }
+            for (name, la, lo) in lost {
+                self.push(
+                    day_f32,
+                    AlertKind::UnitDestroyed,
+                    format!("{name} has been lost!"),
+                    None,
+                    Some((la, lo)),
+                    None,
+                );
+            }
+        }
+        self.known_armies.clear();
+        for a in campaign.armies.iter().filter(|a| a.owner == viewer_pid) {
+            self.known_armies.insert(a.id, (a.name.clone(), a.lat, a.lon));
+        }
+        self.known_fleets.clear();
+        for f in campaign.fleets.iter().filter(|f| f.owner == viewer_pid) {
+            self.known_fleets.insert(f.id, (f.name.clone(), f.lat, f.lon));
+        }
+
+        // --- Sieges on viewer sites.
+        let sites = campaign.player_sites(viewer_pid);
+        let mut live: Vec<AlertSite> = Vec::new();
+        for s in &sites {
+            let Some(att) = s.siege_by.filter(|_| s.siege > 0.0) else { continue };
+            live.push(s.site);
+            let rate = campaign.siege_rate(snap, att, viewer_pid, s.lat, s.lon);
+            let eta = (s.capture_days - s.siege).max(0.0) / rate.max(1e-3);
+            let an = campaign.polity_name(att).to_string();
+            let cap = if s.is_capital { "your capital " } else { "" };
+            let prev = self.watch.sieges.get(&s.site).copied();
+            if prev.map(|p| p.0) != Some(att) {
+                self.watch.sieges.insert(s.site, (att, false));
+                self.push(
+                    day_f32,
+                    AlertKind::SiegeBegun,
+                    format!("{an} besieges {cap}{}! Falls in ~{eta:.1} days.", s.name),
+                    Some(att),
+                    Some((s.lat, s.lon)),
+                    Some(s.site),
+                );
+            }
+            let falling = s.siege / s.capture_days.max(1e-3) >= SIEGE_CRITICAL_FRAC;
+            if falling && !self.watch.sieges.get(&s.site).is_some_and(|p| p.1) {
+                self.watch.sieges.insert(s.site, (att, true));
+                self.push(
+                    day_f32,
+                    AlertKind::SiegeCritical,
+                    format!("{cap}{} is about to fall to {an} (~{eta:.1} days)!", s.name),
+                    Some(att),
+                    Some((s.lat, s.lon)),
+                    Some(s.site),
+                );
+            }
+        }
+        let ended: Vec<(AlertSite, usize)> = self
+            .watch
+            .sieges
+            .iter()
+            .filter(|(k, _)| !live.contains(k))
+            .map(|(k, v)| (*k, v.0))
+            .collect();
+        for (site, att) in ended {
+            self.watch.sieges.remove(&site);
+            if let Some(s) = sites.iter().find(|s| s.site == site) {
+                let an = campaign.polity_name(att).to_string();
+                self.push(
+                    day_f32,
+                    AlertKind::SiegeLifted,
+                    format!("The siege of {} by {an} has been lifted.", s.name),
+                    Some(att),
+                    Some((s.lat, s.lon)),
+                    Some(site),
+                );
+            }
+        }
+
+        // --- Visible hostile armies marching on viewer sites.
+        self.watch.approach.retain(|_, d| day - *d < APPROACH_REWARN_DAYS);
+        let hostiles = hostile_armies_for(campaign, snap, viewer_pid);
+        let mut per_site: Vec<(usize, Vec<(u32, usize, f32, f32)>)> = Vec::new();
+        for h in &hostiles {
+            if self.watch.approach.contains_key(&h.0) {
+                continue;
+            }
+            let speed = campaign.polity_effects(h.1).army_speed_km_per_day;
+            let radius = approach_radius_km(speed);
+            let best = sites
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !live.contains(&s.site))
+                .map(|(i, s)| (i, great_circle_km(s.lat, s.lon, h.2, h.3)))
+                .filter(|&(i, d)| d < radius && Campaign::closing_on(h.5, (sites[i].lat, sites[i].lon), d))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, d)) = best {
+                match per_site.iter_mut().find(|e| e.0 == i) {
+                    Some(e) => e.1.push((h.0, h.1, h.4, d)),
+                    None => per_site.push((i, vec![(h.0, h.1, h.4, d)])),
+                }
+            }
+        }
+        for (i, group) in per_site {
+            for g in &group {
+                self.watch.approach.insert(g.0, day);
+            }
+            let s = &sites[i];
+            let lead = group.iter().min_by(|a, b| a.3.total_cmp(&b.3)).unwrap();
+            let men: f32 = group.iter().map(|g| g.2).sum();
+            let an = campaign.polity_name(lead.1).to_string();
+            let speed = campaign.polity_effects(lead.1).army_speed_km_per_day.max(1.0);
+            let eta = (lead.3 - CAPTURE_KM).max(0.0) / speed;
+            let who = if group.len() == 1 {
+                format!("A {an} army ({men:.0}k)")
+            } else {
+                format!("{} {an} armies ({men:.0}k)", group.len())
+            };
+            let cap = if s.is_capital { "your capital " } else { "" };
+            self.push(
+                day_f32,
+                AlertKind::EnemyApproaching,
+                format!("{who} marching on {cap}{}: {:.0} km, ~{eta:.0} days out.", s.name, lead.3),
+                Some(lead.1),
+                Some((s.lat, s.lon)),
+                Some(s.site),
+            );
+        }
+    }
+}
+
+fn hostile_armies_for(
+    campaign: &Campaign,
+    snap: &FieldSnapshot,
+    viewer_pid: usize,
+) -> Vec<(u32, usize, f32, f32, f32, Option<(f32, f32)>)> {
+    campaign
+        .armies
+        .iter()
+        .filter(|a| !a.embarked && a.owner != viewer_pid && campaign.are_at_war(viewer_pid, a.owner))
+        .filter(|a| campaign.polity_sees_point(snap, viewer_pid, a.lat, a.lon))
+        .map(|a| (a.id, a.owner, a.lat, a.lon, a.men_k, a.waypoints.last().map(|w| (w.0, w.1))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

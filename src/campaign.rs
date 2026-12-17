@@ -1363,10 +1363,48 @@ pub struct FleetLaunch {
     pub cost: f32,
 }
 
+/// Stable identifier for a human participant in a single-player or multiplayer match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PlayerId(pub u32);
+
+/// Default human ID for local single-player and legacy saves.
+pub const LOCAL_PLAYER_ID: PlayerId = PlayerId(0);
+
+/// Who commands a [`Polity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Controller {
+    #[default]
+    Ai,
+    Human(PlayerId),
+}
+
+/// Default minimum separation (km) between human capitals in simultaneous placement.
+pub const PLACEMENT_MIN_SEP_KM: f32 = 450.0;
+
+/// One human player's hidden capital placement pin prior to campaign reveal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacementPin {
+    pub player_id: PlayerId,
+    pub player_name: String,
+    pub lat: f32,
+    pub lon: f32,
+    pub ready: bool,
+}
+
+/// Multi-player simultaneous blind capital placement state (Custom Start / Global 64).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlacementState {
+    pub active: bool,
+    pub min_separation_km: f32,
+    pub pins: Vec<PlacementPin>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Polity {
     pub id: usize,
     pub is_player: bool,
+    #[serde(default)]
+    pub controller: Controller,
     pub name: String,
     pub color: [f32; 3],
     pub treasury: f32,
@@ -1415,6 +1453,11 @@ pub struct Polity {
 }
 
 impl Polity {
+    /// Whether this polity is currently commanded by any human player.
+    pub fn is_human(&self) -> bool {
+        self.is_player || matches!(self.controller, Controller::Human(_))
+    }
+
     /// Scout detachments ever raised.
     pub fn scouts_raised(&self) -> u32 {
         self.scouts_raised
@@ -1728,6 +1771,9 @@ pub struct Campaign {
     pub lanes_dirty: bool,
     /// Custom Start before the player picked a capital.
     pub awaiting_capital: bool,
+    /// Multi-player simultaneous blind capital placement (Custom Start / Global 64).
+    #[serde(default)]
+    pub placement: PlacementState,
     /// Observer / Watch Bots mode: every realm is commanded by the AI.
     #[serde(default)]
     pub observer: bool,
@@ -1801,9 +1847,9 @@ pub struct Campaign {
     /// Cooldown (sim-days) until the next AI diplomatic evaluation pass.
     #[serde(default)]
     ai_dip_cd: f32,
-    /// Per-polity fog-of-war intel memory for AI realms (derived, rebuilt on play).
-    #[serde(skip)]
-    ai_intel: Vec<Vec<IntelContact>>,
+    /// Per-polity symmetric fog-of-war intel memory (shared by human and AI realms).
+    #[serde(default)]
+    pub intel_by_polity: Vec<Vec<IntelContact>>,
     /// City-to-city Stone Highways and Railways.
     #[serde(default)]
     pub roads: Vec<Road>,
@@ -2828,6 +2874,7 @@ impl Campaign {
             sim_days: 0.0,
             lanes_dirty: true,
             awaiting_capital: false,
+            placement: PlacementState::default(),
             observer: false,
             game_over: None,
             outcome: None,
@@ -2855,7 +2902,7 @@ impl Campaign {
             proposals: Vec::new(),
             war_targets: Vec::new(),
             ai_dip_cd: 25.0,
-            ai_intel: Vec::new(),
+            intel_by_polity: Vec::new(),
             roads: Vec::new(),
             roads_dirty: true,
             road_dirty_rects: None,
@@ -3289,12 +3336,304 @@ impl Campaign {
         c
     }
 
+    /// Initialize simultaneous blind capital placement for `players` in
+    /// Custom Start or Global 64.
+    pub fn begin_multiplayer_placement(
+        &mut self,
+        players: &[(PlayerId, String)],
+        min_separation_km: f32,
+    ) {
+        self.awaiting_capital = true;
+        self.observer = false;
+        let sep = if min_separation_km.is_finite() && min_separation_km > 0.0 {
+            min_separation_km
+        } else {
+            PLACEMENT_MIN_SEP_KM
+        };
+        let pins = players
+            .iter()
+            .map(|(pid, name)| PlacementPin {
+                player_id: *pid,
+                player_name: name.clone(),
+                lat: f32::NAN,
+                lon: f32::NAN,
+                ready: false,
+            })
+            .collect();
+        self.placement = PlacementState {
+            active: true,
+            min_separation_km: sep,
+            pins,
+        };
+    }
+
+    /// Submit or update a player's hidden capital pin (snapped to nearby land).
+    pub fn submit_placement_pin(
+        &mut self,
+        world: &ContinuumWorld,
+        player_id: PlayerId,
+        lat: f32,
+        lon: f32,
+    ) -> Result<(f32, f32), String> {
+        if !self.placement.active || !self.awaiting_capital {
+            return Err("Capital placement is not active".into());
+        }
+        if !lat.is_finite() || !lon.is_finite() {
+            return Err("Coordinates must be finite".into());
+        }
+        let (sla, slo) = world
+            .nearest_land_near(lat, lon, self.era, 1)
+            .ok_or("Pick a land location")?;
+        let pin = self
+            .placement
+            .pins
+            .iter_mut()
+            .find(|p| p.player_id == player_id)
+            .ok_or("Player is not registered in placement phase")?;
+        pin.lat = sla;
+        pin.lon = slo;
+        pin.ready = false;
+        Ok((sla, slo))
+    }
+
+    /// Toggle a player's ready state during simultaneous placement; returns
+    /// whether every registered player has pinned land and marked ready.
+    pub fn set_placement_ready(&mut self, player_id: PlayerId, ready: bool) -> Result<bool, String> {
+        if !self.placement.active || !self.awaiting_capital {
+            return Err("Capital placement is not active".into());
+        }
+        let pin = self
+            .placement
+            .pins
+            .iter_mut()
+            .find(|p| p.player_id == player_id)
+            .ok_or("Player is not registered in placement phase")?;
+        if ready && (!pin.lat.is_finite() || !pin.lon.is_finite()) {
+            return Err("Place a capital pin on land first".into());
+        }
+        pin.ready = ready;
+        Ok(self.all_placements_ready())
+    }
+
+    /// True when placement is active, has at least one player, and all pins are ready.
+    pub fn all_placements_ready(&self) -> bool {
+        self.placement.active
+            && !self.placement.pins.is_empty()
+            && self
+                .placement
+                .pins
+                .iter()
+                .all(|p| p.ready && p.lat.is_finite() && p.lon.is_finite())
+    }
+
+    /// Reveal all blind human pins simultaneously, resolve minimum-separation
+    /// collisions deterministically, seed every human realm, and backfill AI rivals.
+    pub fn resolve_multiplayer_placements(
+        &mut self,
+        world: &ContinuumWorld,
+    ) -> Result<Vec<(PlayerId, usize)>, String> {
+        if !self.placement.active || !self.awaiting_capital {
+            return Err("Capital placement is not active".into());
+        }
+        if self.placement.pins.is_empty() {
+            return Err("No players registered for placement".into());
+        }
+        let mut pins = self.placement.pins.clone();
+        pins.sort_by_key(|p| p.player_id);
+        if pins.iter().any(|p| !p.lat.is_finite() || !p.lon.is_finite()) {
+            return Err("Every player must place a capital pin on land first".into());
+        }
+
+        let era = self.era;
+        let min_sep = self.placement.min_separation_km.max(150.0);
+        let pal = palette();
+        let mut color_used = [false; MAX_POLITIES];
+        let mut placed_colored: Vec<(f32, f32, [f32; 3])> = Vec::new();
+        let mut assignments: Vec<(PlayerId, usize)> = Vec::with_capacity(pins.len());
+        let mut used_names: Vec<String> = Vec::new();
+
+        for (idx, pin) in pins.iter().enumerate().take(MAX_POLITIES) {
+            let (mut la, mut lo) = world
+                .nearest_land_near(pin.lat, pin.lon, era, 1)
+                .ok_or("Pick a land location")?;
+            let collides = |cand_la: f32, cand_lo: f32, existing: &[(f32, f32, [f32; 3])]| -> bool {
+                existing
+                    .iter()
+                    .any(|&(ela, elo, _)| great_circle_km(ela, elo, cand_la, cand_lo) < min_sep)
+            };
+            if collides(la, lo, &placed_colored) {
+                let mut nudged: Option<(f32, f32, f32)> = None;
+                for ring in 0..8 {
+                    let dist = min_sep + 60.0 + ring as f32 * 140.0;
+                    for step in 0..24 {
+                        let b = (step as f32) * std::f32::consts::TAU / 24.0;
+                        let (tla, tlo) = destination(la, lo, b, dist);
+                        let Some((cla, clo)) = world.nearest_land_near(tla, tlo, era, 1) else {
+                            continue;
+                        };
+                        if collides(cla, clo, &placed_colored) {
+                            continue;
+                        }
+                        let arab = world.arability_at(cla, clo);
+                        if nudged.map_or(true, |best| arab > best.2) {
+                            nudged = Some((cla, clo, arab));
+                        }
+                    }
+                    if nudged.is_some() {
+                        break;
+                    }
+                }
+                if let Some((nla, nlo, _)) = nudged {
+                    la = nla;
+                    lo = nlo;
+                }
+            }
+
+            let city_name = world
+                .nearest_unused_place(la, lo, PLACE_NAME_RADIUS_KM, |n| {
+                    self.name_in_use(n) || used_names.iter().any(|u| u == n)
+                })
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Capital {}", idx + 1));
+            used_names.push(city_name.clone());
+
+            let col_idx = idx % MAX_POLITIES;
+            color_used[col_idx] = true;
+            let col = pal[col_idx];
+            let realm_name = if pin.player_name.trim().is_empty() {
+                format!("Realm of {city_name}")
+            } else {
+                pin.player_name.trim().to_string()
+            };
+            let pid = self.add_polity_with_controller(&realm_name, col, Controller::Human(pin.player_id));
+            self.seed_city(world, pid, &city_name, (la, lo), true);
+            self.seed_army(world, pid, "Royal Guard", (la, lo));
+            self.polities[pid].treasury = START_TREASURY + 40.0;
+            placed_colored.push((la, lo, col));
+            assignments.push((pin.player_id, pid));
+        }
+
+        // Backfill AI rivals around the globe (Global 64) or region (Custom Start).
+        let target_total = if self.theater == "Global 64" {
+            MAX_POLITIES
+        } else {
+            (assignments.len() + 4).max(6).min(MAX_POLITIES)
+        };
+        let mut pool: Vec<(f32, f32, String, u8, f32)> = world
+            .places
+            .iter()
+            .filter_map(|p| {
+                let (la, lo) = world.nearest_land_near(p.lat_rad, p.lon_rad, era, 1)?;
+                let arab = world.arability_at(la, lo);
+                if arab < 0.20 || la.to_degrees() < -52.0 || la.to_degrees() > 65.0 {
+                    return None;
+                }
+                Some((la, lo, p.name.clone(), p.pop_rank, arab))
+            })
+            .collect();
+
+        let global = self.theater == "Global 64";
+        let min_spacings: &[f32] = if global { &[620.0, 480.0, 360.0, 260.0] } else { &[560.0, 400.0, 280.0] };
+        let mut chosen: Vec<(f32, f32, String)> = Vec::new();
+        for &sep in min_spacings {
+            while self.polities.len() + chosen.len() < target_total {
+                let mut best_idx: Option<usize> = None;
+                let mut best_score = f32::NEG_INFINITY;
+                for (i, &(la, lo, ref cname, pop, arab)) in pool.iter().enumerate() {
+                    if used_names.iter().any(|u| u == cname) {
+                        continue;
+                    }
+                    let min_d = placed_colored
+                        .iter()
+                        .map(|&(pla, plo, _)| great_circle_km(pla, plo, la, lo))
+                        .fold(f32::INFINITY, f32::min);
+                    if min_d < sep {
+                        continue;
+                    }
+                    if !global && min_d > 2800.0 {
+                        continue;
+                    }
+                    let score = min_d.min(1400.0) + (pop as f32) * 145.0 + arab * 260.0;
+                    if score > best_score {
+                        best_score = score;
+                        best_idx = Some(i);
+                    }
+                }
+                let Some(idx) = best_idx else { break };
+                let (la, lo, cname, _, _) = pool.swap_remove(idx);
+                used_names.push(cname.clone());
+                chosen.push((la, lo, cname));
+                placed_colored.push((la, lo, [0.0; 3]));
+            }
+            if self.polities.len() + chosen.len() >= target_total {
+                break;
+            }
+        }
+        // Trim temporary uncolored placeholders before picking high-contrast colors.
+        placed_colored.truncate(assignments.len());
+        for (cl, co, cname) in chosen {
+            let mut best_c = self.polities.len() % MAX_POLITIES;
+            let mut best_dist = -1.0f32;
+            for ci in 0..MAX_POLITIES {
+                if color_used[ci] {
+                    continue;
+                }
+                let cand = pal[ci];
+                let min_rgb = placed_colored
+                    .iter()
+                    .filter(|&&(pla, plo, _)| great_circle_km(pla, plo, cl, co) < 2800.0)
+                    .map(|&(_, _, oc)| {
+                        let dr = cand[0] - oc[0];
+                        let dg = cand[1] - oc[1];
+                        let db = cand[2] - oc[2];
+                        dr * dr + dg * dg + db * db
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                if min_rgb > best_dist {
+                    best_dist = min_rgb;
+                    best_c = ci;
+                }
+            }
+            color_used[best_c] = true;
+            let col = pal[best_c];
+            placed_colored.push((cl, co, col));
+            let pid = self.add_polity_with_controller(&format!("Realm of {cname}"), col, Controller::Ai);
+            self.seed_city(world, pid, &cname, (cl, co), true);
+            self.seed_army(world, pid, &format!("{cname} Guard"), (cl, co));
+        }
+
+        self.awaiting_capital = false;
+        self.placement.active = false;
+        self.ensure_relations(DipState::Peace);
+        self.lanes_dirty = true;
+        self.push_log(
+            None,
+            format!(
+                "{} capitals revealed: {} humans and {} AI realms enter the campaign!",
+                assignments.len(),
+                assignments.len(),
+                self.polities.len().saturating_sub(assignments.len())
+            ),
+        );
+        self.refresh_vision();
+        self.sync_peak_stats();
+        self.record_history_sample();
+        Ok(assignments)
+    }
+
     fn add_polity(&mut self, name: &str, color: [f32; 3], is_player: bool) -> usize {
+        let controller = if is_player { Controller::Human(LOCAL_PLAYER_ID) } else { Controller::Ai };
+        self.add_polity_with_controller(name, color, controller)
+    }
+
+    fn add_polity_with_controller(&mut self, name: &str, color: [f32; 3], controller: Controller) -> usize {
         let id = self.polities.len();
         let cooldown = 2.0 + 3.0 * self.rand();
+        let is_player = matches!(controller, Controller::Human(_));
         self.polities.push(Polity {
             id,
             is_player,
+            controller,
             name: name.to_string(),
             color,
             treasury: START_TREASURY,
@@ -3571,6 +3910,13 @@ impl Campaign {
             self.start_era = Some(era);
         }
         for p in &mut self.polities {
+            if p.is_player {
+                if matches!(p.controller, Controller::Ai) {
+                    p.controller = Controller::Human(LOCAL_PLAYER_ID);
+                }
+            } else {
+                p.controller = Controller::Ai;
+            }
             if p.tech.unlocked.is_empty() && era != Era::Ancient && p.tech.progress_rp == 0.0 && p.tech.active.is_none() {
                 p.tech = TechState::for_start_era(era);
             } else if p.tech.active.is_none() {
@@ -3708,7 +4054,14 @@ impl Campaign {
         // Vision is derived: sight discs now, the fluid base on the next snapshot.
         self.vision_base = vec![0.0; SNAP_CELLS];
         self.vision = vec![0.0; SNAP_CELLS];
-        self.ai_intel.clear();
+        if self.intel_by_polity.len() < self.polities.len() {
+            self.intel_by_polity.resize_with(self.polities.len(), Vec::new);
+        }
+        if let Some(me) = self.live_player() {
+            if self.intel_by_polity[me].is_empty() && !self.intel.is_empty() {
+                self.intel_by_polity[me] = self.intel.clone();
+            }
+        }
         self.refresh_vision();
         self.sync_peak_stats();
         if self.history.samples.is_empty() && !self.awaiting_capital && !self.polities.is_empty() {
@@ -3766,6 +4119,29 @@ impl Campaign {
             );
         }
         self.record_history_sample();
+    }
+
+    /// Resign a specific actor polity: in single-player/observer mode this ends
+    /// the campaign identically to [`Campaign::resign`]; in a multi-human match
+    /// it hands that realm to the AI caretaker without ending the match for
+    /// surviving human players.
+    pub fn resign_polity(&mut self, actor: usize) {
+        if self.game_over.is_some() || self.awaiting_capital {
+            return;
+        }
+        if self.observer || !self.is_multiplayer() {
+            self.resign();
+            return;
+        }
+        if let Some(p) = self.polities.get_mut(actor) {
+            if p.is_player {
+                let pname = p.name.clone();
+                p.is_player = false;
+                p.controller = Controller::Ai;
+                self.push_log(Some(actor), format!("{pname} resigns from the table; AI assumes command."));
+                self.record_history_sample();
+            }
+        }
     }
 
     /// Update per-polity peak trackers (cities, ports, land/sea mass, armies, fleets, treasury).
@@ -3839,6 +4215,7 @@ impl Campaign {
         self.observer = true;
         for p in &mut self.polities {
             p.is_player = false;
+            p.controller = Controller::Ai;
         }
         self.alerts.clear();
         self.alert_watch = AlertWatch::default();
@@ -3846,8 +4223,8 @@ impl Campaign {
         self.refresh_vision();
     }
 
-    /// Reassign which polity is controlled by the human player (clamped to valid
-    /// polities) and rebuild live vision around the newly selected realm.
+    /// Reassign which polity is controlled by the single local human player
+    /// (clamped to valid polities) and rebuild live vision around the newly selected realm.
     pub fn set_player(&mut self, player_idx: usize) {
         if self.polities.is_empty() {
             return;
@@ -3856,11 +4233,78 @@ impl Campaign {
         let chosen = if player_idx < self.polities.len() { player_idx } else { 0 };
         for (i, p) in self.polities.iter_mut().enumerate() {
             p.is_player = i == chosen;
+            p.controller = if i == chosen {
+                Controller::Human(LOCAL_PLAYER_ID)
+            } else {
+                Controller::Ai
+            };
         }
         self.alerts.clear();
         self.alert_watch = AlertWatch::default();
         self.vision_base.fill(0.0);
         self.refresh_vision();
+    }
+
+    /// Assign polity `pid` to human participant `player_id` (releasing any prior
+    /// polity owned by `player_id` back to AI control).
+    pub fn set_human_controller(&mut self, pid: usize, player_id: PlayerId) -> Result<(), String> {
+        if pid >= self.polities.len() {
+            return Err(format!("Unknown polity {pid}"));
+        }
+        self.observer = false;
+        for p in &mut self.polities {
+            if p.controller == Controller::Human(player_id) {
+                p.is_player = false;
+                p.controller = Controller::Ai;
+            }
+        }
+        let p = &mut self.polities[pid];
+        p.is_player = true;
+        p.controller = Controller::Human(player_id);
+        Ok(())
+    }
+
+    /// Hand polity `pid` back to AI control (e.g. AI Caretaker on disconnect).
+    pub fn set_ai_controller(&mut self, pid: usize) {
+        if let Some(p) = self.polities.get_mut(pid) {
+            p.is_player = false;
+            p.controller = Controller::Ai;
+        }
+    }
+
+    /// Whether polity `pid` is commanded by any human participant.
+    pub fn is_human_controlled(&self, pid: usize) -> bool {
+        self.polities.get(pid).is_some_and(Polity::is_human)
+    }
+
+    /// Polity index currently controlled by `player_id`, if any.
+    pub fn polity_of_player(&self, player_id: PlayerId) -> Option<usize> {
+        self.polities
+            .iter()
+            .position(|p| p.controller == Controller::Human(player_id))
+    }
+
+    /// All `(polity_id, player_id)` pairs currently commanded by human participants.
+    pub fn human_polities(&self) -> Vec<(usize, PlayerId)> {
+        self.polities
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p.controller {
+                Controller::Human(pid) => Some((i, pid)),
+                Controller::Ai if p.is_player => Some((i, LOCAL_PLAYER_ID)),
+                Controller::Ai => None,
+            })
+            .collect()
+    }
+
+    /// Number of human-controlled polities (alive or fallen).
+    pub fn human_count(&self) -> usize {
+        self.polities.iter().filter(|p| p.is_human()).count()
+    }
+
+    /// True when two or more polities are controlled by distinct human players.
+    pub fn is_multiplayer(&self) -> bool {
+        self.human_count() > 1
     }
 
     pub fn polity_name(&self, pid: usize) -> &str {
@@ -5713,6 +6157,43 @@ impl Campaign {
     }
 
     pub fn propose_alliance(&mut self, proposer: usize, target: usize) -> Result<String, String> {
+        if self.is_human_controlled(target) {
+            if proposer == target {
+                return Err("Cannot ally with yourself".into());
+            }
+            if !self.polities.get(proposer).is_some_and(|p| p.alive)
+                || !self.polities.get(target).is_some_and(|p| p.alive)
+            {
+                return Err("That realm has fallen".into());
+            }
+            if self.are_allied(proposer, target) {
+                return Err("Already allied".into());
+            }
+            if self.are_at_war(proposer, target) {
+                return Err("Sign Peace before proposing an Alliance".into());
+            }
+            let truce = self.truce_remaining(proposer, target);
+            if truce > 0.0 {
+                return Err(format!("Truce active ({:.0}d left)", truce.ceil()));
+            }
+            if self.proposals.iter().any(|p| {
+                p.from == proposer && p.to == target && matches!(p.kind, ProposalKind::Alliance)
+            }) {
+                return Err("Alliance proposal already pending".into());
+            }
+            let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
+            let id = self.next_id();
+            self.proposals.push(DipProposal {
+                id,
+                from: proposer,
+                to: target,
+                kind: ProposalKind::Alliance,
+                created_day: self.sim_days,
+                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                reason: format!("{pn} proposes a bilateral Alliance (shared vision, supply & trade)"),
+            });
+            return Ok(format!("Alliance proposal sent to {tn}"));
+        }
         let (ok, why) = self.will_accept_alliance(proposer, target);
         if !ok {
             return Err(why);
@@ -5742,6 +6223,68 @@ impl Campaign {
             }
         }
         Ok(format!("Alliance signed with {tn}"))
+    }
+
+    /// Propose a joint coalition (alliance + shared war against `hegemon`).
+    /// Targets controlled by another human receive a timed dispatch; AI targets
+    /// accept immediately when willing.
+    pub fn propose_coalition(&mut self, proposer: usize, target: usize, hegemon: usize) -> Result<String, String> {
+        if proposer == target || hegemon == proposer || hegemon == target {
+            return Err("Invalid coalition participants".into());
+        }
+        if !self.polities.get(proposer).is_some_and(|p| p.alive)
+            || !self.polities.get(target).is_some_and(|p| p.alive)
+            || !self.polities.get(hegemon).is_some_and(|p| p.alive)
+        {
+            return Err("That realm has fallen".into());
+        }
+        if self.are_at_war(proposer, target) {
+            return Err("Sign Peace before proposing a Coalition".into());
+        }
+        if self.are_allied(target, hegemon) {
+            return Err(format!("{} is allied to {}", self.polity_name(target), self.polity_name(hegemon)));
+        }
+        if self.is_human_controlled(target) {
+            if self.proposals.iter().any(|p| {
+                p.from == proposer && p.to == target && p.kind == ProposalKind::Coalition(hegemon)
+            }) {
+                return Err("Coalition invite already pending".into());
+            }
+            let (pn, tn, hn) = (
+                self.polity_name(proposer).to_string(),
+                self.polity_name(target).to_string(),
+                self.polity_name(hegemon).to_string(),
+            );
+            let id = self.next_id();
+            self.proposals.push(DipProposal {
+                id,
+                from: proposer,
+                to: target,
+                kind: ProposalKind::Coalition(hegemon),
+                created_day: self.sim_days,
+                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                reason: format!("{pn} invites you into a Grand Coalition against {hn}"),
+            });
+            return Ok(format!("Coalition invite vs {hn} sent to {tn}"));
+        }
+        let op = self.opinion(proposer, target);
+        if op < -15.0 {
+            return Err(format!("{} refuses coalition (opinion {op:+.0})", self.polity_name(target)));
+        }
+        self.set_relation_state(proposer, target, DipState::Alliance, 0.0);
+        if !self.are_at_war(proposer, hegemon) {
+            self.set_relation_state(proposer, hegemon, DipState::War, 0.0);
+        }
+        if !self.are_at_war(target, hegemon) {
+            self.set_relation_state(target, hegemon, DipState::War, 0.0);
+        }
+        let (pn, tn, hn) = (
+            self.polity_name(proposer).to_string(),
+            self.polity_name(target).to_string(),
+            self.polity_name(hegemon).to_string(),
+        );
+        self.push_log(Some(proposer), format!("{pn} and {tn} form a Grand Coalition against {hn}!"));
+        Ok(format!("Coalition formed with {tn} vs {hn}"))
     }
 
     fn break_alliance_with_reason(&mut self, a: usize, b: usize, log_msg: String) -> Result<String, String> {
@@ -5798,6 +6341,31 @@ impl Campaign {
     }
 
     pub fn offer_peace(&mut self, proposer: usize, target: usize) -> Result<String, String> {
+        if self.is_human_controlled(target) {
+            if proposer == target {
+                return Err("Cannot offer peace to yourself".into());
+            }
+            if !self.are_at_war(proposer, target) {
+                return Err("Not at war".into());
+            }
+            if self.proposals.iter().any(|p| {
+                p.from == proposer && p.to == target && matches!(p.kind, ProposalKind::Peace)
+            }) {
+                return Err("Peace offer already pending".into());
+            }
+            let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
+            let id = self.next_id();
+            self.proposals.push(DipProposal {
+                id,
+                from: proposer,
+                to: target,
+                kind: ProposalKind::Peace,
+                created_day: self.sim_days,
+                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                reason: format!("{pn} offers a White Peace ({TRUCE_DAYS:.0}d truce)"),
+            });
+            return Ok(format!("Peace offer sent to {tn}"));
+        }
         let (ok, why) = self.will_accept_peace(proposer, target);
         if !ok {
             return Err(why);
@@ -5809,6 +6377,17 @@ impl Campaign {
         let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
         self.push_log(Some(proposer), format!("{pn} and {tn} sign a Peace Treaty ({TRUCE_DAYS:.0}d truce)."));
         Ok(format!("Peace signed with {tn} ({TRUCE_DAYS:.0}d truce)"))
+    }
+
+    /// Withdraw an outgoing diplomatic proposal sent by `actor`.
+    pub fn cancel_proposal(&mut self, actor: usize, id: u32) -> Result<String, String> {
+        let idx = self.proposals.iter().position(|p| p.id == id).ok_or("Dispatch expired")?;
+        if self.proposals[idx].from != actor {
+            return Err("Only the sender can withdraw that dispatch".into());
+        }
+        let prop = self.proposals.remove(idx);
+        let tnm = self.polity_name(prop.to).to_string();
+        Ok(format!("Withdrew proposal to {tnm}"))
     }
 
     pub fn accept_proposal(&mut self, id: u32) -> Result<String, String> {
@@ -6199,10 +6778,10 @@ impl Campaign {
         false
     }
 
-    /// Refresh AI polity `pid`'s intel contacts using its own live vision (no omniscience).
+    /// Refresh polity `pid`'s intel contacts using its own live vision (symmetric for humans and AI).
     fn update_ai_intel_with_cache(&mut self, snap: &FieldSnapshot, pid: usize, cache: &PolitySightCache) {
-        if self.ai_intel.len() < self.polities.len() {
-            self.ai_intel.resize_with(self.polities.len(), Vec::new);
+        if self.intel_by_polity.len() < self.polities.len() {
+            self.intel_by_polity.resize_with(self.polities.len(), Vec::new);
         }
         let now = self.sim_days;
         struct SeenUnit {
@@ -6215,7 +6794,7 @@ impl Campaign {
             size: f32,
             live: bool,
         }
-        let mut seen: Vec<SeenUnit> = Vec::with_capacity(self.armies.len() + self.fleets.len());
+        let mut seen: Vec<SeenUnit> = Vec::with_capacity(self.armies.len() + self.fleets.len() + self.scouts.len());
         let fm = cache.friendly_mask;
         let is_fr = |owner: usize| owner < MAX_POLITIES && (fm & (1u64 << owner)) != 0;
         for (idx, a) in self.armies.iter().enumerate() {
@@ -6250,14 +6829,35 @@ impl Campaign {
                 live,
             });
         }
-        let mut intel = std::mem::take(&mut self.ai_intel[pid]);
-        intel.retain(|c| seen.iter().any(|s| s.id == c.entity_id));
+        for (idx, s) in self.scouts.iter().enumerate() {
+            if is_fr(s.owner) {
+                continue;
+            }
+            let live = self.sight_cache_sees(cache, snap, s.lat, s.lon);
+            seen.push(SeenUnit {
+                id: s.id,
+                kind: ContactKind::Scout,
+                owner: s.owner,
+                idx,
+                lat: s.lat,
+                lon: s.lon,
+                size: 1.0,
+                live,
+            });
+        }
+        let mut intel = std::mem::take(&mut self.intel_by_polity[pid]);
+        for c in &mut intel {
+            if !seen.iter().any(|s| s.id == c.entity_id) {
+                c.live_visible = false;
+            }
+        }
         for s in &seen {
             match intel.iter_mut().find(|c| c.entity_id == s.id) {
                 Some(c) if s.live => {
                     c.lat = s.lat;
                     c.lon = s.lon;
                     c.size_val = s.size;
+                    c.owner = s.owner;
                     c.last_seen_day = now;
                     c.live_visible = true;
                 }
@@ -6266,7 +6866,7 @@ impl Campaign {
                     let name = match s.kind {
                         ContactKind::Army => self.armies[s.idx].name.clone(),
                         ContactKind::Fleet => self.fleets[s.idx].name.clone(),
-                        ContactKind::Scout => String::new(),
+                        ContactKind::Scout => self.scouts[s.idx].name.clone(),
                     };
                     intel.push(IntelContact {
                         entity_id: s.id,
@@ -6303,7 +6903,30 @@ impl Campaign {
             }
             kept.push(c);
         }
-        self.ai_intel[pid] = kept;
+        self.intel_by_polity[pid] = kept;
+    }
+
+    /// Recompute live + ghost intel contacts for any polity `pid`.
+    pub fn refresh_polity_intel(&mut self, snap: &FieldSnapshot, pid: usize) {
+        if pid >= self.polities.len() || !self.polities[pid].alive {
+            if let Some(slot) = self.intel_by_polity.get_mut(pid) {
+                slot.clear();
+            }
+            return;
+        }
+        let cache = self.build_sight_cache(pid);
+        self.update_ai_intel_with_cache(snap, pid, &cache);
+    }
+
+    /// All intel contacts (live and last-seen ghosts) recorded for `pid`.
+    pub fn intel_for(&self, pid: usize) -> &[IntelContact] {
+        self.intel_by_polity.get(pid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Last-seen ghost contacts for polity `pid` (fog only).
+    pub fn ghost_contacts_for(&self, pid: usize) -> impl Iterator<Item = &IntelContact> {
+        let fog = self.fog_enabled && self.polities.get(pid).is_some_and(|p| p.alive);
+        self.intel_for(pid).iter().filter(move |c| fog && !c.live_visible)
     }
 
     /// Sight radius (km) of one of the player's units on flat ground.
@@ -6523,6 +7146,72 @@ impl Campaign {
         self.vision = vis;
     }
 
+    /// Compute the full `SNAP_W x SNAP_H` live vision grid for any polity `pid`
+    /// (for per-client fog rendering and server-side fog-masked snapshots).
+    pub fn vision_grid_for(&self, snap: &FieldSnapshot, pid: usize) -> Vec<f32> {
+        if !self.fog_enabled || !self.polities.get(pid).is_some_and(|p| p.alive) || pid >= MAX_POLITIES {
+            return vec![1.0; SNAP_CELLS];
+        }
+        let shared: Vec<usize> = (0..self.polities.len().min(MAX_POLITIES))
+            .filter(|&p| self.is_friendly(pid, p))
+            .collect();
+        let mut vis = vec![0.0f32; SNAP_CELLS];
+        for (i, v) in vis.iter_mut().enumerate() {
+            let land = snap
+                .land
+                .get(i)
+                .map_or(0.0, |c| shared.iter().map(|&p| c[p]).fold(0.0f32, f32::max));
+            let sea = snap
+                .sea
+                .get(i)
+                .map_or(0.0, |c| shared.iter().map(|&p| c[p]).fold(0.0f32, f32::max));
+            *v = smoothstep(0.05, 0.14, land).max(smoothstep(0.06, 0.16, sea));
+        }
+        let discs = self.sight_discs(pid);
+        let row_deg = 180.0 / SNAP_H as f32;
+        let col_deg = 360.0 / SNAP_W as f32;
+        for (lat, lon, base_r, hg, ridge_mult) in discs {
+            let r = if hg { self.effective_vision_km(lat, lon, base_r) } else { base_r };
+            let inner = 0.78 * r;
+            let disc_u = latlon_to_unit(lat, lon);
+            let cos_r = (r / crate::continuum::EARTH_RADIUS_KM).cos();
+            let dlat_deg = r / 111.2 + row_deg;
+            let lat_deg = lat.to_degrees();
+            let y0 = (((90.0 - (lat_deg + dlat_deg)) / row_deg).floor().max(0.0)) as usize;
+            let y1 = ((((90.0 - (lat_deg - dlat_deg)) / row_deg).ceil()) as usize).min(SNAP_H - 1);
+            let (u, _) = crate::continuum::latlon_to_uv(lat, lon);
+            let cx = (u * SNAP_W as f32) as i32;
+            for y in y0..=y1 {
+                let (clat, _) = snap_cell_center(y * SNAP_W);
+                let span = ((r / (111.2 * clat.cos().max(0.02))) / col_deg).ceil() as i32 + 1;
+                let full_row = 2 * span + 1 >= SNAP_W as i32;
+                let (xa, xb) = if full_row { (0, SNAP_W as i32 - 1) } else { (cx - span, cx + span) };
+                for xx in xa..=xb {
+                    let x = xx.rem_euclid(SNAP_W as i32) as usize;
+                    let i = y * SNAP_W + x;
+                    let dot = self.snap_cells[i].center.dot(disc_u);
+                    if dot < cos_r {
+                        continue;
+                    }
+                    let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                    if d >= r {
+                        continue;
+                    }
+                    let falloff = 1.0 - smoothstep(inner, r, d);
+                    if falloff <= vis[i] {
+                        continue;
+                    }
+                    let (la, lo) = snap_cell_center(i);
+                    let v = falloff * self.los_transmittance_scaled(lat, lon, la, lo, ridge_mult);
+                    if v > vis[i] {
+                        vis[i] = v;
+                    }
+                }
+            }
+        }
+        vis
+    }
+
     /// Rebuild the fluid part of the player's vision from a fresh snapshot
     /// (including allied polities' territory & sea control).
     fn rebuild_vision_base(&mut self, snap: &FieldSnapshot) {
@@ -6641,6 +7330,12 @@ impl Campaign {
             true
         });
         self.intel = intel;
+        if self.intel_by_polity.len() < self.polities.len() {
+            self.intel_by_polity.resize_with(self.polities.len(), Vec::new);
+        }
+        if me < self.intel_by_polity.len() {
+            self.intel_by_polity[me] = self.intel.clone();
+        }
     }
 
     pub fn polity_colors(&self) -> [[f32; 3]; MAX_POLITIES] {
@@ -9661,7 +10356,7 @@ impl Campaign {
             .filter(|f| self.are_at_war(pid, f.owner) && self.polity_sees_point(snap, pid, f.lat, f.lon))
             .map(|f| (f.lat, f.lon, f.strength))
             .collect();
-        if let Some(intel) = self.ai_intel.get(pid) {
+        if let Some(intel) = self.intel_by_polity.get(pid) {
             for c in intel {
                 if c.kind == ContactKind::Fleet && !c.live_visible && self.are_at_war(pid, c.owner) {
                     let age = (self.sim_days - c.last_seen_day) as f32;
@@ -11010,6 +11705,16 @@ impl Campaign {
         self.update_posture_engagements(world, snapshot);
         self.update_pursuits(world, snapshot, dt);
         self.update_intel();
+        let extra_humans: Vec<usize> = self
+            .polities
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| p.is_player && p.alive && self.live_player() != Some(i))
+            .map(|(i, _)| i)
+            .collect();
+        for pid in extra_humans {
+            self.refresh_polity_intel(snapshot, pid);
+        }
         self.sync_peak_stats();
         if self.sim_days as f32 >= self.history.next_sample_day {
             self.record_history_sample();
@@ -12051,6 +12756,7 @@ impl Campaign {
             self.cities.retain(|c| !razed_city_ids.contains(&c.id));
         }
         // Eliminations.
+        let multiplayer = self.is_multiplayer();
         let mut just_ended = false;
         for pid in 0..self.polities.len() {
             if !self.polities[pid].alive {
@@ -12071,7 +12777,7 @@ impl Campaign {
                     format!("{n} has fallen"),
                 );
                 self.push_log(Some(pid), format!("{n} has fallen."));
-                if self.polities[pid].is_player {
+                if self.polities[pid].is_player && !multiplayer {
                     self.outcome = Some(CampaignOutcome::Defeat);
                     self.game_over = Some(format!("{n} has fallen."));
                     just_ended = true;
@@ -12079,7 +12785,7 @@ impl Campaign {
             }
         }
         if self.game_over.is_none() {
-            if self.observer {
+            if self.observer || multiplayer {
                 let living: Vec<usize> = self
                     .polities
                     .iter()
@@ -12087,12 +12793,17 @@ impl Campaign {
                     .filter(|(_, p)| p.alive)
                     .map(|(i, _)| i)
                     .collect();
+                let living_humans = self.polities.iter().filter(|p| p.is_player && p.alive).count();
                 if living.len() == 1 && self.polities.len() > 1 {
                     let wid = living[0];
                     let wname = self.polities[wid].name.clone();
                     self.outcome = Some(CampaignOutcome::Victory);
                     self.game_over = Some(format!("{wname} stands alone as supreme power!"));
                     self.push_log(Some(wid), format!("{wname} conquers the theater and stands alone!"));
+                    just_ended = true;
+                } else if multiplayer && living_humans == 0 {
+                    self.outcome = Some(CampaignOutcome::Defeat);
+                    self.game_over = Some("Every human realm has fallen.".into());
                     just_ended = true;
                 }
             } else {
@@ -12412,13 +13123,10 @@ impl Campaign {
         let heg = self.hegemon_from_ctx(alive_realms, total_cities, &shares);
         let two_power_endgame = self.sim_days >= 120.0 && alive_realms <= 2;
         let war_masks = self.war_bitmasks();
-        let player = self.live_player();
 
         // Helper: whether a pending proposal from `from` to `to` already exists.
         let has_prop = |props: &[DipProposal], from: usize, to: usize| props.iter().any(|p| p.from == from && p.to == to);
-        let player_prop_count = |props: &[DipProposal]| {
-            player.map_or(0, |pl| props.iter().filter(|p| p.to == pl).count())
-        };
+        let prop_count_for = |props: &[DipProposal], to: usize| props.iter().filter(|p| p.to == to).count();
         const MAX_PLAYER_PROPOSALS: usize = 5;
 
         // Precompute each polity's city coordinates and capital for fast O(1) proximity checks.
@@ -12494,7 +13202,7 @@ impl Campaign {
                     if self.rand() < 0.45 {
                         let gold = self.alliance_subsidy_demand_gold(a, b);
                         let (anm, bnm) = (self.polity_name(a).to_string(), self.polity_name(b).to_string());
-                        if Some(b) == player {
+                        if self.polities[b].is_player {
                             let id = self.next_id();
                             self.proposals.push(DipProposal {
                                 id,
@@ -12511,7 +13219,7 @@ impl Campaign {
                                     "{anm} demands {gold}g in alliance subsidies ({reason})! Respond in Diplomacy [D] within {PROPOSAL_EXPIRY_DAYS:.0}d."
                                 ),
                             );
-                        } else if !self.polities[b].is_player {
+                        } else {
                             let b_can_pay = self.polities[b].treasury >= gold as f32 + 35.0;
                             let b_wants_pact = !self.enemies_of(b).is_empty() || self.opinion(b, a) > -35.0;
                             if b_can_pay && b_wants_pact && self.rand() < 0.60 {
@@ -12568,9 +13276,9 @@ impl Campaign {
                     if op < -15.0 {
                         continue;
                     }
-                    if Some(b) == player {
+                    if self.polities[b].is_player {
                         if !has_prop(&self.proposals, a, b)
-                            && player_prop_count(&self.proposals) < MAX_PLAYER_PROPOSALS
+                            && prop_count_for(&self.proposals, b) < MAX_PLAYER_PROPOSALS
                             && self.rand() < 0.65
                         {
                             let id = self.next_id();
@@ -12587,7 +13295,7 @@ impl Campaign {
                             let anm = self.polity_name(a).to_string();
                             self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
                         }
-                    } else if !self.polities[b].is_player && self.rand() < 0.55 {
+                    } else if self.rand() < 0.55 {
                         let _ = self.propose_alliance(a, b);
                     }
                 }
@@ -12601,34 +13309,35 @@ impl Campaign {
                     let _ = self.declare_war(a, h);
                 }
             }
-            // Also check if `a` is after `player` in indices (so player at 0 receives coalition invites!).
-            if let Some(pl) = player {
-                if pl != h {
-                    for &a in &candidates {
-                        if a == pl || self.polities[a].is_player || self.dip_state(a, pl) != DipState::Peace {
-                            continue;
-                        }
-                        if !has_prop(&self.proposals, a, pl)
-                            && player_prop_count(&self.proposals) < MAX_PLAYER_PROPOSALS
-                            && (n <= 12 || cap_km(a, pl) < 4500.0)
-                            && self.opinion_breakdown_with_ctx(a, pl, &war_masks, heg, two_power_endgame).total >= -15.0
-                            && self.rand() < 0.55
-                        {
-                            let id = self.next_id();
-                            let hnm = self.polity_name(h).to_string();
-                            self.proposals.push(DipProposal {
-                                id,
-                                from: a,
-                                to: pl,
-                                kind: ProposalKind::Coalition(h),
-                                created_day: self.sim_days,
-                                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
-                                reason: format!("Unite in a Grand Coalition to halt {hnm}'s expansion"),
-                            });
-                            let anm = self.polity_name(a).to_string();
-                            self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
-                            break;
-                        }
+            // Also check if `a` is after a human polity in indices (so lower-indexed humans receive coalition invites).
+            let living_humans: Vec<usize> = (0..n)
+                .filter(|&p| p != h && self.polities[p].is_player && self.polities[p].alive)
+                .collect();
+            for pl in living_humans {
+                for &a in &candidates {
+                    if a == pl || self.polities[a].is_player || self.dip_state(a, pl) != DipState::Peace {
+                        continue;
+                    }
+                    if !has_prop(&self.proposals, a, pl)
+                        && prop_count_for(&self.proposals, pl) < MAX_PLAYER_PROPOSALS
+                        && (n <= 12 || cap_km(a, pl) < 4500.0)
+                        && self.opinion_breakdown_with_ctx(a, pl, &war_masks, heg, two_power_endgame).total >= -15.0
+                        && self.rand() < 0.55
+                    {
+                        let id = self.next_id();
+                        let hnm = self.polity_name(h).to_string();
+                        self.proposals.push(DipProposal {
+                            id,
+                            from: a,
+                            to: pl,
+                            kind: ProposalKind::Coalition(h),
+                            created_day: self.sim_days,
+                            expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
+                            reason: format!("Unite in a Grand Coalition to halt {hnm}'s expansion"),
+                        });
+                        let anm = self.polity_name(a).to_string();
+                        self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
+                        break;
                     }
                 }
             }
@@ -12660,9 +13369,9 @@ impl Campaign {
                             continue;
                         }
                     }
-                    if Some(b) == player {
+                    if self.polities[b].is_player {
                         if !has_prop(&self.proposals, a, b)
-                            && player_prop_count(&self.proposals) < MAX_PLAYER_PROPOSALS
+                            && prop_count_for(&self.proposals, b) < MAX_PLAYER_PROPOSALS
                             && self.rand() < 0.14
                         {
                             let id = self.next_id();
@@ -12679,7 +13388,7 @@ impl Campaign {
                             self.push_log(Some(a), format!("{anm} offers an Alliance! Open Diplomacy [D] to respond."));
                             break;
                         }
-                    } else if a < b && !self.polities[b].is_player && self.rand() < 0.18 {
+                    } else if a < b && self.rand() < 0.18 {
                         let _ = self.propose_alliance(a, b);
                         break;
                     }
@@ -12764,8 +13473,11 @@ impl Campaign {
                 if war_age < 80.0 {
                     continue;
                 }
-                if Some(b) == player {
-                    if !has_prop(&self.proposals, a, b) && self.rand() < 0.30 {
+                if self.polities[b].is_player {
+                    if !has_prop(&self.proposals, a, b)
+                        && prop_count_for(&self.proposals, b) < MAX_PLAYER_PROPOSALS
+                        && self.rand() < 0.30
+                    {
                         let id = self.next_id();
                         let anm = self.polity_name(a).to_string();
                         self.proposals.push(DipProposal {
@@ -12780,7 +13492,7 @@ impl Campaign {
                         self.push_log(Some(a), format!("{anm} sends a peace envoy! Open Diplomacy [D] to respond."));
                         break;
                     }
-                } else if a < b && !self.polities[b].is_player && self.rand() < 0.25 {
+                } else if a < b && self.rand() < 0.25 {
                     let _ = self.offer_peace(a, b);
                     break;
                 }
@@ -14310,7 +15022,7 @@ impl Campaign {
                             .sum()
                     } else {
                         let recent_intel: f32 = self
-                            .ai_intel
+                            .intel_by_polity
                             .get(pid)
                             .map(|v| {
                                 v.iter()

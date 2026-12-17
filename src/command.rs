@@ -82,11 +82,13 @@ pub enum CommandAction {
     // --- Diplomacy & coalition coordination ---
     DeclareWar { target: usize },
     ProposeAlliance { target: usize },
+    ProposeCoalition { target: usize, hegemon: usize },
     OfferPeace { target: usize },
     BreakAlliance { target: usize },
     SendSubsidy { target: usize },
     AcceptProposal { proposal_id: u32 },
     DeclineProposal { proposal_id: u32 },
+    CancelProposal { proposal_id: u32 },
     SetWarTarget { lat: f32, lon: f32, label: String },
     ClearWarTarget,
 
@@ -130,11 +132,13 @@ impl CommandAction {
             CommandAction::SetResearchFunding { .. } => "research_funding",
             CommandAction::DeclareWar { .. }
             | CommandAction::ProposeAlliance { .. }
+            | CommandAction::ProposeCoalition { .. }
             | CommandAction::OfferPeace { .. }
             | CommandAction::BreakAlliance { .. }
             | CommandAction::SendSubsidy { .. }
             | CommandAction::AcceptProposal { .. }
             | CommandAction::DeclineProposal { .. }
+            | CommandAction::CancelProposal { .. }
             | CommandAction::SetWarTarget { .. }
             | CommandAction::ClearWarTarget => "diplomacy",
             CommandAction::Resign => "campaign_resigned",
@@ -327,7 +331,7 @@ impl Campaign {
                 if !self.observer {
                     self.require_live_actor(actor)?;
                 }
-                self.resign();
+                self.resign_polity(actor);
                 return ack("Campaign concluded".into(), AckPayload::None);
             }
             _ => {}
@@ -629,6 +633,13 @@ impl Campaign {
                 ack(msg, AckPayload::None)
             }
 
+            CommandAction::ProposeCoalition { target, hegemon } => {
+                self.require_live_rival(actor, target)?;
+                self.require_live_rival(actor, hegemon)?;
+                let msg = self.propose_coalition(actor, target, hegemon)?;
+                ack(msg, AckPayload::None)
+            }
+
             CommandAction::OfferPeace { target } => {
                 self.require_live_rival(actor, target)?;
                 let msg = self.offer_peace(actor, target)?;
@@ -662,6 +673,11 @@ impl Campaign {
                     return Err("That diplomatic dispatch is not addressed to your realm".into());
                 }
                 let msg = self.decline_proposal(proposal_id)?;
+                ack(msg, AckPayload::None)
+            }
+
+            CommandAction::CancelProposal { proposal_id } => {
+                let msg = self.cancel_proposal(actor, proposal_id)?;
                 ack(msg, AckPayload::None)
             }
 
@@ -735,11 +751,13 @@ mod tests {
             CommandAction::SetResearchFunding { funding: ResearchFunding::Generous },
             CommandAction::DeclareWar { target: 2 },
             CommandAction::ProposeAlliance { target: 2 },
+            CommandAction::ProposeCoalition { target: 2, hegemon: 3 },
             CommandAction::OfferPeace { target: 2 },
             CommandAction::BreakAlliance { target: 2 },
             CommandAction::SendSubsidy { target: 2 },
             CommandAction::AcceptProposal { proposal_id: 11 },
             CommandAction::DeclineProposal { proposal_id: 11 },
+            CommandAction::CancelProposal { proposal_id: 11 },
             CommandAction::SetWarTarget { lat: 0.84, lon: 0.28, label: "Vienna".into() },
             CommandAction::ClearWarTarget,
             CommandAction::Resign,
@@ -924,5 +942,151 @@ mod tests {
         assert_eq!(spiked.remainder_days(), 0.0);
         assert_eq!(spiked.consume(f32::NAN), 0);
         assert_eq!(spiked.consume(-1.0), 0);
+    }
+
+    #[test]
+    fn multi_human_diplomacy_proposals_cancel_and_independent_alerts() {
+        use crate::alerts::{AlertKind, AlertTracker};
+        use crate::campaign::{DipState, PlayerId};
+
+        let world = load_world();
+        let snap = FieldSnapshot::new();
+        let mut c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        c.set_human_controller(0, PlayerId(1)).unwrap();
+        c.set_human_controller(1, PlayerId(2)).unwrap();
+        assert!(c.is_multiplayer());
+        assert_eq!(c.human_count(), 2);
+        assert_eq!(c.polity_of_player(PlayerId(1)), Some(0));
+        assert_eq!(c.polity_of_player(PlayerId(2)), Some(1));
+
+        // Human 0 proposing alliance to Human 1 enqueues a pending DipProposal (does NOT auto-accept).
+        let ack = c
+            .apply_command(&world, &snap, PlayerCommand::new(0, 1, CommandAction::ProposeAlliance { target: 1 }))
+            .expect("alliance proposal to human 1");
+        assert!(ack.message.contains("sent"));
+        assert_eq!(c.dip_state(0, 1), DipState::Peace);
+        let prop_id = c
+            .proposals
+            .iter()
+            .find(|p| p.from == 0 && p.to == 1 && matches!(p.kind, ProposalKind::Alliance))
+            .expect("pending human-to-human alliance proposal")
+            .id;
+
+        // Sender can cancel before recipient replies; recipient cannot cancel sender's proposal.
+        assert!(c
+            .apply_command(&world, &snap, PlayerCommand::new(1, 2, CommandAction::CancelProposal { proposal_id: prop_id }))
+            .is_err());
+        c.apply_command(&world, &snap, PlayerCommand::new(0, 3, CommandAction::CancelProposal { proposal_id: prop_id }))
+            .expect("sender cancels own proposal");
+        assert!(c.proposals.iter().all(|p| p.id != prop_id));
+
+        // Re-send and have Human 1 accept -> Alliance forged.
+        c.apply_command(&world, &snap, PlayerCommand::new(0, 4, CommandAction::ProposeAlliance { target: 1 }))
+            .unwrap();
+        let prop_id = c.proposals.last().unwrap().id;
+        c.apply_command(&world, &snap, PlayerCommand::new(1, 5, CommandAction::AcceptProposal { proposal_id: prop_id }))
+            .expect("human 1 accepts alliance");
+        assert_eq!(c.dip_state(0, 1), DipState::Alliance);
+
+        // Client AlertTracker tracks Human 1 independently of Human 0 (WarDeclared alert).
+        let mut tracker_p1 = AlertTracker::new();
+        tracker_p1.update(&c, &snap, 1);
+        let before = tracker_p1.seq();
+        c.apply_command(&world, &snap, PlayerCommand::new(2, 6, CommandAction::DeclareWar { target: 1 }))
+            .unwrap();
+        tracker_p1.update(&c, &snap, 1);
+        assert!(tracker_p1.seq() > before);
+        assert!(tracker_p1.alerts.iter().any(|a| a.kind == AlertKind::WarDeclared && a.other == Some(2)));
+
+        // Human 0 and Human 1 go to war; Human 0 offers peace -> pending proposal -> Human 1 accepts.
+        c.break_alliance(0, 1).unwrap();
+        c.relations[0][1].truce_until = 0.0;
+        c.relations[1][0].truce_until = 0.0;
+        c.apply_command(&world, &snap, PlayerCommand::new(0, 7, CommandAction::DeclareWar { target: 1 }))
+            .unwrap();
+        assert_eq!(c.dip_state(0, 1), DipState::War);
+        c.apply_command(&world, &snap, PlayerCommand::new(0, 8, CommandAction::OfferPeace { target: 1 }))
+            .expect("peace offer to human 1");
+        assert_eq!(c.dip_state(0, 1), DipState::War);
+        let peace_id = c
+            .proposals
+            .iter()
+            .find(|p| p.from == 0 && p.to == 1 && matches!(p.kind, ProposalKind::Peace))
+            .unwrap()
+            .id;
+        c.apply_command(&world, &snap, PlayerCommand::new(1, 9, CommandAction::AcceptProposal { proposal_id: peace_id }))
+            .unwrap();
+        assert_eq!(c.dip_state(0, 1), DipState::Peace);
+
+        // Resigning one human in multiplayer hands that polity to AI without ending the match.
+        c.apply_command(&world, &snap, PlayerCommand::new(1, 10, CommandAction::Resign))
+            .unwrap();
+        assert!(c.game_over.is_none());
+        assert!(!c.is_human_controlled(1));
+        assert!(c.is_human_controlled(0));
+    }
+
+    #[test]
+    fn multi_human_elimination_keeps_match_alive_for_survivors() {
+        use crate::campaign::PlayerId;
+
+        let world = load_world();
+        let snap = FieldSnapshot::new();
+        let mut c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        c.set_human_controller(0, PlayerId(1)).unwrap();
+        c.set_human_controller(1, PlayerId(2)).unwrap();
+        // Strip all cities from Human 1 and tick -> Human 1 eliminated, match continues for Human 0.
+        c.cities.retain(|city| city.owner != 1);
+        c.tick(0.1, &world, &snap);
+        assert!(!c.polities[1].alive);
+        assert!(c.polities[0].alive);
+        assert!(c.game_over.is_none(), "surviving human should keep playing: {:?}", c.game_over);
+    }
+
+    #[test]
+    fn simultaneous_multiplayer_placement_resolves_collisions_and_seeds_rivals() {
+        use crate::campaign::{PlayerId, PLACEMENT_MIN_SEP_KM};
+        use crate::continuum::great_circle_km;
+
+        let world = load_world();
+        let mut c = Campaign::new(&world, Era::Napoleonic, "Custom Start");
+        c.begin_multiplayer_placement(
+            &[
+                (PlayerId(10), "Alice".into()),
+                (PlayerId(20), "Bob".into()),
+                (PlayerId(30), "Cara".into()),
+            ],
+            PLACEMENT_MIN_SEP_KM,
+        );
+        assert!(c.awaiting_capital);
+        assert!(!c.all_placements_ready());
+
+        // Alice and Bob both pick Paris (collision); Cara picks Rome.
+        let paris = (48.86_f32.to_radians(), 2.35_f32.to_radians());
+        let rome = (41.90_f32.to_radians(), 12.50_f32.to_radians());
+        c.submit_placement_pin(&world, PlayerId(10), paris.0, paris.1).unwrap();
+        c.submit_placement_pin(&world, PlayerId(20), paris.0, paris.1).unwrap();
+        c.submit_placement_pin(&world, PlayerId(30), rome.0, rome.1).unwrap();
+
+        assert!(!c.set_placement_ready(PlayerId(10), true).unwrap());
+        assert!(!c.set_placement_ready(PlayerId(20), true).unwrap());
+        assert!(c.set_placement_ready(PlayerId(30), true).unwrap());
+
+        let assigned = c.resolve_multiplayer_placements(&world).expect("resolve placements");
+        assert!(!c.awaiting_capital);
+        assert!(!c.placement.active);
+        assert_eq!(assigned.len(), 3);
+        assert_eq!(c.human_count(), 3);
+        assert!(c.polities.len() >= 6, "should backfill AI rivals");
+
+        // Verify Alice's and Bob's capitals were separated by at least PLACEMENT_MIN_SEP_KM.
+        let cap_of = |pid: usize| c.cities.iter().find(|x| x.owner == pid && x.is_capital).unwrap();
+        let cap_a = cap_of(assigned[0].1);
+        let cap_b = cap_of(assigned[1].1);
+        let dist = great_circle_km(cap_a.lat, cap_a.lon, cap_b.lat, cap_b.lon);
+        assert!(
+            dist >= PLACEMENT_MIN_SEP_KM - 25.0,
+            "colliding human pins should be separated: got {dist:.1} km"
+        );
     }
 }

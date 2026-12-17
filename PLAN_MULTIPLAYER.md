@@ -95,7 +95,7 @@ Every phase preserves single-player parity—local play runs the exact same `Pla
 - Unit tests for ownership rejection, fog-honest pursuit rejection, and serde round-trips across all `CommandAction` variants.
 - Full `cargo test --release` and `soak_sim` parity.
 
-### Phase 2 — Multi-Human `Campaign` Refactor
+### Phase 2 — Multi-Human `Campaign` Refactor *(Done)*
 *Scope:* `src/campaign.rs`, `src/alerts.rs`, `src/main.rs`, `src/telemetry.rs`
 
 1. Replace `Polity::is_player: bool` with `Controller::{Ai, Human(PlayerId)}` (keeping `#[serde(default)]` backwards compatibility with existing single-player saves).

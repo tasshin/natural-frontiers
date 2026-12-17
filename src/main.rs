@@ -9,7 +9,7 @@ mod summary_ui;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::glow;
 use glam::Vec3;
-use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, Threat, ThreatKind};
+use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, AlertTracker, Threat, ThreatKind};
 use natural_frontiers::campaign::{
     destination, fmt_men, scenarios, warmup_substeps, Campaign, City, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
     ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
@@ -493,6 +493,8 @@ struct App {
     start_menu: StartMenuState,
     campaign: Campaign,
     snapshot: FieldSnapshot,
+    /// Client-side alert & threat tracker derived for the local player's polity.
+    alert_tracker: AlertTracker,
     /// Client-monotonic sequence counter for [`PlayerCommand`].
     cmd_seq: u32,
     /// Fixed-timestep accumulator decoupling `Campaign::tick` from render FPS.
@@ -909,6 +911,7 @@ impl App {
             start_menu,
             campaign,
             snapshot: FieldSnapshot::new(),
+            alert_tracker: AlertTracker::new(),
             cmd_seq: 0,
             sim_clock: FixedStepClock::default(),
             camera,
@@ -1246,6 +1249,7 @@ impl App {
         self.paused = true;
         self.prev_paused = true;
         self.sim_clock.reset();
+        self.alert_tracker.reset();
         self.prev_speed = self.speed;
         self.selection = Selection::parse(&state.selection);
         self.tool = Tool::Command;
@@ -1546,8 +1550,14 @@ impl App {
     /// Build a [`PlayerCommand`] for `actor` and execute it via [`Campaign::apply_command`].
     fn dispatch_command_as(&mut self, actor: usize, action: CommandAction) -> Result<CommandAck, String> {
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
-        let cmd = PlayerCommand::new(actor, self.cmd_seq, action);
-        self.campaign.apply_command(&self.world, &self.snapshot, cmd)
+        let cmd = PlayerCommand::new(actor, self.cmd_seq, action.clone());
+        let res = self.campaign.apply_command(&self.world, &self.snapshot, cmd);
+        if res.is_ok() {
+            if let CommandAction::DeclareWar { target } = action {
+                self.alert_tracker.note_war(target);
+            }
+        }
+        res
     }
 
     fn selected_owner(&self) -> Option<usize> {
@@ -1578,6 +1588,7 @@ impl App {
         self.paused = self.campaign.awaiting_capital;
         self.prev_paused = self.paused;
         self.sim_clock.reset();
+        self.alert_tracker.reset();
         self.prev_speed = self.speed;
         self.selection = Selection::None;
         self.box_select = None;
@@ -1593,6 +1604,7 @@ impl App {
         self.hud.action_cycle = 0;
         self.hud.alert_toasts.clear();
         self.hud.threats.clear();
+        self.alert_tracker.reset();
         self.needs_warmup = true;
         self.sources_dirty = true;
         self.ribbons_dirty = true;
@@ -1617,6 +1629,7 @@ impl App {
         self.hud.road_from = None;
         self.hud.alert_toasts.clear();
         self.hud.threats.clear();
+        self.alert_tracker.reset();
         self.hud.menu_section = None;
         self.hud.observer_tech_pid = None;
         self.selection = Selection::None;
@@ -1657,6 +1670,7 @@ impl App {
         self.paused = true;
         self.prev_paused = true;
         self.sim_clock.reset();
+        self.alert_tracker.reset();
         self.selection = Selection::None;
         self.box_select = None;
         self.tool = Tool::Command;
@@ -1696,6 +1710,7 @@ impl App {
         self.paused = true;
         self.prev_paused = true;
         self.sim_clock.reset();
+        self.alert_tracker.reset();
         self.selection = Selection::None;
         self.box_select = None;
         self.tool = Tool::Command;
@@ -5096,7 +5111,13 @@ impl App {
     /// Tail new campaign alerts into HUD toasts, auto-pausing on emergencies,
     /// and refresh the live threat board.
     fn ingest_alerts(&mut self, real_dt: f32) {
-        let seq = self.campaign.alert_seq();
+        if self.is_observer() || self.campaign.awaiting_capital {
+            self.hud.threats.clear();
+            return;
+        }
+        let me = self.player();
+        self.alert_tracker.update(&self.campaign, &self.snapshot, me);
+        let seq = self.alert_tracker.seq();
         if seq < self.hud.alert_cursor {
             // New / loaded campaign: the feed restarted.
             self.hud.alert_cursor = 0;
@@ -5104,7 +5125,7 @@ impl App {
         }
         if seq > self.hud.alert_cursor {
             let cursor = self.hud.alert_cursor;
-            let fresh: Vec<Alert> = self.campaign.alerts.iter().filter(|a| a.seq > cursor).cloned().collect();
+            let fresh: Vec<Alert> = self.alert_tracker.alerts.iter().filter(|a| a.seq > cursor).cloned().collect();
             self.hud.alert_cursor = seq;
             let mut pause_for: Option<Alert> = None;
             for a in fresh {
@@ -5134,7 +5155,7 @@ impl App {
             }
         }
         self.hud.alert_toasts.retain(|(a, age)| *age < alert_toast_secs(a.level()));
-        self.hud.threats = self.campaign.player_threats(&self.snapshot);
+        self.hud.threats = AlertTracker::threats(&self.campaign, &self.snapshot, me);
     }
 
     fn alert_selection(site: Option<AlertSite>) -> Option<Selection> {

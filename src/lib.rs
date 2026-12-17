@@ -19,6 +19,7 @@ pub mod continuum;
 pub mod continuum_globe;
 pub mod gpu_sim;
 pub mod music;
+pub mod net;
 pub mod pathfind;
 pub mod settings;
 pub mod summary;

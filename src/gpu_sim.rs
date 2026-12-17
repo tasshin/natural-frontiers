@@ -965,6 +965,10 @@ pub struct GpuFieldSim {
     down_u_inv_max: Option<glow::UniformLocation>,
     seed_program: glow::Program,
     seed_u_max: Option<glow::UniformLocation>,
+    nudge_program: glow::Program,
+    nudge_u_max: Option<glow::UniformLocation>,
+    nudge_u_alpha: Option<glow::UniformLocation>,
+    nudge_u_deadband: Option<glow::UniformLocation>,
     seed_tex: [glow::Texture; 4],
     vao: glow::VertexArray,
     land_src_count: usize,
@@ -1136,6 +1140,8 @@ impl GpuFieldSim {
                 .map_err(|e| format!("downsample program: {e}"))?;
             let seed_program = compile_program(gl, FULLSCREEN_VERT_SHADER, SEED_FRAG_SHADER)
                 .map_err(|e| format!("seed program: {e}"))?;
+            let nudge_program = compile_program(gl, FULLSCREEN_VERT_SHADER, NUDGE_FRAG_SHADER)
+                .map_err(|e| format!("nudge program: {e}"))?;
 
             gl.use_program(Some(sim_program));
             for (name, unit) in [
@@ -1200,6 +1206,27 @@ impl GpuFieldSim {
             }
             let seed_u_max = gl.get_uniform_location(seed_program, "u_max");
 
+            gl.use_program(Some(nudge_program));
+            for (i, name) in [
+                "u_cur_land_ids",
+                "u_cur_land_vals",
+                "u_cur_sea_ids",
+                "u_cur_sea_vals",
+                "u_s_land_ids",
+                "u_s_land_vals",
+                "u_s_sea_ids",
+                "u_s_sea_vals",
+                "u_meta",
+            ]
+            .iter()
+            .enumerate()
+            {
+                set_sampler(gl, nudge_program, name, i as i32);
+            }
+            let nudge_u_max = gl.get_uniform_location(nudge_program, "u_max");
+            let nudge_u_alpha = gl.get_uniform_location(nudge_program, "u_alpha");
+            let nudge_u_deadband = gl.get_uniform_location(nudge_program, "u_deadband");
+
             let vao = gl.create_vertex_array()?;
 
             // Pre-warm seed_program pipeline (1x1 scissor) so first save/load has zero compile hitch.
@@ -1248,6 +1275,10 @@ impl GpuFieldSim {
                 down_u_inv_max,
                 seed_program,
                 seed_u_max,
+                nudge_program,
+                nudge_u_max,
+                nudge_u_alpha,
+                nudge_u_deadband,
                 seed_tex,
                 vao,
                 land_src_count: 0,
@@ -1311,6 +1342,7 @@ impl GpuFieldSim {
             gl.delete_program(self.src_bake_program);
             gl.delete_program(self.down_program);
             gl.delete_program(self.seed_program);
+            gl.delete_program(self.nudge_program);
             gl.delete_vertex_array(self.vao);
         }
     }
@@ -1847,6 +1879,88 @@ impl GpuFieldSim {
             saved.restore(gl);
         }
         self.cur = 0;
+        self.sim_days = snap.sim_days;
+        Ok(())
+    }
+
+    /// Low-frequency client reconciliation pass: uploads `snap` (`240x120`) and
+    /// gently nudges full-res `1440x720` texels toward the upsampled host
+    /// snapshot by `alpha` wherever disagreement exceeds `deadband`, preserving
+    /// sharp river tendrils and alpine contours while bounding visual drift.
+    pub fn nudge_from_snapshot(
+        &mut self,
+        gl: &glow::Context,
+        snap: &FieldSnapshot,
+        alpha: f32,
+        deadband: f32,
+    ) -> Result<(), String> {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return Ok(());
+        }
+        let n = snap.width * snap.height;
+        if snap.width != SNAP_W || snap.height != SNAP_H || snap.land.len() != n || snap.sea.len() != n {
+            return Err(format!(
+                "nudge_from_snapshot expects {}x{} snapshot, got {}x{}",
+                SNAP_W, SNAP_H, snap.width, snap.height
+            ));
+        }
+        let planes = snap.attachment_bytes();
+        let src_idx = self.cur;
+        let dst_idx = 1 - self.cur;
+        unsafe {
+            let saved = SavedGlState::capture(gl);
+            let specs = [
+                glow::RGBA_INTEGER,
+                glow::RGBA,
+                glow::RGBA_INTEGER,
+                glow::RGBA,
+            ];
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            for (i, (plane, &format)) in planes.iter().zip(&specs).enumerate() {
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.seed_tex[i]));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    SNAP_W as i32,
+                    SNAP_H as i32,
+                    format,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(plane),
+                );
+            }
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.use_program(Some(self.nudge_program));
+            gl.bind_vertex_array(Some(self.vao));
+            if let Some(loc) = &self.nudge_u_max {
+                gl.uniform_1_f32(Some(loc), 1.0);
+            }
+            if let Some(loc) = &self.nudge_u_alpha {
+                gl.uniform_1_f32(Some(loc), alpha);
+            }
+            if let Some(loc) = &self.nudge_u_deadband {
+                gl.uniform_1_f32(Some(loc), (deadband.max(0.0) / FIELD_MAX).clamp(0.0, 1.0));
+            }
+            for i in 0..4 {
+                bind_tex(gl, i as u32, Some(self.fields[src_idx].tex[i]));
+                bind_tex(gl, (4 + i) as u32, Some(self.seed_tex[i]));
+            }
+            bind_tex(gl, 8, Some(self.meta_tex));
+            self.fields[dst_idx].bind_draw(gl);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            for unit in 0..9 {
+                bind_tex(gl, unit, None);
+            }
+            saved.restore(gl);
+        }
+        self.cur = dst_idx;
         self.sim_days = snap.sim_days;
         Ok(())
     }
@@ -2945,6 +3059,135 @@ void main() {
     float sea_ok = (wc == 0) ? 0.0 : 1.0;
     upsample(uv, land_ok, u_s_land_ids, u_s_land_vals, o_land_ids, o_land_vals);
     upsample(uv, sea_ok, u_s_sea_ids, u_s_sea_vals, o_sea_ids, o_sea_vals);
+}
+"#;
+
+/// Deadband low-frequency reconciliation pass: pulls full-res `1440x720` client
+/// fields gently toward the upsampled `240x120` host snapshot only where
+/// disagreement exceeds `u_deadband`, keeping river tendrils and mountain walls sharp.
+const NUDGE_FRAG_SHADER: &str = r#"#version 330 core
+uniform usampler2D u_cur_land_ids;
+uniform sampler2D  u_cur_land_vals;
+uniform usampler2D u_cur_sea_ids;
+uniform sampler2D  u_cur_sea_vals;
+uniform usampler2D u_s_land_ids;
+uniform sampler2D  u_s_land_vals;
+uniform usampler2D u_s_sea_ids;
+uniform sampler2D  u_s_sea_vals;
+uniform sampler2D  u_meta;
+
+uniform float u_max;
+uniform float u_alpha;
+uniform float u_deadband;
+
+layout(location = 0) out uvec4 o_land_ids;
+layout(location = 1) out vec4  o_land_vals;
+layout(location = 2) out uvec4 o_sea_ids;
+layout(location = 3) out vec4  o_sea_vals;
+
+const uint EMPTY_ID = 255u;
+const int ACC_MAX = 12;
+
+void top4_insert(inout uvec4 ids, inout vec4 vals, uint id, float v) {
+    if (v <= 1e-5 || id >= EMPTY_ID) return;
+    if (v > vals.x) {
+        ids = uvec4(id, ids.xyz);
+        vals = vec4(v, vals.xyz);
+    } else if (v > vals.y) {
+        ids = uvec4(ids.x, id, ids.yz);
+        vals = vec4(vals.x, v, vals.yz);
+    } else if (v > vals.z) {
+        ids = uvec4(ids.xy, id, ids.z);
+        vals = vec4(vals.xy, v, vals.z);
+    } else if (v > vals.w) {
+        ids.w = id;
+        vals.w = v;
+    }
+}
+
+void reconcile(
+    ivec2 c,
+    vec2 uv,
+    float mask,
+    usampler2D cur_id_tex,
+    sampler2D cur_val_tex,
+    usampler2D s_id_tex,
+    sampler2D s_val_tex,
+    out uvec4 out_ids,
+    out vec4 out_vals
+) {
+    out_ids = uvec4(EMPTY_ID);
+    out_vals = vec4(0.0);
+    if (mask <= 0.0) return;
+
+    // 1. Bilinear upsample of the 240x120 host snapshot.
+    ivec2 sz = textureSize(s_id_tex, 0);
+    vec2 f = uv * vec2(sz) - 0.5;
+    vec2 fl = floor(f);
+    vec2 t = f - fl;
+    ivec2 i0 = ivec2(fl);
+
+    uint cid[ACC_MAX];
+    float ccur[ACC_MAX];
+    float ctgt[ACC_MAX];
+    int cn = 0;
+
+    uvec4 cur_i = texelFetch(cur_id_tex, c, 0);
+    vec4 cur_v = texelFetch(cur_val_tex, c, 0);
+    for (int s = 0; s < 4; ++s) {
+        uint id = cur_i[s];
+        float v = cur_v[s];
+        if (v <= 0.0 || id >= EMPTY_ID) break;
+        cid[cn] = id;
+        ccur[cn] = v;
+        ctgt[cn] = 0.0;
+        cn += 1;
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 q = ivec2(((i0.x + o.x) % sz.x + sz.x) % sz.x, clamp(i0.y + o.y, 0, sz.y - 1));
+        float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+        vec4 vs = texelFetch(s_val_tex, q, 0);
+        if (vs.x <= 0.0 || w <= 0.0) continue;
+        uvec4 is_ = texelFetch(s_id_tex, q, 0);
+        for (int s = 0; s < 4; ++s) {
+            float v = vs[s] * u_max * mask * w;
+            uint id = is_[s];
+            if (v <= 0.0 || id >= EMPTY_ID) break;
+            int found = -1;
+            for (int j = 0; j < cn; ++j) {
+                if (cid[j] == id) { found = j; break; }
+            }
+            if (found >= 0) {
+                ctgt[found] += v;
+            } else if (cn < ACC_MAX) {
+                cid[cn] = id;
+                ccur[cn] = 0.0;
+                ctgt[cn] = v;
+                cn += 1;
+            }
+        }
+    }
+
+    for (int j = 0; j < cn; ++j) {
+        float diff = ctgt[j] - ccur[j];
+        float v = ccur[j];
+        if (abs(diff) > u_deadband) {
+            v = clamp(v + u_alpha * diff, 0.0, u_max);
+        }
+        top4_insert(out_ids, out_vals, cid[j], v);
+    }
+}
+
+void main() {
+    ivec2 c = ivec2(gl_FragCoord.xy);
+    vec2 uv = gl_FragCoord.xy / vec2(textureSize(u_meta, 0));
+    int wc = int(texelFetch(u_meta, c, 0).r * 255.0 + 0.5);
+    float land_ok = (wc == 1 || wc == 3 || wc == 4) ? 0.0 : 1.0;
+    float sea_ok = (wc == 0) ? 0.0 : 1.0;
+    reconcile(c, uv, land_ok, u_cur_land_ids, u_cur_land_vals, u_s_land_ids, u_s_land_vals, o_land_ids, o_land_vals);
+    reconcile(c, uv, sea_ok, u_cur_sea_ids, u_cur_sea_vals, u_s_sea_ids, u_s_sea_vals, o_sea_ids, o_sea_vals);
 }
 "#;
 

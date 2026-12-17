@@ -331,6 +331,21 @@ impl Smoke {
         let i = py * full.width + px;
         let same = pl == full.land[i] && ps == full.sea[i];
         self.check(same && pl[0] > 0.3, format!("read_pixel({px},{py}) == readback_full (France land {:.3})", pl[0]));
+        // Multiplayer client reconciliation: `nudge_from_snapshot` pulls a drifted client field back toward host truth.
+        g.sim.reset(gl);
+        let t = Instant::now();
+        for _ in 0..8 {
+            g.sim.nudge_from_snapshot(gl, &before, 0.30, 0.06).expect("nudge_from_snapshot");
+        }
+        unsafe { gl.finish() };
+        let nudge_ms = t.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let mut nudged = FieldSnapshot::new();
+        g.sim.readback_snapshot(gl, &mut nudged);
+        let (nmean, nmax) = compare(&before, &nudged);
+        self.check(
+            nmean < 0.12 && owned(&nudged) == 7 && nudge_ms < 20.0,
+            format!("nudge_from_snapshot converges ({nudge_ms:.2} ms/pass): mean |d| {nmean:.3}, max {nmax:.3}, capitals {}/7", owned(&nudged)),
+        );
     }
 
     fn phase_b(&mut self, gl: &glow::Context, g: &mut Gpu) {

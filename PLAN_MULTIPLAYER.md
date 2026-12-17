@@ -108,7 +108,7 @@ Every phase preserves single-player parity—local play runs the exact same `Pla
 *Verification:*
 - Multi-human headless simulation tests covering symmetric fog between 2+ humans, human-to-human alliance/peace/subsidy proposals, independent elimination without ending the match for survivors, and simultaneous capital placement.
 
-### Phase 3 — Fog-Filtered `PolityView`, Binary Wire Protocol & Client GPU Reconciliation
+### Phase 3 — Fog-Filtered `PolityView`, Binary Wire Protocol & Client GPU Reconciliation *(Done)*
 *Scope:* `src/net/protocol.rs` (new), `src/net/view.rs` (new), `src/gpu_sim.rs`, `src/main.rs`
 
 *Measured baseline (`saves/20261211_160404_global_64_d0828.json`):* compact JSON totals `3.3 MB` (`420.8 KB` zlib), of which `history` occupies `2.0 MB` and `relations` `637 KB`, while live entities stay small (`armies` 104 KB, `cities` 98 KB, `fleets` 20 KB, `scouts` 12 KB).

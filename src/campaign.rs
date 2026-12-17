@@ -1161,7 +1161,7 @@ fn default_true() -> bool {
 }
 
 /// A rival unit a pursuer locks onto.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PursuitTarget {
     Army(u32),
     Fleet(u32),
@@ -1789,7 +1789,7 @@ pub struct Campaign {
     pub history: CampaignHistory,
     /// Total log entries ever pushed (the `seq` of the newest entry).
     #[serde(default)]
-    log_seq: u64,
+    pub(crate) log_seq: u64,
     /// Rolling feed of player-facing danger alerts (see [`crate::alerts`]).
     #[serde(skip)]
     pub alerts: Vec<Alert>,
@@ -1817,7 +1817,7 @@ pub struct Campaign {
     /// of its levy-eligible men at home. Drained by musters, refilled by
     /// disbands and slow regrowth. Saved sparsely (depleted cells only).
     #[serde(default, with = "manpower_serde")]
-    manpower_health: Vec<f32>,
+    pub(crate) manpower_health: Vec<f32>,
     /// Reconnaissance detachments of every realm.
     #[serde(default)]
     pub scouts: Vec<Scout>,

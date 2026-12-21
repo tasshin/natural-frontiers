@@ -113,6 +113,17 @@ Moved out of the proof-of-concept sidebar into a full-bleed brass-and-obsidian g
   - **Regional AI Overhaul (`96ca48e`):** 2.5–4d multi-order theater turns up to 6 routes/turn, live tactical retreat & siege diversion, multi-corps defense & pursuit interception, wartime war-chest mobilization & 28-city/10-port expansion, frontier staging & remnant rally-merging, hegemon coalition targeting, and multi-fleet naval wolfpacks + convoy pursuit.
   - **Exact City/Port order snapping (`b99a9eb`):** `find_army_route` preserves exact `(lat, lon)` on passable land instead of quantizing to 0.25° pixel centers; right-clicking within `24 px` on screen (or `45 km` City / `55 km` Port in `order_army`) snaps armies/scouts dead-center onto the site and fleets onto port harbour water, with a brass hover snap ring and destination toast.
 
+### Phase 7 — Stakes: Supremacy, Peace Terms, Unrest & Decisive Battles *(Done)*
+Implemented in `src/stakes.rs` (rules and constants) and `src/tech.rs`:
+- **Supremacy victory:** 45% of world power (30% above 12 realms, 60% in a duel) and 1.25x the runner-up opens a claim after day 365; holding it for 240 days wins. The claimant becomes the hegemon AI coalitions target, and the countdown reverses while it is below the bar.
+- **Peace terms:** `PeaceTerms` (cities and gold both ways) weighed against a −100..+100 war score. AI realms offer and accept them; humans get a treaty window and proposals.
+- **Occupation unrest:** captured cities pay less, cannot build or recruit, need garrisons, and revolt to their old realm after 30 neglected days. AI realms tie down at most 25% of their men, so fast conquerors do lose cities.
+- **Decisive battles:** morale, flanking, 8-day routs and surrenders.
+- **Late-game economy:** governing costs with diminishing returns, prices that scale with income, and graft on hoards. Peak treasury in 5,000-day soaks: ~3,200g (Eurasia was ~456,000g before).
+- **Tech tree:** 6 branches x 6 steps; the full tree takes a rich peaceful realm ~2,300–2,700 days.
+- **City slots:** 1–4 buildings by city size, plus capital and tech bonuses, with demolition.
+- *Open:* Eurasia still sees no AI-vs-AI wars in 5,000-day soaks. Reasons for war (claims, rivalries) would be the natural next step.
+
 ---
 
 ## Wish List

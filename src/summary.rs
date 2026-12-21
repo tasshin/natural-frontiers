@@ -179,6 +179,10 @@ pub enum MilestoneKind {
     WarDeclared,
     AllianceFormed,
     CoalitionFormed,
+    /// An occupied city threw out its rulers.
+    Revolt,
+    /// A realm claimed or achieved supremacy.
+    Supremacy,
 }
 
 impl MilestoneKind {
@@ -190,6 +194,8 @@ impl MilestoneKind {
             MilestoneKind::WarDeclared => "War",
             MilestoneKind::AllianceFormed => "Alliance",
             MilestoneKind::CoalitionFormed => "Coalition",
+            MilestoneKind::Revolt => "Revolt",
+            MilestoneKind::Supremacy => "Supremacy",
         }
     }
 }
@@ -329,7 +335,7 @@ pub fn compute_polity_score(c: &Campaign, pid: usize) -> PolityScore {
     let unlocked = p.tech.unlocked.len() as u32;
     let era_idx = p.tech.derived_era().index() as u32;
     let full_tree_bonus = if unlocked as usize >= TechId::ALL.len() { 450 } else { 0 };
-    let technology = unlocked * 170 + era_idx * 250 + full_tree_bonus;
+    let technology = unlocked * 75 + era_idx * 250 + full_tree_bonus;
 
     PolityScore {
         military,

@@ -22,7 +22,7 @@ use natural_frontiers::continuum::{
     latlon_to_uv, uv_to_latlon, ContinuumWorld, Era, MAX_POLITIES, WATER_COASTAL,
 };
 use natural_frontiers::gpu_sim::{FieldSnapshot, FIELD_MAX, SNAP_H, SNAP_W};
-use natural_frontiers::tech::{CityBuilding, RoadTier};
+use natural_frontiers::tech::{CityBuilding, RoadTier, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -340,6 +340,52 @@ struct Track {
     /// Days alive with an empty treasury and a negative net income.
     broke_days: f64,
     min_treasury: f32,
+    full_tree_day: Option<f64>,
+}
+
+/// Tallies of wars, routs, revolts, treaties and supremacy bids, read from the log.
+#[derive(Default)]
+struct Stakes {
+    war_days: Vec<f64>,
+    routs: u32,
+    surrenders: u32,
+    revolts: u32,
+    riots: u32,
+    white_peaces: u32,
+    treaties: u32,
+    cessions: u32,
+    supremacy: Vec<String>,
+}
+
+impl Stakes {
+    fn note(&mut self, text: &str, day: f64) {
+        let has = |s: &str| text.contains(s);
+        if has(" declares war on ") {
+            self.war_days.push(day);
+        } else if has(" routs ") {
+            self.routs += 1;
+        } else if has(" surrenders to ") {
+            self.surrenders += 1;
+        } else if has(" revolts against ") || has(" throws out ") {
+            self.revolts += 1;
+        } else if has("Riots shake ") {
+            self.riots += 1;
+        } else if has(" sign peace. White peace") {
+            self.white_peaces += 1;
+        } else if has(" sign peace. ") {
+            self.treaties += 1;
+            // Gold-only terms name no city: every item handed over ends in "g".
+            let terms = text.split(" sign peace. ").nth(1).unwrap_or("");
+            let gives_city = terms.split(" (").next().unwrap_or("").split("; ").any(|side| {
+                side.split(" gives ").nth(1).is_some_and(|l| {
+                    l.trim_end_matches('.').split(", ").any(|x| !x.trim_end_matches('g').bytes().all(|b| b.is_ascii_digit()))
+                })
+            });
+            self.cessions += u32::from(gives_city);
+        } else if has("upremacy") {
+            self.supremacy.push(format!("d{day:.0} {text}"));
+        }
+    }
 }
 
 fn main() {
@@ -391,6 +437,7 @@ fn main() {
     let mut captures_total = 0u32;
     let mut captures_second_half = 0u32;
     let mut log_seq = c.log_seq();
+    let mut stakes = Stakes::default();
     let sim_t0 = Instant::now();
     let mut snap_ms = 0.0f32;
     let mut snapshots = 0u32;
@@ -408,6 +455,7 @@ fn main() {
         c.on_snapshot(&snap);
 
         for e in c.log_since(log_seq) {
+            stakes.note(e.text.as_str(), c.sim_days);
             if e.text.contains(" captures ") || e.text.contains(" seizes the port") {
                 captures_total += 1;
                 if c.sim_days >= 0.5 * args.days as f64 {
@@ -423,6 +471,9 @@ fn main() {
                 t.eliminated_day = Some(c.sim_days);
             }
             t.peak_treasury = t.peak_treasury.max(p.treasury);
+            if t.full_tree_day.is_none() && p.tech.unlocked.len() >= TechId::ALL.len() {
+                t.full_tree_day = Some(c.sim_days);
+            }
             t.min_treasury = t.min_treasury.min(p.treasury);
             if p.alive && p.treasury <= 0.0 && p.net_income < 0.0 {
                 t.broke_days += dt as f64;
@@ -488,6 +539,22 @@ fn main() {
         c.polities.iter().map(|p| p.units_disbanded()).sum::<u32>(),
         c.polities.iter().map(|p| p.armies_merged()).sum::<u32>()
     );
+    let last_war = stakes.war_days.last().map_or("-".into(), |d| format!("d{d:.0}"));
+    println!(
+        "stakes: {} wars declared (first {}, last {last_war})  {} routs  {} surrenders  {} revolts  {} riots  |  peace: {} white, {} with terms ({} cede cities)",
+        stakes.war_days.len(),
+        stakes.war_days.first().map_or("-".into(), |d| format!("d{d:.0}")),
+        stakes.routs,
+        stakes.surrenders,
+        stakes.revolts,
+        stakes.riots,
+        stakes.white_peaces,
+        stakes.treaties,
+        stakes.cessions
+    );
+    for l in &stakes.supremacy {
+        println!("  {l}");
+    }
     println!();
     let pct = |f: f32| (f * 100.0).round() as i32;
     println!(
@@ -581,8 +648,8 @@ fn main() {
     }
     println!();
     println!(
-        "{:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}   (final economy, gold/day)",
-        "polity", "harvest", "sea_tr", "ovl_tr", "mkt_tx", "upkeep", "net"
+        "{:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}   (final economy, gold/day)",
+        "polity", "harvest", "sea_tr", "ovl_tr", "mkt_tx", "upkeep", "admin", "graft", "net", "peak_g"
     );
     for (pid, p) in c.polities.iter().enumerate() {
         let sea_tr = (p.trade_income - p.overland_trade_income).max(0.0);
@@ -593,20 +660,23 @@ fn main() {
             .map(|x| x.market_tax())
             .sum();
         println!(
-            "{:<16} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>+7.2}",
+            "{:<16} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>+7.2} {:>8.0}",
             p.name.chars().take(16).collect::<String>(),
             p.harvest_income,
             sea_tr,
             p.overland_trade_income,
             mkt_tx,
             p.upkeep,
-            p.net_income
+            p.admin_cost,
+            p.graft,
+            p.net_income,
+            track[pid].peak_treasury
         );
     }
     println!();
     println!(
-        "{:<16} {:<10} {:>5} {:>5} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>7}   (development & tech)",
-        "polity", "era", "techs", "rp/d", "fund", "uni", "mkt", "grn", "frt", "exg", "rd/rl"
+        "{:<16} {:<10} {:>5} {:>5} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>7} {:>9}   (development & tech)",
+        "polity", "era", "techs", "rp/d", "fund", "uni", "mkt", "grn", "frt", "exg", "rd/rl", "all_techs"
     );
     for (pid, p) in c.polities.iter().enumerate() {
         let (base_rp, uni_rp, pat_rp) = c.polity_research_rate(pid);
@@ -628,7 +698,7 @@ fn main() {
             .filter(|r| r.owner == pid && r.tier == RoadTier::Rail)
             .count();
         println!(
-            "{:<16} {:<10} {:>5} {:>5.2} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>7}",
+            "{:<16} {:<10} {:>5} {:>5.2} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>7} {:>9}",
             p.name.chars().take(16).collect::<String>(),
             format!("{:?}", p.tech.derived_era()),
             p.tech.unlocked.len(),
@@ -639,7 +709,8 @@ fn main() {
             cnt_c(CityBuilding::Granary),
             cnt_c(CityBuilding::Fortress),
             exg,
-            format!("{rds}/{rls}")
+            format!("{rds}/{rls}"),
+            track[pid].full_tree_day.map_or("-".into(), |d| format!("d{d:.0}"))
         );
     }
     println!();

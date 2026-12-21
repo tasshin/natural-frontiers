@@ -11,9 +11,11 @@ use eframe::glow;
 use glam::Vec3;
 use natural_frontiers::alerts::{Alert, AlertLevel, AlertSite, AlertTracker, Threat, ThreatKind};
 use natural_frontiers::campaign::{
-    destination, fmt_men, scenarios, warmup_substeps, Campaign, City, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk,
-    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
-    ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, CITY_COST, FLEET_COST, FLEET_CREW_K, INTEL_FADE_DAYS,
+    destination, fmt_men, scenarios,
+    stakes::{SUPREMACY_DAYS, SUPREMACY_RATIO, TREATY_MAX_CITIES},
+    warmup_substeps, Campaign, City, ContactKind, DipState, IntelContact, NationPreview, OverlandTrunk, PeaceTerms,
+    ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
+    ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
     SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
 };
@@ -509,6 +511,8 @@ struct HudState {
     threats_collapsed: bool,
     /// Selected realm to inspect in the read-only Tech window while in Observer Mode.
     observer_tech_pid: Option<usize>,
+    /// Peace terms being drafted: `(target realm, terms)`.
+    treaty_draft: Option<(usize, PeaceTerms)>,
     /// Cycling index for Observer Mode's "Jump to Action" camera button.
     action_cycle: usize,
     /// Whether the Active Fronts section in the Observer Outliner is expanded.
@@ -551,6 +555,7 @@ impl Default for HudState {
             threats: Vec::new(),
             threats_collapsed: false,
             observer_tech_pid: None,
+            treaty_draft: None,
             action_cycle: 0,
             observer_fronts_open: true,
             city_filter: CityFilter::All,
@@ -1164,6 +1169,11 @@ impl App {
                 if let Some(id) = app.campaign.place_scout(&app.world, app.player(), la, lo) {
                     app.selection = Selection::Scout(id);
                 }
+            }
+            // `NF_DEMO_STAKES=treaty|city|claim|army`: stage a war with an occupied
+            // city, a routed army and a supremacy bid, then open that panel.
+            if let Ok(what) = std::env::var("NF_DEMO_STAKES") {
+                app.demo_stakes(what.trim());
             }
             // `NF_CAMERA=lat,lon,dist` (degrees, distance from globe centre):
             // preset the view, e.g. for close-up screenshots.
@@ -1872,6 +1882,7 @@ impl App {
         self.hud.camera_target = None;
         self.hud.camera_dist_target = None;
         self.hud.observer_tech_pid = None;
+        self.hud.treaty_draft = None;
         self.hud.action_cycle = 0;
         self.hud.alert_toasts.clear();
         self.hud.threats.clear();
@@ -1903,6 +1914,7 @@ impl App {
         self.alert_tracker.reset();
         self.hud.menu_section = None;
         self.hud.observer_tech_pid = None;
+        self.hud.treaty_draft = None;
         self.selection = Selection::None;
         self.box_select = None;
         self.ribbons_dirty = true;
@@ -4124,7 +4136,23 @@ impl App {
                                 ui.label(RichText::new("TREASURY & BUDGET").small().strong().color(BRASS));
                                 ui.label(RichText::new(format!("Harvest:  +{:.2}/day", p.harvest_income)).small().color(GOOD));
                                 ui.label(RichText::new(format!("Trade:    +{:.2}/day", p.trade_income)).small().color(GOOD));
+                                let taxes = p.gross_income - p.harvest_income - p.trade_income;
+                                ui.label(RichText::new(format!("Taxes:    +{taxes:.2}/day")).small().color(GOOD));
                                 ui.label(RichText::new(format!("Upkeep:   -{:.2}/day", p.upkeep)).small().color(BAD));
+                                if p.admin_cost > 0.005 {
+                                    ui.label(
+                                        RichText::new(format!("Governing: -{:.2}/day (grows with income)", p.admin_cost))
+                                            .small()
+                                            .color(BAD),
+                                    );
+                                }
+                                if p.graft > 0.005 {
+                                    ui.label(
+                                        RichText::new(format!("Graft:    -{:.2}/day (idle gold leaks away: spend it)", p.graft))
+                                            .small()
+                                            .color(WARN),
+                                    );
+                                }
                                 ui.separator();
                                 ui.label(RichText::new(format!("Net:      {:+.2}/day", p.net_income)).small().strong().color(net_col));
                                 ui.label(
@@ -4224,7 +4252,8 @@ impl App {
                             ui.label(RichText::new("TECHNOLOGY & RESEARCH  [T]").small().strong().color(BRASS));
                             ui.label(
                                 RichText::new(format!(
-                                    "Output: +{r_tot:.1} RP/day  (Capital +{r_base:.1} • Universities +{r_uni:.1} • Patronage +{r_fund:.1})"
+                                    "Output: +{r_tot:.1} RP/day  (Capital +{r_base:.1} • Universities +{:.1} • Patronage +{r_fund:.1})",
+                                    r_uni.max(0.0) + 0.0
                                 ))
                                 .small(),
                             );
@@ -5232,9 +5261,9 @@ impl App {
                         };
                         let specs = [
                             (Tool::Command, "1", "Command", None, None, true),
-                            (Tool::FoundCity, "2", "City / Port", Some(CITY_COST), None, true),
+                            (Tool::FoundCity, "2", "City / Port", Some(self.campaign.city_price(me)), None, true),
                             (Tool::RaiseArmy, "3", "Army", Some(ARMY_MUSTER_START_GOLD), Some(armies), true),
-                            (Tool::BuildFleet, "4", "Fleet", Some(FLEET_COST), Some(fleets), true),
+                            (Tool::BuildFleet, "4", "Fleet", Some(self.campaign.fleet_price(me)), Some(fleets), true),
                             (Tool::RaiseScout, "5", "Scout", Some(SCOUT_COST), Some(scouts), true),
                             (Tool::BuildRoad, "6", road_name, None, None, road_tier.is_some()),
                         ];
@@ -5513,6 +5542,8 @@ impl App {
                                     } else {
                                         ("RAISE", WARN)
                                     }
+                                } else if a.is_routing() {
+                                    ("ROUT", BAD)
                                 } else if a.in_combat {
                                     ("FIGHT", BAD)
                                 } else if a.merge_into.is_some() {
@@ -6419,6 +6450,7 @@ impl App {
             DeclareWar(usize),
             ProposeAlliance(usize),
             OfferPeace(usize),
+            DraftTreaty(usize),
             BreakAlliance(usize),
             SendSubsidy(usize),
             AcceptProp(u32),
@@ -6908,10 +6940,21 @@ impl App {
                                                     }
                                                 }
                                                 DipState::War => {
-                                                    let (will_peace, peace_why) = c.will_accept_peace(me, i);
+                                                    let (will_peace, peace_why) = if c.is_human_controlled(i) {
+                                                        (true, "Send a white peace offer".to_string())
+                                                    } else {
+                                                        c.will_accept_peace(me, i)
+                                                    };
+                                                    if ui
+                                                        .button(RichText::new("Terms…").small().color(TEXT_HEAD))
+                                                        .on_hover_text(format!("Demand or offer cities and gold (war score {:+.0})", c.war_score(me, i)))
+                                                        .clicked()
+                                                    {
+                                                        dip_cmd = Some(DipCmd::DraftTreaty(i));
+                                                    }
                                                     let pbtn = ui.add_enabled(
                                                         will_peace,
-                                                        egui::Button::new(RichText::new("Offer Peace").small().color(if will_peace { TEXT_HEAD } else { TEXT_DIM })),
+                                                        egui::Button::new(RichText::new("White Peace").small().color(if will_peace { TEXT_HEAD } else { TEXT_DIM })),
                                                     );
                                                     if pbtn.clicked() {
                                                         dip_cmd = Some(DipCmd::OfferPeace(i));
@@ -6983,6 +7026,24 @@ impl App {
                             }
                         }
                         LedgerTab::Powers => {
+                            {
+                                let c = &self.campaign;
+                                let shares = c.polity_power_shares();
+                                let lead = shares.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1));
+                                if let Some((who, share)) = lead {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Supremacy: hold {:.0}% of world power, {SUPREMACY_RATIO:.2}x the runner-up, for {SUPREMACY_DAYS:.0} days to win.  Leader: {} ({:.0}%)",
+                                            c.supremacy_bar() * 100.0,
+                                            c.polity_name(who),
+                                            share * 100.0
+                                        ))
+                                        .small()
+                                        .color(BRASS),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                            }
                             let c = &self.campaign;
                             let mut order: Vec<usize> = (0..c.polities.len()).collect();
                             order.sort_by(|&a, &b| c.polities[b].land_mass.total_cmp(&c.polities[a].land_mass));
@@ -7189,6 +7250,8 @@ impl App {
                                     );
                                     for b in CityBuilding::ALL {
                                         let tech_ok = b.required_tech().map_or(true, |t| c.polities[me].tech.has(t));
+                                        let price = c.upgrade_price(me, b);
+                                        let extra_slots = c.polity_effects(me).extra_slots;
                                         let eligible: Vec<u32> = if tech_ok {
                                             filtered
                                                 .iter()
@@ -7197,18 +7260,20 @@ impl App {
                                                         && (!b.requires_port() || ci.is_port())
                                                         && ci.size >= b.min_city_size()
                                                         && b.requires_building().map_or(true, |req| ci.has_or_queued(req))
+                                                        && (!b.takes_slot() || ci.has_free_slot(extra_slots))
+                                                        && !ci.is_restless()
                                                 })
                                                 .map(|ci| ci.id)
                                                 .collect()
                                         } else {
                                             Vec::new()
                                         };
-                                        let afford = if b.cost() > 0.0 {
-                                            ((treasury / b.cost()).floor().max(0.0) as usize).min(eligible.len())
+                                        let afford = if price > 0.0 {
+                                            ((treasury / price).floor().max(0.0) as usize).min(eligible.len())
                                         } else {
                                             eligible.len()
                                         };
-                                        let batch_cost = afford as f32 * b.cost();
+                                        let batch_cost = afford as f32 * price;
                                         let is_harbour = b.requires_port();
                                         let tag = if is_harbour {
                                             format!("⚓{}", b.short_tag())
@@ -7257,7 +7322,7 @@ impl App {
                                             resp.on_hover_text(format!(
                                                 "{} ({:.0}g, {:.0}d each)\n{}\nClick to start/queue in {afford} cities ({batch_cost:.0}g total)",
                                                 b.label(),
-                                                b.cost(),
+                                                price,
                                                 b.build_days(),
                                                 b.summary(),
                                             ));
@@ -7265,11 +7330,11 @@ impl App {
                                             let why = if let Some(req) = b.required_tech().filter(|_| !tech_ok) {
                                                 format!("Requires {} technology", req.label())
                                             } else if eligible.is_empty() {
-                                                format!("No eligible filtered cities need {}", b.label())
+                                                format!("No shown city can take a {} (built, too small, restless or no free slot)", b.label())
                                             } else {
                                                 format!(
                                                     "Need {:.0}g per {} (treasury {:.0}g)",
-                                                    b.cost(),
+                                                    price,
                                                     b.label(),
                                                     treasury
                                                 )
@@ -7311,7 +7376,7 @@ impl App {
                                                         .on_hover_text(format!(
                                                             "{} — {:.0}g, {:.0}d\n{}",
                                                             b.label(),
-                                                            b.cost(),
+                                                            c.upgrade_price(me, b),
                                                             b.build_days(),
                                                             b.summary()
                                                         ));
@@ -7424,9 +7489,9 @@ impl App {
                                                             let can = c.can_build_city_upgrade(me, ci.id, b);
                                                             let busy = ci.building_in_progress.is_some();
                                                             let lbl = if busy {
-                                                                format!("+Q {:.0}", b.cost())
+                                                                format!("+Q {:.0}", c.upgrade_price(me, b))
                                                             } else {
-                                                                format!("{:.0}g", b.cost())
+                                                                format!("{:.0}g", c.upgrade_price(me, b))
                                                             };
                                                             let btn = ui.add_enabled(
                                                                 can.is_ok(),
@@ -7460,7 +7525,7 @@ impl App {
                                                                         "{verb} {} in {} ({:.0}g, {:.0}d)\n{}",
                                                                         b.label(),
                                                                         ci.name,
-                                                                        b.cost(),
+                                                                        c.upgrade_price(me, b),
                                                                         b.build_days(),
                                                                         b.summary()
                                                                     ));
@@ -8200,10 +8265,21 @@ impl App {
                                                                 }
                                                             }
                                                             DipState::War => {
-                                                                let (will_peace, peace_why) = c.will_accept_peace(me, fid);
+                                                                let (will_peace, peace_why) = if c.is_human_controlled(fid) {
+                                                                    (true, "Send a white peace offer".to_string())
+                                                                } else {
+                                                                    c.will_accept_peace(me, fid)
+                                                                };
+                                                                if ui
+                                                                    .button(RichText::new("Terms…").small().color(TEXT_HEAD))
+                                                                    .on_hover_text(format!("Demand or offer cities and gold (war score {:+.0})", c.war_score(me, fid)))
+                                                                    .clicked()
+                                                                {
+                                                                    dip_cmd = Some(DipCmd::DraftTreaty(fid));
+                                                                }
                                                                 let pb = ui.add_enabled(
                                                                     will_peace,
-                                                                    egui::Button::new(RichText::new("Offer Peace").small().color(if will_peace { TEXT_HEAD } else { TEXT_DIM })),
+                                                                    egui::Button::new(RichText::new("White Peace").small().color(if will_peace { TEXT_HEAD } else { TEXT_DIM })),
                                                                 );
                                                                 if pb.clicked() {
                                                                     dip_cmd = Some(DipCmd::OfferPeace(fid));
@@ -8387,6 +8463,7 @@ impl App {
                     }
                 }
                 CityCmd::MassBuild(b, cids) => {
+                    let price = self.campaign.upgrade_price(me, b);
                     let mut ok = 0usize;
                     let mut spent = 0.0f32;
                     for cid in cids {
@@ -8395,7 +8472,7 @@ impl App {
                             .is_ok()
                         {
                             ok += 1;
-                            spent += b.cost();
+                            spent += price;
                         }
                     }
                     if ok > 0 {
@@ -8434,8 +8511,13 @@ impl App {
                 }
             }
         }
+        if let Some(DipCmd::DraftTreaty(target)) = dip_cmd {
+            self.hud.treaty_draft = Some((target, self.campaign.suggest_peace_terms(me, target)));
+            return;
+        }
         if let Some(cmd) = dip_cmd {
             let action = match cmd {
+                DipCmd::DraftTreaty(_) => return,
                 DipCmd::DeclareWar(target) => CommandAction::DeclareWar { target },
                 DipCmd::ProposeAlliance(target) => CommandAction::ProposeAlliance { target },
                 DipCmd::OfferPeace(target) => CommandAction::OfferPeace { target },
@@ -8457,7 +8539,7 @@ impl App {
         }
     }
 
-    /// Floating Technology Tree modal window (`T`): 5 branches x 3 tiers + treasury patronage.
+    /// Floating Technology Tree modal window (`T`): 6 branches x 3 tiers of 2 steps + treasury patronage.
     fn tech_window(&mut self, ctx: &egui::Context) {
         if !self.hud.tech_open {
             return;
@@ -8537,7 +8619,8 @@ impl App {
                     ui.label(RichText::new(format!("Epoch: {}", cur_era.label())).strong().size(self.settings.ui_pt(14.0)).color(BRASS));
                     ui.label(
                         RichText::new(format!(
-                            "•  +{r_tot:.1} RP/day   (Capital +{r_base:.1}  •  Universities +{r_uni:.1}  •  Patronage +{r_fund:.1})"
+                            "•  +{r_tot:.1} RP/day   (Capital +{r_base:.1}  •  Universities +{:.1}  •  Patronage +{r_fund:.1})",
+                            r_uni.max(0.0) + 0.0
                         ))
                         .small()
                         .color(TEXT_HEAD),
@@ -8628,14 +8711,17 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 // Left column: Branch label.
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(branch_col_w, 84.0),
+                                    egui::vec2(branch_col_w, 176.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
+                                        ui.set_width(branch_col_w);
                                         ui.add(egui::Label::new(RichText::new(branch.label()).strong().color(TEXT_HEAD)).wrap());
                                     },
                                 );
-                                // Three tier cards with explicit vertical inner layout!
-                                for tech in TechId::by_branch(branch) {
+                                // One column per tier, its two steps stacked.
+                                for tier in TechId::by_branch(branch).chunks(2) {
+                                    ui.vertical(|ui| {
+                                    for &tech in tier {
                                     let unlocked = p.tech.has(tech);
                                     let active = p.tech.active == Some(tech);
                                     let avail = p.tech.can_research(tech);
@@ -8720,6 +8806,9 @@ impl App {
                                             },
                                         );
                                     });
+                                    ui.add_space(4.0);
+                                    }
+                                    });
                                 }
                             });
                             ui.add_space(6.0);
@@ -8748,6 +8837,191 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Peace-terms editor opened from a War row's "Terms…" button.
+    fn treaty_window(&mut self, ctx: &egui::Context) {
+        let Some((target, mut terms)) = self.hud.treaty_draft.take() else { return };
+        let me = self.player();
+        let c = &self.campaign;
+        if self.is_observer() || !c.are_at_war(me, target) {
+            return;
+        }
+        // Drop anything that changed hands while the draft was open.
+        let still = |id: &u32, owner: usize| c.city(*id).is_some_and(|x| x.owner == owner && !x.is_capital);
+        terms.take_cities.retain(|id| still(id, target));
+        terms.give_cities.retain(|id| still(id, me));
+        let (mut open, mut send, mut suggest) = (true, false, false);
+        let name = c.polity_name(target).to_string();
+        egui::Window::new(RichText::new(format!("PEACE TERMS — {name}")).strong().color(TEXT_HEAD))
+            .id(egui::Id::new("treaty_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(card_frame(CARD_BG, BRASS, egui::Margin::same(14.0)))
+            .show(ctx, |ui| {
+                let score = c.war_score(me, target);
+                ui.label(
+                    RichText::new(format!("War score {score:+.0}"))
+                        .strong()
+                        .color(if score >= 0.0 { GOOD } else { BAD }),
+                )
+                .on_hover_text("Won by taking cities, routing armies and inflicting losses (−100 to +100)");
+                ui.label(
+                    RichText::new("The number beside each city is what it costs in war score")
+                        .small()
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    let sides = [
+                        ("YOU TAKE", target, &mut terms.take_cities, &mut terms.take_gold),
+                        ("YOU GIVE", me, &mut terms.give_cities, &mut terms.give_gold),
+                    ];
+                    for (ui, (hdr, owner, picked, gold)) in cols.iter_mut().zip(sides) {
+                        ui.label(RichText::new(hdr).small().strong().color(BRASS));
+                        let most = c.polities[owner].treasury.max(0.0) as u32;
+                        *gold = (*gold).min(most);
+                        ui.add(egui::Slider::new(gold, 0..=most).step_by(5.0).suffix("g"));
+                        egui::ScrollArea::vertical()
+                            .id_source(("treaty_cities", hdr))
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for x in c.cities.iter().filter(|x| x.owner == owner && !x.is_under_construction()) {
+                                    let mut on = picked.contains(&x.id);
+                                    let can = !x.is_capital && (on || picked.len() < TREATY_MAX_CITIES);
+                                    let label = format!("{} ({}, {:.0})", x.name, x.tier_label(), c.city_treaty_value(x.id));
+                                    let resp = ui.add_enabled(can, egui::Checkbox::new(&mut on, RichText::new(label).small()));
+                                    let resp = resp.on_disabled_hover_text(if x.is_capital {
+                                        "Capitals cannot be ceded".to_string()
+                                    } else {
+                                        format!("At most {TREATY_MAX_CITIES} cities each way")
+                                    });
+                                    if resp.changed() {
+                                        if on {
+                                            picked.push(x.id);
+                                        } else {
+                                            picked.retain(|&id| id != x.id);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                });
+                ui.add_space(6.0);
+                let (will, why) = if c.is_human_controlled(target) {
+                    match c.check_peace_terms(me, target, &terms) {
+                        Ok(()) => (true, format!("{name} will be asked to sign")),
+                        Err(e) => (false, e),
+                    }
+                } else {
+                    c.will_accept_terms(me, target, &terms)
+                };
+                ui.label(RichText::new(c.peace_terms_text(me, target, &terms)).small().color(TEXT_BODY));
+                ui.label(RichText::new(&why).small().strong().color(if will { GOOD } else { WARN }));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    send = ui
+                        .add_enabled(will, egui::Button::new(RichText::new("Send treaty").strong()))
+                        .on_disabled_hover_text(&why)
+                        .clicked();
+                    suggest = ui.button("Suggest terms").on_hover_text("Fill in terms this war could support").clicked();
+                });
+            });
+        if suggest {
+            terms = c.suggest_peace_terms(me, target);
+        }
+        if send {
+            let r = self
+                .dispatch_command_as(me, CommandAction::OfferTreaty { target, terms: terms.clone() })
+                .map(|ack| ack.message);
+            self.log_action("diplomacy", None, &r);
+            match r {
+                Ok(m) => {
+                    self.ribbons_dirty = true;
+                    self.sources_dirty = true;
+                    self.set_toast(m, true);
+                    return;
+                }
+                Err(e) => self.set_toast(e, false),
+            }
+        }
+        if open {
+            self.hud.treaty_draft = Some((target, terms));
+        }
+    }
+
+    /// Staging for `NF_DEMO_STAKES` captures.
+    fn demo_stakes(&mut self, what: &str) {
+        let me = self.player();
+        let Some(foe) = (0..self.campaign.polities.len()).find(|&p| p != me && self.campaign.cities.iter().any(|c| c.owner == p)) else {
+            return;
+        };
+        let _ = self.campaign.declare_war(me, foe);
+        let c = &mut self.campaign;
+        if let Some(x) = c.cities.iter_mut().find(|x| x.owner == foe && !x.is_capital) {
+            x.owner = me;
+            x.unrest = 0.8;
+            self.selection = Selection::City(x.id);
+        }
+        if let Some(a) = c.armies.iter_mut().find(|a| a.owner == me) {
+            a.morale = 0.2;
+            if what == "army" {
+                self.selection = Selection::Army(a.id);
+            }
+        }
+        c.supremacy = Some(SupremacyClaim {
+            polity: if what == "claim" { me } else { foe },
+            started_day: c.sim_days,
+            progress_days: 90.0,
+        });
+        if what == "treaty" {
+            self.hud.treaty_draft = Some((foe, self.campaign.suggest_peace_terms(me, foe)));
+        }
+    }
+
+    /// Countdown shown to everyone while a realm bids for supremacy.
+    fn supremacy_banner(&self, ctx: &egui::Context) {
+        let c = &self.campaign;
+        let Some(claim) = c.supremacy else { return };
+        if c.game_over.is_some() || claim.polity >= c.polities.len() {
+            return;
+        }
+        let mine = !self.is_observer() && claim.polity == self.player();
+        let share = c.polity_power_shares().get(claim.polity).copied().unwrap_or(0.0) * 100.0;
+        let bar = c.supremacy_bar() * 100.0;
+        let y = (42.0 * (1.0 + (self.settings.ui_font_scale - 1.0) * 0.55)).max(38.0) + 12.0;
+        egui::Area::new(egui::Id::new("supremacy_banner"))
+            .anchor(Align2::CENTER_TOP, [0.0, y])
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let col = if mine { BRASS } else { BAD };
+                card_frame(CARD_BG, col, egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                    let days = claim.days_left().ceil();
+                    let head = if mine {
+                        format!("SUPREMACY — hold on for {days:.0} more days")
+                    } else {
+                        format!("SUPREMACY — {} wins in {days:.0} days", c.polity_name(claim.polity))
+                    };
+                    ui.label(RichText::new(head).strong().color(TEXT_HEAD));
+                    ui.add(
+                        egui::ProgressBar::new(claim.progress_days / SUPREMACY_DAYS)
+                            .desired_width(260.0)
+                            .desired_height(6.0)
+                            .fill(col),
+                    );
+                    ui.label(
+                        RichText::new(format!("{share:.0}% of world power (claim needs {bar:.0}%)"))
+                            .small()
+                            .color(TEXT_DIM),
+                    );
+                })
+                .response
+                .on_hover_text("Take its cities or destroy its armies to push it below the mark; the countdown then runs backwards.");
+            });
     }
 
     /// Top-center styled banner for Custom Start or Victory/Defeat (with Restart action).
@@ -8915,6 +9189,7 @@ impl App {
         let mut build_city_b: Option<(u32, CityBuilding)> = None;
         let mut cancel_city_b: Option<u32> = None;
         let mut cancel_queued_city_b: Option<(u32, usize)> = None;
+        let mut demolish_b: Option<(u32, CityBuilding)> = None;
         let mut muster_pause: Option<(u32, bool)> = None;
         let mut muster_deploy: Option<u32> = None;
         let mut muster_cancel: Option<u32> = None;
@@ -9012,6 +9287,9 @@ impl App {
                 if a.embarked {
                     status.push("Embarked at sea".to_string());
                 }
+                if a.is_routing() {
+                    status.push(format!("ROUTING ({:.0} d until it rallies)", a.routing_days.ceil()));
+                }
                 if a.in_combat {
                     status.push("IN COMBAT".to_string());
                 }
@@ -9028,6 +9306,19 @@ impl App {
                     status.push(format!("{}{km:.0} km to go", if sea { "Amphibious • " } else { "" }));
                 }
                 ui.label(RichText::new(status.join("  •  ")).small());
+                if !a.is_mustering() {
+                    let col = if a.morale < 0.45 {
+                        BAD
+                    } else if a.morale < 0.75 {
+                        WARN
+                    } else {
+                        GOOD
+                    };
+                    ui.label(RichText::new(format!("Morale {:.0}%", a.morale * 100.0)).small().color(col)).on_hover_text(
+                        "Falls with losses, faster when flanked or cut off. Below 25% the army breaks and runs; \
+                         a surrounded army surrenders. Rest in supply to recover.",
+                    );
+                }
                 if !a.embarked && a.entrenchment > 0.01 {
                     let bonus = c.army_entrench_bonus(a);
                     let pct = (a.entrenchment * 100.0).round();
@@ -9354,6 +9645,22 @@ impl App {
                     };
                     ui.label(RichText::new(yard).small().color(ycol));
                 }
+                if ci.unrest > 0.0 {
+                    let native = ci.native_owner.map_or("their old rulers", |n| c.polity_name(n));
+                    let mut txt = format!("Unrest {:.0}% — loyal to {native}", ci.unrest * 100.0);
+                    if owned(ci.owner) {
+                        txt.push_str(&format!(
+                            "  •  Garrison {} / {}",
+                            fmt_men(c.garrison_men_k(ci)),
+                            fmt_men(ci.garrison_needed_k())
+                        ));
+                    }
+                    ui.label(RichText::new(txt).small().color(if ci.is_restless() { BAD } else { WARN })).on_hover_text(
+                        "Unrest cuts income, power and exports. At 50% or more the city cannot build or recruit, \
+                         and it revolts if fewer than half the needed soldiers stay nearby. It fades with time, \
+                         faster under a full garrison.",
+                    );
+                }
                 if let Some((ref hub, hub_owner)) = c.city_shadow(ci.id) {
                     let who = if hub_owner == ci.owner {
                         hub.clone()
@@ -9493,7 +9800,7 @@ impl App {
                                     );
                                     if ui
                                         .small_button("×")
-                                        .on_hover_text(format!("Remove from queue & refund 100% (+{:.0}g)", qb.cost()))
+                                        .on_hover_text(format!("Remove from queue & refund 100% (+{:.0}g)", ci.paid_for(qb)))
                                         .clicked()
                                     {
                                         cancel_queued_city_b = Some((ci.id, qidx));
@@ -9507,7 +9814,21 @@ impl App {
                         } else {
                             "CITY UPGRADES"
                         };
-                        ui.label(RichText::new(queue_hint).small().strong().color(BRASS));
+                        let extra_slots = c.polity_effects(me).extra_slots;
+                        let (used, slots) = (ci.used_slots(), ci.building_slots(extra_slots));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(queue_hint).small().strong().color(BRASS));
+                            ui.label(
+                                RichText::new(format!("{used}/{slots} slots"))
+                                    .small()
+                                    .monospace()
+                                    .color(if used >= slots { WARN } else { TEXT_DIM }),
+                            )
+                            .on_hover_text(
+                                "Village 1, Town 2, City 3, Metropolis 4, +1 for the capital, plus Administration techs. \
+                                 A Bastion shares its Fortress's slot.",
+                            );
+                        });
                         ui.horizontal_wrapped(|ui| {
                             for b in CityBuilding::ALL {
                                 if b.requires_port() && !ci.is_port() {
@@ -9520,7 +9841,7 @@ impl App {
                                 let ok = res.is_ok();
                                 let verb = if ci.building_in_progress.is_some() { "+ " } else { "" };
                                 let coastal_tag = if b.requires_port() { "⚓ " } else { "" };
-                                let lbl = format!("{verb}{coastal_tag}{} ({:.0}g, {:.0}d)", b.label(), b.cost(), b.build_days());
+                                let lbl = format!("{verb}{coastal_tag}{} ({:.0}g, {:.0}d)", b.label(), c.upgrade_price(me, b), b.build_days());
                                 let btn = ui.add_enabled(
                                     ok,
                                     egui::Button::new(RichText::new(lbl).small().color(if ok { TEXT_HEAD } else { TEXT_DIM })).small(),
@@ -9538,6 +9859,23 @@ impl App {
                                 }
                             }
                         });
+                        if !ci.buildings.is_empty() {
+                            egui::CollapsingHeader::new(RichText::new("Demolish…").small().color(TEXT_DIM))
+                                .id_source(("demolish", ci.id))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for &b in &ci.buildings {
+                                            if ui
+                                                .small_button(RichText::new(b.label()).small().color(BAD))
+                                                .on_hover_text("Tear down for good to free its slot (no refund)")
+                                                .clicked()
+                                            {
+                                                demolish_b = Some((ci.id, b));
+                                            }
+                                        }
+                                    });
+                                });
+                        }
                         let from = SiteRef::City(ci.id);
                         let active_roads: Vec<_> = c
                             .roads
@@ -9838,7 +10176,9 @@ impl App {
                     for &u in &units {
                         let Some((label, sub, col)) = (match u {
                             PursuitTarget::Army(id) => c.army(id).map(|a| {
-                                let st = if a.in_combat {
+                                let st = if a.is_routing() {
+                                    "routing"
+                                } else if a.in_combat {
                                     "combat"
                                 } else if a.merge_into.is_some() {
                                     "merging"
@@ -9949,6 +10289,16 @@ impl App {
                     self.sources_dirty = true;
                     self.set_toast(m, true);
                 }
+                Err(e) => self.set_toast(e, false),
+            }
+        }
+        if let Some((city_id, building)) = demolish_b {
+            let r = self
+                .dispatch_command_as(me, CommandAction::DemolishCityUpgrade { city_id, building })
+                .map(|ack| ack.message);
+            self.log_action("demolish_city_upgrade", None, &r);
+            match r {
+                Ok(m) => self.set_toast(m, true),
                 Err(e) => self.set_toast(e, false),
             }
         }
@@ -10919,6 +11269,15 @@ impl App {
                             ];
                             painter.add(egui::Shape::line(outer, Stroke::new(1.3, trench_col)));
                         }
+                    }
+                    if a.is_routing() {
+                        painter.text(
+                            sp + egui::vec2(0.0, -24.0),
+                            Align2::CENTER_CENTER,
+                            "ROUT",
+                            FontId::proportional(11.0),
+                            Color32::from_rgb(255, 120, 100),
+                        );
                     }
                     if a.in_combat {
                         painter.circle_stroke(
@@ -13657,6 +14016,8 @@ impl eframe::App for App {
             self.map_layers_bar(ctx);
             self.ledger_window(ctx);
             self.tech_window(ctx);
+            self.treaty_window(ctx);
+            self.supremacy_banner(ctx);
         }
         self.campaign_banners(ctx);
         self.mp_roster_window(ctx);

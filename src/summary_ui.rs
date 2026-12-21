@@ -157,7 +157,13 @@ impl ChronicleFilter {
     fn matches(self, k: MilestoneKind) -> bool {
         match self {
             Self::AllMilestones => true,
-            Self::Conquests => matches!(k, MilestoneKind::Elimination | MilestoneKind::CapitalFall),
+            Self::Conquests => matches!(
+                k,
+                MilestoneKind::Elimination
+                    | MilestoneKind::CapitalFall
+                    | MilestoneKind::Revolt
+                    | MilestoneKind::Supremacy
+            ),
             Self::Epochs => matches!(k, MilestoneKind::EpochAdvance),
             Self::Diplomacy => matches!(
                 k,
@@ -1103,6 +1109,8 @@ fn render_timeline(
             (MilestoneKind::CoalitionFormed, "Coalition"),
             (MilestoneKind::WarDeclared, "War"),
             (MilestoneKind::AllianceFormed, "Alliance"),
+            (MilestoneKind::Revolt, "Revolt"),
+            (MilestoneKind::Supremacy, "Supremacy"),
         ] {
             let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             paint_milestone_pip(ui.painter(), r.center(), kind, BRASS_BRIGHT);
@@ -1114,6 +1122,21 @@ fn render_timeline(
 
 fn paint_milestone_pip(painter: &egui::Painter, center: Pos2, kind: MilestoneKind, pcol: Color32) {
     match kind {
+        MilestoneKind::Supremacy => {
+            // Gold ring around a solid core
+            painter.circle_filled(center, 2.2, BRASS_BRIGHT);
+            painter.circle_stroke(center, 4.8, Stroke::new(1.5, pcol));
+        }
+        MilestoneKind::Revolt => {
+            // Red upright bar with a crossbar: a raised banner
+            let s = Stroke::new(1.8, BAD);
+            painter.line_segment([center + Vec2::new(-2.0, 4.6), center + Vec2::new(-2.0, -4.6)], s);
+            painter.rect_filled(
+                egui::Rect::from_min_size(center + Vec2::new(-2.0, -4.6), Vec2::new(6.5, 4.6)),
+                0.0,
+                pcol,
+            );
+        }
         MilestoneKind::EpochAdvance => {
             // Gold diamond
             let r = 4.5;
@@ -1509,7 +1532,8 @@ fn render_chronicle(ui: &mut egui::Ui, c: &Campaign, state: &mut SummaryUiState)
                         .map_or(TEXT_BODY, |p| c32(lighten(p.color, 0.35), 1.0));
                     let tag_col = match m.kind {
                         MilestoneKind::EpochAdvance => BRASS_BRIGHT,
-                        MilestoneKind::CapitalFall => WARN,
+                        MilestoneKind::CapitalFall | MilestoneKind::Revolt => WARN,
+                        MilestoneKind::Supremacy => BRASS_BRIGHT,
                         MilestoneKind::Elimination => BAD,
                         MilestoneKind::WarDeclared => BAD,
                         MilestoneKind::AllianceFormed | MilestoneKind::CoalitionFormed => GOOD,

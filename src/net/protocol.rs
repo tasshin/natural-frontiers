@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Hard cap on uncompressed frame payloads (guards against malformed frames).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Countdown (real seconds) once resume quorum is reached so nobody gets caught mid-sentence.

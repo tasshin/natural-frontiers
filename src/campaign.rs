@@ -28,6 +28,10 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+#[path = "stakes.rs"]
+pub mod stakes;
+pub use stakes::{PeaceTerms, SupremacyClaim};
+
 // ---------------------------------------------------------------------------
 // Tunables
 // ---------------------------------------------------------------------------
@@ -692,6 +696,19 @@ pub struct City {
     /// Daily overland cargo passing through this city as a road/rail junction (derived each snapshot).
     #[serde(skip)]
     pub road_transit: f32,
+    /// Occupation unrest (`0..=1`): cuts output, and at [`stakes::UNREST_REVOLT_LEVEL`]
+    /// blocks building and recruiting and risks a revolt.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub unrest: f32,
+    /// The realm this city's people still call home while occupied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_owner: Option<usize>,
+    /// Days of open sedition so far; reaching [`stakes::REVOLT_DAYS`] sparks a revolt.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub revolt_days: f32,
+    /// Gold paid for active and queued upgrades (what a cancellation refunds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrade_paid: Vec<(CityBuilding, f32)>,
 }
 
 /// Human-readable settlement tier for a given `size`.
@@ -813,7 +830,7 @@ impl City {
         let size_term = (self.size / 1.7).clamp(0.20, 1.75);
         let basin = if self.basin_wealth > 0.0 { self.basin_wealth } else { self.estimate_initial_basin() };
         let basin_term = (basin / 2.0).clamp(0.15, 1.50).sqrt();
-        (size_term * basin_term).clamp(0.15, 1.65)
+        (size_term * basin_term).clamp(0.15, 1.65) * (1.0 - 0.8 * self.unrest)
     }
 
     /// Daily urban tax earned by a Grand Market here (`0` if unbuilt).
@@ -886,7 +903,7 @@ impl City {
             1 => mult += 0.15,
             _ => {}
         }
-        self.size * (0.55 + 0.75 * self.arability) * mult
+        self.size * (0.55 + 0.75 * self.arability) * mult * (1.0 - 0.5 * self.unrest)
     }
 }
 
@@ -1123,6 +1140,17 @@ pub struct Army {
     /// Active continuous mobilization state while being raised at a city (`None` once fielded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muster: Option<ArmyMusterOrder>,
+    /// Fighting spirit (`0..=1`): scales firepower, falls with losses, and breaks the
+    /// army below [`stakes::ROUT_MORALE`].
+    #[serde(default = "default_morale")]
+    pub morale: f32,
+    /// Days left running from a lost battle (`0` = in hand).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub routing_days: f32,
+}
+
+fn default_morale() -> f32 {
+    1.0
 }
 
 fn default_editable_day() -> f64 {
@@ -1415,6 +1443,15 @@ pub struct Polity {
     pub overland_trade_income: f32,
     pub upkeep: f32,
     pub net_income: f32,
+    /// Harvest, trade, taxes and crown revenue before any costs (gold/day).
+    #[serde(default)]
+    pub gross_income: f32,
+    /// Daily cost of governing a realm this rich.
+    #[serde(default)]
+    pub admin_cost: f32,
+    /// Daily graft on an oversized treasury.
+    #[serde(default)]
+    pub graft: f32,
     /// Controlled land area, thousand km^2 (influence-share weighted).
     pub land_mass: f32,
     /// Controlled sea area, thousand km^2.
@@ -1676,6 +1713,9 @@ pub struct DipRelation {
     /// column realm for parking peacetime armies on its soil or beside its sites.
     #[serde(default)]
     pub trespass: f32,
+    /// Points the row realm has won against the column realm in their current war.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub war_points: f32,
 }
 
 impl DipRelation {
@@ -1694,6 +1734,7 @@ impl DipRelation {
             loyalty_until: 0.0,
             subsidy_cd_until: 0.0,
             trespass: 0.0,
+            war_points: 0.0,
         }
     }
 }
@@ -1717,6 +1758,9 @@ pub struct DipProposal {
     pub created_day: f64,
     pub expires_day: f64,
     pub reason: String,
+    /// What changes hands if this [`ProposalKind::Peace`] is signed (empty = white peace).
+    #[serde(default)]
+    pub terms: PeaceTerms,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1863,6 +1907,12 @@ pub struct Campaign {
     /// Rasterized `SIM_W x SIM_H` road/rail conductance grid (0 = none, 115 = Road, 255 = Rail).
     #[serde(skip)]
     pub road_grid: Vec<u8>,
+    /// The realm currently bidding to win outright, if any.
+    #[serde(default)]
+    pub supremacy: Option<SupremacyClaim>,
+    /// The realm that won by supremacy.
+    #[serde(default)]
+    pub winner: Option<usize>,
 }
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
@@ -2907,6 +2957,8 @@ impl Campaign {
             roads_dirty: true,
             road_dirty_rects: None,
             road_grid: vec![0u8; SIM_W * SIM_H],
+            supremacy: None,
+            winner: None,
         }
     }
 
@@ -3642,6 +3694,9 @@ impl Campaign {
             overland_trade_income: 0.0,
             upkeep: 0.0,
             net_income: 0.0,
+            gross_income: 0.0,
+            admin_cost: 0.0,
+            graft: 0.0,
             land_mass: 0.0,
             sea_mass: 0.0,
             manpower_avail_k: 0.0,
@@ -3731,6 +3786,10 @@ impl Campaign {
             target_size: size,
             road_trade: 0.0,
             road_transit: 0.0,
+            unrest: 0.0,
+            native_owner: None,
+            revolt_days: 0.0,
+            upgrade_paid: Vec::new(),
         };
         city.basin_wealth = city.estimate_initial_basin();
         city.target_size = city_target_size(city.basin_wealth, 1.0, capital, false, false);
@@ -3780,6 +3839,10 @@ impl Campaign {
             target_size: size,
             road_trade: 0.0,
             road_transit: 0.0,
+            unrest: 0.0,
+            native_owner: None,
+            revolt_days: 0.0,
+            upgrade_paid: Vec::new(),
         };
         city.basin_wealth = city.estimate_initial_basin();
         city.target_size = city_target_size(city.basin_wealth, 1.0, false, false, false);
@@ -3791,35 +3854,7 @@ impl Campaign {
         let Some((lat, lon)) = world.nearest_land_near(at.0, at.1, self.era, 4) else { return };
         let id = self.next_id();
         self.polities[owner].raised += 1;
-        self.armies.push(Army {
-            id,
-            owner,
-            name: name.to_string(),
-            lat,
-            lon,
-            men_k: TARGET_ARMY_LEVY_K,
-            target_men_k: TARGET_ARMY_LEVY_K,
-            legacy_strength: None,
-            embarked: false,
-            waypoints: Vec::new(),
-            supply: SupplyStatus::Supplied(1.0),
-            in_combat: false,
-            landing_penalty_days: 0.0,
-            reinforce_k_per_day: 0.0,
-            pursue: None,
-            pursue_overland: false,
-            pursue_repath_cd: 0.0,
-            merge_into: None,
-            merge_repath_cd: 0.0,
-            order_cooldown: 0.0,
-            order_editable_day: default_editable_day(),
-            posture: UnitPosture::Hold,
-            entrenchment: 0.0,
-            vel_km_per_day: 0.0,
-            vel_bearing: 0.0,
-            auto_pursue_origin: None,
-            muster: None,
-        });
+        self.armies.push(Army::new(id, owner, name.to_string(), lat, lon, TARGET_ARMY_LEVY_K));
     }
 
     fn seed_fleet(&mut self, world: &ContinuumWorld, owner: usize, name: &str, at: (f32, f32)) {
@@ -3922,6 +3957,7 @@ impl Campaign {
             } else if p.tech.active.is_none() {
                 p.tech.active = p.tech.next_default_tech();
             }
+            p.tech.backfill_prereqs();
             if p.stats.start_era.is_none() {
                 let derived = p.tech.derived_era();
                 p.stats.start_era = self.start_era;
@@ -4016,6 +4052,10 @@ impl Campaign {
                     target_size: 1.0,
                     road_trade: 0.0,
                     road_transit: 0.0,
+                    unrest: 0.0,
+                    native_owner: None,
+                    revolt_days: 0.0,
+                    upgrade_paid: Vec::new(),
                 };
                 city.basin_wealth = city.estimate_initial_basin();
                 city.target_size = city_target_size(city.basin_wealth, 0.45, false, false, false);
@@ -4531,6 +4571,9 @@ impl Campaign {
         if c.is_queued(b) {
             return Err(format!("{} already queued here", b.label()));
         }
+        if c.is_restless() {
+            return Err(format!("{} is too restless to build ({:.0}% unrest)", c.name, c.unrest * 100.0));
+        }
         let min_size = b.min_city_size();
         if c.size + 1e-4 < min_size {
             let need = b.min_tier_label().unwrap_or("larger settlement");
@@ -4550,7 +4593,16 @@ impl Campaign {
                 return Err(format!("Requires {} technology", req_t.label()));
             }
         }
-        let cost = b.cost();
+        let extra = p.tech.effects().extra_slots;
+        if b.takes_slot() && !c.has_free_slot(extra) {
+            return Err(format!(
+                "No free building slot ({}/{} used): grow {} or demolish something",
+                c.used_slots(),
+                c.building_slots(extra),
+                c.name
+            ));
+        }
+        let cost = self.upgrade_price(pid, b);
         if p.treasury < cost {
             return Err(format!("Needs {cost:.0}g (have {:.0}g)", p.treasury));
         }
@@ -4564,6 +4616,7 @@ impl Campaign {
         self.polities[pid].treasury -= cost;
         let (cname, queued_pos) = {
             let c = self.cities.iter_mut().find(|c| c.id == city_id).unwrap();
+            c.note_paid(b, cost);
             if c.building_in_progress.is_none() {
                 c.building_in_progress = Some(Construction::new(b, days));
                 (c.name.clone(), None)
@@ -4593,16 +4646,17 @@ impl Campaign {
             return Err("Cannot cancel while under siege".into());
         }
         let proj = c.building_in_progress.ok_or("No active construction here")?;
-        let mut refund = (proj.item.cost() * 0.5 * (1.0 - proj.progress())).round();
+        let mut refund = (c.paid_for(proj.item) * 0.5 * (1.0 - proj.progress())).round();
         let (cname, promoted) = {
             let c = self.cities.iter_mut().find(|c| c.id == city_id).unwrap();
+            c.take_paid(proj.item);
             c.building_in_progress = None;
             // Drop any queued upgrade whose prerequisite was the cancelled project (100% refund).
             let mut i = 0;
             while i < c.building_queue.len() {
                 let qb = c.building_queue[i];
                 if qb.requires_building() == Some(proj.item) && !c.has_building(proj.item) {
-                    refund += qb.cost().round();
+                    refund += c.take_paid(qb).round();
                     c.building_queue.remove(i);
                 } else {
                     i += 1;
@@ -4641,15 +4695,16 @@ impl Campaign {
             return Err("You do not control this city".into());
         }
         let removed = *c.building_queue.get(queue_idx).ok_or("Invalid queue slot")?;
-        let mut refund = removed.cost().round();
+        let mut refund = c.paid_for(removed).round();
         let cname = {
             let c = self.cities.iter_mut().find(|c| c.id == city_id).unwrap();
+            c.take_paid(removed);
             c.building_queue.remove(queue_idx);
             let mut i = 0;
             while i < c.building_queue.len() {
                 let qb = c.building_queue[i];
                 if qb.requires_building() == Some(removed) && !c.has_or_building(removed) {
-                    refund += qb.cost().round();
+                    refund += c.take_paid(qb).round();
                     c.building_queue.remove(i);
                 } else {
                     i += 1;
@@ -5151,6 +5206,7 @@ impl Campaign {
                         let b = proj.item;
                         c.buildings.push(b);
                         c.building_in_progress = None;
+                        c.upgrade_paid.retain(|x| x.0 != b);
                         upgrades_done.push(c.owner);
                         let pn = self.polities.get(c.owner).map_or("?", |p| p.name.as_str());
                         logs.push((Some(c.owner), format!("{pn} completes a {} in {}.", b.label(), c.name)));
@@ -5620,7 +5676,7 @@ impl Campaign {
                 base += w_mil * (mil[pid] / tot_mil);
             }
             let tech_lead = self.polities[pid].tech.unlocked.len().saturating_sub(min_techs) as f32;
-            let tech_mult = 1.0 + 0.05 * tech_lead;
+            let tech_mult = 1.0 + 0.02 * tech_lead;
             let score = (base / w_sum) * tech_mult;
             weighted[pid] = score;
             tot_weighted += score;
@@ -5641,6 +5697,9 @@ impl Campaign {
         }
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
             return None;
+        }
+        if self.is_supremacy_claimant(partner) {
+            return Some(format!("{} is about to win outright", self.polity_name(partner)));
         }
         let (alive_realms, total_cities, _) = self.living_realm_city_stats();
         if alive_realms <= 2 {
@@ -5805,6 +5864,9 @@ impl Campaign {
     }
 
     fn hegemon_from_ctx(&self, alive_realms: usize, total_cities: usize, shares: &[f32]) -> Option<usize> {
+        if let Some(claim) = self.supremacy {
+            return Some(claim.polity);
+        }
         if self.sim_days < 120.0 || alive_realms < 3 || total_cities < 6 {
             return None;
         }
@@ -5848,6 +5910,9 @@ impl Campaign {
         }
         if !self.polities.get(ally).is_some_and(|p| p.alive) || !self.polities.get(partner).is_some_and(|p| p.alive) {
             return None;
+        }
+        if self.is_supremacy_claimant(partner) {
+            return Some(format!("{} is about to win outright", self.polity_name(partner)));
         }
         if alive_realms <= 2 {
             return Some("only two great powers remain to contest the world".to_string());
@@ -5954,6 +6019,9 @@ impl Campaign {
         self.ensure_relations(DipState::Peace);
         let day = self.sim_days;
         for (i, j) in [(a, b), (b, a)] {
+            if self.relations[i][j].state != state {
+                self.relations[i][j].war_points = 0.0;
+            }
             self.relations[i][j].state = state;
             self.relations[i][j].truce_until = truce_until.max(self.relations[i][j].truce_until);
             self.relations[i][j].changed_day = day;
@@ -6191,6 +6259,7 @@ impl Campaign {
                 created_day: self.sim_days,
                 expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
                 reason: format!("{pn} proposes a bilateral Alliance (shared vision, supply & trade)"),
+                terms: PeaceTerms::default(),
             });
             return Ok(format!("Alliance proposal sent to {tn}"));
         }
@@ -6264,6 +6333,7 @@ impl Campaign {
                 created_day: self.sim_days,
                 expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
                 reason: format!("{pn} invites you into a Grand Coalition against {hn}"),
+                terms: PeaceTerms::default(),
             });
             return Ok(format!("Coalition invite vs {hn} sent to {tn}"));
         }
@@ -6308,75 +6378,9 @@ impl Campaign {
         )
     }
 
-    /// Evaluate whether `target` will accept a white peace from `proposer`.
-    pub fn will_accept_peace(&self, proposer: usize, target: usize) -> (bool, String) {
-        if !self.are_at_war(proposer, target) {
-            return (false, "Not at war".into());
-        }
-        let war_age = self
-            .relations
-            .get(proposer)
-            .and_then(|r| r.get(target))
-            .map_or(0.0, |rel| (self.sim_days - rel.changed_day).max(0.0));
-        if war_age < 20.0 {
-            return (false, format!("Too soon for peace ({:.0}d left)", (20.0 - war_age).ceil()));
-        }
-        let my_men: f32 = self.armies.iter().filter(|a| a.owner == proposer).map(|a| a.men_k).sum();
-        let their_men: f32 = self.armies.iter().filter(|a| a.owner == target).map(|a| a.men_k).sum();
-        let their_wars = self.enemies_of(target).len();
-        let their_health = self.polities[target].manpower_health();
-        let heg_elsewhere = self.ai_hegemon().is_some_and(|h| h != proposer && h != target);
-        // Willing to settle if war has dragged on, they face multiple wars/hegemon, are exhausted, or don't dominate us.
-        let willing = war_age >= 55.0
-            || their_wars >= 2
-            || heg_elsewhere
-            || their_health < 0.55
-            || self.polities[target].treasury < 15.0
-            || my_men >= their_men * 0.75;
-        if willing {
-            (true, format!("Will accept peace ({TRUCE_DAYS:.0}d truce)"))
-        } else {
-            (false, format!("{} believes it holds the upper hand", self.polity_name(target)))
-        }
-    }
-
+    /// Offer a white peace: both sides keep what they hold.
     pub fn offer_peace(&mut self, proposer: usize, target: usize) -> Result<String, String> {
-        if self.is_human_controlled(target) {
-            if proposer == target {
-                return Err("Cannot offer peace to yourself".into());
-            }
-            if !self.are_at_war(proposer, target) {
-                return Err("Not at war".into());
-            }
-            if self.proposals.iter().any(|p| {
-                p.from == proposer && p.to == target && matches!(p.kind, ProposalKind::Peace)
-            }) {
-                return Err("Peace offer already pending".into());
-            }
-            let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
-            let id = self.next_id();
-            self.proposals.push(DipProposal {
-                id,
-                from: proposer,
-                to: target,
-                kind: ProposalKind::Peace,
-                created_day: self.sim_days,
-                expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
-                reason: format!("{pn} offers a White Peace ({TRUCE_DAYS:.0}d truce)"),
-            });
-            return Ok(format!("Peace offer sent to {tn}"));
-        }
-        let (ok, why) = self.will_accept_peace(proposer, target);
-        if !ok {
-            return Err(why);
-        }
-        let until = self.sim_days + TRUCE_DAYS;
-        self.set_relation_state(proposer, target, DipState::Peace, until);
-        self.polities[proposer].stats.peace_treaties += 1;
-        self.polities[target].stats.peace_treaties += 1;
-        let (pn, tn) = (self.polity_name(proposer).to_string(), self.polity_name(target).to_string());
-        self.push_log(Some(proposer), format!("{pn} and {tn} sign a Peace Treaty ({TRUCE_DAYS:.0}d truce)."));
-        Ok(format!("Peace signed with {tn} ({TRUCE_DAYS:.0}d truce)"))
+        self.propose_peace(proposer, target, PeaceTerms::default())
     }
 
     /// Withdraw an outgoing diplomatic proposal sent by `actor`.
@@ -6409,6 +6413,15 @@ impl Campaign {
                 ));
             }
         }
+        if matches!(prop.kind, ProposalKind::Peace) {
+            if let Err(why) = self.check_peace_terms(prop.from, prop.to, &prop.terms) {
+                // Keep the dispatch open while the signer can still find the gold.
+                if self.polities[prop.to].treasury >= prop.terms.take_gold as f32 {
+                    self.proposals.remove(idx);
+                }
+                return Err(why);
+            }
+        }
         self.proposals.remove(idx);
         let fnm = self.polity_name(prop.from).to_string();
         let tnm = self.polity_name(prop.to).to_string();
@@ -6427,10 +6440,7 @@ impl Campaign {
                 Ok(format!("Allied with {fnm}"))
             }
             ProposalKind::Peace => {
-                self.set_relation_state(prop.from, prop.to, DipState::Peace, self.sim_days + TRUCE_DAYS);
-                self.polities[prop.from].stats.peace_treaties += 1;
-                self.polities[prop.to].stats.peace_treaties += 1;
-                self.push_log(Some(prop.to), format!("{tnm} and {fnm} sign Peace ({TRUCE_DAYS:.0}d truce)."));
+                self.sign_peace(prop.from, prop.to, &prop.terms)?;
                 Ok(format!("Peace signed with {fnm}"))
             }
             ProposalKind::Coalition(heg) => {
@@ -8298,7 +8308,7 @@ impl Campaign {
             let custom_mult = if city.has_building(CityBuilding::CustomHouse) { 1.35 } else { 1.0 };
             let under_const = city.is_under_construction();
             if let Some(h) = &mut city.harbour {
-                h.export_wealth = if under_const { 0.0 } else { w * custom_mult };
+                h.export_wealth = if under_const { 0.0 } else { w * custom_mult * (1.0 - 0.7 * city.unrest) };
             }
         }
 
@@ -8409,7 +8419,9 @@ impl Campaign {
 
         for p in self.polities.iter_mut().take(MAX_POLITIES) {
             let sea_inc = sea_trade.get(p.id).copied().unwrap_or(0.0);
-            let land_inc = overland_trade.get(p.id).copied().unwrap_or(0.0);
+            let trade_mult = p.tech.effects().trade_mult;
+            let sea_inc = sea_inc * trade_mult;
+            let land_inc = overland_trade.get(p.id).copied().unwrap_or(0.0) * trade_mult;
             p.harvest_income = HARVEST_RATE * harvest[p.id];
             p.overland_trade_income = land_inc;
             p.trade_income = sea_inc + land_inc;
@@ -9071,10 +9083,11 @@ impl Campaign {
                 return Err(format!("Needs {:.0}% influence here (have {:.0}%)", FOUND_CITY_MIN_INFLUENCE * 100.0, f * 100.0));
             }
         }
-        if p.treasury < CITY_COST {
-            return Err(format!("Needs {CITY_COST:.0} treasury (have {:.0})", p.treasury));
+        let cost = self.city_price(pid);
+        if p.treasury < cost {
+            return Err(format!("Needs {cost:.0} treasury (have {:.0})", p.treasury));
         }
-        Ok(CITY_COST)
+        Ok(cost)
     }
 
     /// Project the economic outlook for founding a fresh settlement at `(lat, lon)`
@@ -9330,6 +9343,10 @@ impl Campaign {
             target_size,
             road_trade: 0.0,
             road_transit: 0.0,
+            unrest: 0.0,
+            native_owner: None,
+            revolt_days: 0.0,
+            upgrade_paid: Vec::new(),
         });
         if capital {
             self.polities[pid].stats.cities_founded += 1;
@@ -9442,6 +9459,9 @@ impl Campaign {
             if c.siege > 0.0 {
                 return Err(format!("Cannot raise armies while {site} is under siege"));
             }
+            if c.is_restless() {
+                return Err(format!("{site} is too restless to recruit ({:.0}% unrest)", c.unrest * 100.0));
+            }
         }
         if let Some(active) = self.city_active_muster(city_id) {
             let m = active.muster.unwrap();
@@ -9493,32 +9513,8 @@ impl Campaign {
         let id = self.next_id();
         let name = format!("{} Army", ordinal(n));
         self.armies.push(Army {
-            id,
-            owner: pid,
-            name: name.clone(),
-            lat: m.at.0,
-            lon: m.at.1,
             men_k: 0.0,
             target_men_k: TARGET_ARMY_LEVY_K,
-            legacy_strength: None,
-            embarked: false,
-            waypoints: Vec::new(),
-            supply: SupplyStatus::Supplied(1.0),
-            in_combat: false,
-            landing_penalty_days: 0.0,
-            reinforce_k_per_day: 0.0,
-            pursue: None,
-            pursue_overland: false,
-            pursue_repath_cd: 0.0,
-            merge_into: None,
-            merge_repath_cd: 0.0,
-            order_cooldown: 0.0,
-            order_editable_day: default_editable_day(),
-            posture: UnitPosture::Hold,
-            entrenchment: 0.0,
-            vel_km_per_day: 0.0,
-            vel_bearing: 0.0,
-            auto_pursue_origin: None,
             muster: Some(ArmyMusterOrder {
                 city_id: m.city_id,
                 target_men_k: m.men_k,
@@ -9527,6 +9523,7 @@ impl Campaign {
                 paused: false,
                 stalled: false,
             }),
+            ..Army::new(id, pid, name.clone(), m.at.0, m.at.1, 0.0)
         });
         self.push_log(
             Some(pid),
@@ -9747,15 +9744,19 @@ impl Campaign {
                 city.name, sailors.available_k
             ));
         }
-        if p.treasury < FLEET_COST {
-            return Err(format!("Needs {FLEET_COST:.0} treasury (have {:.0})", p.treasury));
+        if city.is_restless() {
+            return Err(format!("{} is too restless to fit out a squadron", city.name));
+        }
+        let cost = self.fleet_price(pid);
+        if p.treasury < cost {
+            return Err(format!("Needs {cost:.0} treasury (have {:.0})", p.treasury));
         }
         Ok(FleetLaunch {
             port_id: city.id,
             port: city.name.clone(),
             water: (h.water_lat, h.water_lon),
             sailors,
-            cost: FLEET_COST,
+            cost,
         })
     }
 
@@ -9922,6 +9923,9 @@ impl Campaign {
         if a.is_mustering() || b.is_mustering() {
             return Err("Finish or deploy mustering armies before merging".into());
         }
+        if a.is_routing() || b.is_routing() {
+            return Err("Routing armies cannot merge until they rally".into());
+        }
         let d = great_circle_km(a.lat, a.lon, b.lat, b.lon);
         if d > MERGE_RADIUS_KM {
             return Err(format!("{} is {d:.0} km away (merge within {MERGE_RADIUS_KM:.0} km)", b.name));
@@ -9938,9 +9942,11 @@ impl Campaign {
         let moved_target = b_target * move_frac;
         let new_a_target = (a_target + moved_target).clamp(kept, MAX_CORPS_MEN_K);
         let new_b_target = (b_target - moved_target).clamp(rest, MAX_CORPS_MEN_K);
+        let morale = if kept > 1e-4 { (a.morale * a.men_k + b.morale * moved) / kept } else { a.morale };
         if let Some(x) = self.armies.iter_mut().find(|x| x.id == into) {
             x.men_k = kept;
             x.target_men_k = new_a_target;
+            x.morale = morale.clamp(0.0, 1.0);
         }
         if rest > ARMY_DISSOLVE_K {
             if let Some(x) = self.armies.iter_mut().find(|x| x.id == other) {
@@ -9980,6 +9986,9 @@ impl Campaign {
         if a.is_mustering() {
             return Err("Finish or deploy this mustering army before splitting".into());
         }
+        if a.is_routing() {
+            return Err(format!("{} is routing and cannot be split", a.name));
+        }
         if a.men_k < MIN_SPLIT_ARMY_K - 0.05 {
             return Err(format!("Need at least {MIN_SPLIT_ARMY_K:.0}k men to split ({} has {})", a.name, fmt_men(a.men_k)));
         }
@@ -10009,33 +10018,13 @@ impl Campaign {
             orig.merge_into = None;
         }
         self.armies.push(Army {
-            id: new_id,
-            owner: a.owner,
-            name: new_name.clone(),
-            lat: a.lat,
-            lon: a.lon,
-            men_k: detach,
             target_men_k: detach_target,
-            legacy_strength: None,
-            embarked: false,
-            waypoints: Vec::new(),
             supply: a.supply,
-            in_combat: false,
             landing_penalty_days: a.landing_penalty_days,
-            reinforce_k_per_day: 0.0,
-            pursue: None,
-            pursue_overland: false,
-            pursue_repath_cd: 0.0,
-            merge_into: None,
-            merge_repath_cd: 0.0,
-            order_cooldown: 0.0,
-            order_editable_day: default_editable_day(),
             posture: a.posture,
             entrenchment: a.entrenchment,
-            vel_km_per_day: 0.0,
-            vel_bearing: 0.0,
-            auto_pursue_origin: None,
-            muster: None,
+            morale: a.morale,
+            ..Army::new(new_id, a.owner, new_name.clone(), a.lat, a.lon, detach)
         });
         let pn = self.polity_name(a.owner).to_string();
         self.push_log(
@@ -10169,7 +10158,7 @@ impl Campaign {
     pub fn halt_unit(&mut self, unit: PursuitTarget) -> bool {
         match unit {
             PursuitTarget::Army(id) => {
-                if let Some(a) = self.armies.iter_mut().find(|a| a.id == id) {
+                if let Some(a) = self.armies.iter_mut().find(|a| a.id == id && !a.is_routing()) {
                     let had = !a.waypoints.is_empty() || a.pursue.is_some() || a.merge_into.is_some();
                     a.waypoints.clear();
                     a.pursue = None;
@@ -10291,6 +10280,9 @@ impl Campaign {
         enforce_cooldown: bool,
     ) -> Result<(), String> {
         let a = self.army(army_id).ok_or("No such army")?;
+        if a.is_routing() {
+            return Err(format!("{} is routing ({:.0} d until it rallies)", a.name, a.routing_days.ceil()));
+        }
         if a.is_mustering() && a.men_k <= ARMY_DISSOLVE_K + 0.1 {
             return Err(format!(
                 "Wait until at least {:.1}k men have mustered before marching",
@@ -10481,6 +10473,9 @@ impl Campaign {
         enforce_cooldown: bool,
     ) -> Result<(), String> {
         let a = self.army(army_id).ok_or("No such army")?;
+        if a.is_routing() {
+            return Err(format!("{} is routing ({:.0} d until it rallies)", a.name, a.routing_days.ceil()));
+        }
         if enforce_cooldown {
             self.check_order_ready(a.order_cooldown, a.order_editable_day)?;
         }
@@ -11011,7 +11006,7 @@ impl Campaign {
                 if a.embarked {
                     (eff.fleet_speed_km_per_day * crate::pathfind::CONVOY_SPEED_FACTOR).max(10.0)
                 } else {
-                    let combat_mult = if a.in_combat { ARMY_COMBAT_SPEED_MULT } else { 1.0 };
+                    let combat_mult = if a.in_combat && !a.is_routing() { ARMY_COMBAT_SPEED_MULT } else { 1.0 };
                     (eff.army_speed_km_per_day * 0.80 * a.supply.speed_mult() * combat_mult).max(5.0)
                 }
             }),
@@ -11114,6 +11109,9 @@ impl Campaign {
         overland: bool,
     ) -> Result<String, String> {
         let a = self.army(army_id).ok_or("No such army")?;
+        if a.is_routing() {
+            return Err(format!("{} is routing ({:.0} d until it rallies)", a.name, a.routing_days.ceil()));
+        }
         let (owner, aname, apos, a_emb) = (a.owner, a.name.clone(), (a.lat, a.lon), a.embarked);
         if matches!(target, PursuitTarget::Fleet(_)) {
             return Err("Armies cannot chase fleets: send a squadron".into());
@@ -11288,6 +11286,7 @@ impl Campaign {
             .filter(|a| {
                 a.posture == UnitPosture::Engage
                     && a.pursue.is_none()
+                    && !a.is_routing()
                     && !a.embarked
                     && a.landing_penalty_days <= 0.0
                     && a.merge_into.is_none()
@@ -11673,6 +11672,8 @@ impl Campaign {
         self.update_entrenchment(dt);
         self.resolve_scout_contacts(snapshot, dt);
         self.resolve_captures(snapshot, dt);
+        self.step_unrest(dt);
+        self.step_morale(dt);
         self.step_construction(dt, world);
         self.step_army_musters(dt, snapshot);
         self.scan_player_threats(snapshot);
@@ -11716,6 +11717,10 @@ impl Campaign {
             self.refresh_polity_intel(snapshot, pid);
         }
         self.sync_peak_stats();
+        let whole_days = (self.sim_days.floor() - day_before.floor()) as f32;
+        if whole_days > 0.0 {
+            self.step_supremacy(whole_days);
+        }
         if self.sim_days as f32 >= self.history.next_sample_day {
             self.record_history_sample();
             let step = self.history.sample_interval_days.max(1.0);
@@ -11900,7 +11905,7 @@ impl Campaign {
                     });
                     let (rmult, min_cond) = eff.road_profile.for_byte(rbyte);
                     let cond = world.land_cond_at(a.lat, a.lon).max(0.05).max(min_cond);
-                    let combat_mult = if a.in_combat { ARMY_COMBAT_SPEED_MULT } else { 1.0 };
+                    let combat_mult = if a.in_combat && !a.is_routing() { ARMY_COMBAT_SPEED_MULT } else { 1.0 };
                     eff.army_speed_km_per_day * (0.35 + 0.65 * cond) * a.supply.speed_mult() * rmult * combat_mult
                 };
                 let km = speed * budget_days;
@@ -12092,7 +12097,7 @@ impl Campaign {
                 }
                 SupplyStatus::Strained(_) => 0.003 * a.men_k * dt,
                 SupplyStatus::CutOff => (0.025 * a.men_k + 0.2) * dt,
-            };
+            } * effects.get(a.owner).map_or(1.0, |e| e.attrition_mult);
             let lost = lost.min(a.men_k);
             a.men_k -= lost;
             if let Some(d) = dead.get_mut(a.owner) {
@@ -12296,6 +12301,7 @@ impl Campaign {
                 defense_parts[j] = Some(self.defense_at_parts(world, snap, b.owner, b.lat, b.lon));
             }
         }
+        let flanked = self.flanked_armies(&army_pairs);
         for (i, j) in army_pairs {
             let (a, b) = (&self.armies[i], &self.armies[j]);
             army_fight[i] = true;
@@ -12322,8 +12328,10 @@ impl Campaign {
             };
             // Losses (k men / day) scale with the enemy's men, firepower tech, and supply,
             // divided by the defender's terrain, fortress/entrenchment, and home-ground bonus.
-            let dj = 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * share_ij / def_j * dt;
-            let di = 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * share_ji / def_i * dt;
+            let fire_a = 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * a.morale_mult();
+            let fire_b = 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * b.morale_mult();
+            let dj = fire_a * share_ij / def_j * Self::vulnerability(b, flanked[j], ea.flank_mult) * dt;
+            let di = fire_b * share_ji / def_i * Self::vulnerability(a, flanked[i], eb.flank_mult) * dt;
             army_dmg[j] += dj;
             army_dmg[i] += di;
             if a.owner < MAX_POLITIES {
@@ -12439,7 +12447,7 @@ impl Campaign {
             let cu = latlon_to_unit(c.lat, c.lon);
             besiegers.clear();
             for (idx, a) in self.armies.iter().enumerate() {
-                if !a.embarked && at_war(c.owner, a.owner) && cu.dot(army_u[idx]) > cos_capture {
+                if !a.embarked && !a.is_routing() && at_war(c.owner, a.owner) && cu.dot(army_u[idx]) > cos_capture {
                     besiegers.push(idx);
                 }
             }
@@ -12494,6 +12502,7 @@ impl Campaign {
         let mut dead = vec![0.0f32; self.polities.len()];
         let mut kills = vec![0.0f32; self.polities.len()];
         let np = self.polities.len().min(MAX_POLITIES);
+        let mut kill_points: Vec<(usize, usize, f32)> = Vec::new();
         for (i, a) in self.armies.iter_mut().enumerate() {
             a.in_combat = army_fight[i];
             let lost = army_dmg[i].min(a.men_k.max(0.0));
@@ -12507,7 +12516,11 @@ impl Campaign {
             if army_dmg[i] > 1e-6 && total_lost > 0.0 {
                 let inv = total_lost / army_dmg[i];
                 for att in 0..np {
-                    kills[att] += army_dmg_by[i][att] * inv;
+                    let k = army_dmg_by[i][att] * inv;
+                    if k > 0.0 {
+                        kills[att] += k;
+                        kill_points.push((att, a.owner, k));
+                    }
                 }
             }
         }
@@ -12532,6 +12545,10 @@ impl Campaign {
             p.stats.kills_k += k;
         }
         self.pulses.extend(pulses);
+        for (att, victim, k) in kill_points {
+            self.add_kill_points(att, victim, k);
+        }
+        self.resolve_morale(world, &army_dmg, &army_dmg_by, &flanked);
 
         // Casualties (preserve unengaged armies actively mustering from 0k up to target).
         let dead_armies: Vec<(usize, String, bool, (f32, f32))> = self
@@ -12602,7 +12619,7 @@ impl Campaign {
         let land_armies: Vec<(usize, Vec3, f32)> = self
             .armies
             .iter()
-            .filter(|a| !a.embarked && a.owner < n)
+            .filter(|a| !a.embarked && !a.is_routing() && a.owner < n)
             .map(|a| (a.owner, latlon_to_unit(a.lat, a.lon), a.men_k))
             .collect();
         let cos_capture = (CAPTURE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
@@ -12685,18 +12702,12 @@ impl Campaign {
             let old = self.cities[i].owner;
             let was_capital = self.cities[i].is_capital;
             let was_port = self.cities[i].is_port();
+            let points = 10.0 * self.cities[i].size + if was_capital { 15.0 } else { 0.0 };
+            self.add_war_points(att, old, points);
             {
                 let c = &mut self.cities[i];
-                c.owner = att;
-                c.is_capital = false;
+                c.occupy(att);
                 c.size = (c.size * 0.85).max(CITY_SIZE_MIN);
-                c.siege = 0.0;
-                c.siege_by = None;
-                c.building_in_progress = None;
-                c.building_queue.clear();
-                if let Some(h) = &mut c.harbour {
-                    h.incoming_lane_feed = 0.0;
-                }
                 // Breaching walls on capture: Bastion downgrades to Fortress, Fortress & Coastal Battery demolished.
                 if c.has_building(CityBuilding::Bastion) {
                     c.buildings.retain(|&b| b != CityBuilding::Bastion && b != CityBuilding::HarbourFort);
@@ -12852,6 +12863,8 @@ impl Campaign {
                 upkeep += CITY_BASE_UPKEEP + 0.02 * c.size + c.building_upkeep();
                 market_tax += c.market_tax();
             }
+            let eff = p.tech.effects();
+            market_tax *= eff.market_mult;
             upkeep += self
                 .roads
                 .iter()
@@ -12862,7 +12875,10 @@ impl Campaign {
                 upkeep += p.tech.funding.gold_per_day();
             }
             p.upkeep = upkeep;
-            p.net_income = p.harvest_income + p.trade_income + market_tax - upkeep;
+            p.gross_income = p.harvest_income + p.trade_income + market_tax + stakes::CROWN_REVENUE;
+            p.admin_cost = stakes::administration_cost(p.gross_income, eff.admin_mult);
+            p.graft = stakes::GRAFT_RATE * (p.treasury - stakes::hoard_cap(p.gross_income)).max(0.0);
+            p.net_income = p.gross_income - upkeep - p.admin_cost - p.graft;
             if dt > 0.0 {
                 p.treasury += p.net_income * dt;
                 let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
@@ -12870,7 +12886,7 @@ impl Campaign {
                 p.stats.total_sea_trade_gold += sea_trade * dt;
                 p.stats.total_land_trade_gold += p.overland_trade_income.max(0.0) * dt;
                 p.stats.total_market_gold += market_tax.max(0.0) * dt;
-                p.stats.total_upkeep_gold += upkeep.max(0.0) * dt;
+                p.stats.total_upkeep_gold += (upkeep + p.admin_cost + p.graft).max(0.0) * dt;
                 p.stats.peak_net_income = p.stats.peak_net_income.max(p.net_income);
                 p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
             }
@@ -13071,6 +13087,9 @@ impl Campaign {
     /// and tech lead) after day 120. Surviving rivals naturally pivot pressure toward
     /// the hegemon instead of bleeding each other.
     fn ai_hegemon(&self) -> Option<usize> {
+        if let Some(claim) = self.supremacy {
+            return Some(claim.polity);
+        }
         if self.sim_days < 120.0 {
             return None;
         }
@@ -13212,6 +13231,7 @@ impl Campaign {
                                 created_day: self.sim_days,
                                 expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
                                 reason: reason.clone(),
+                                terms: PeaceTerms::default(),
                             });
                             self.push_log(
                                 Some(a),
@@ -13291,6 +13311,7 @@ impl Campaign {
                                 created_day: self.sim_days,
                                 expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
                                 reason: format!("Unite in a Grand Coalition to halt {hnm}'s expansion"),
+                                terms: PeaceTerms::default(),
                             });
                             let anm = self.polity_name(a).to_string();
                             self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
@@ -13334,6 +13355,7 @@ impl Campaign {
                             created_day: self.sim_days,
                             expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
                             reason: format!("Unite in a Grand Coalition to halt {hnm}'s expansion"),
+                            terms: PeaceTerms::default(),
                         });
                         let anm = self.polity_name(a).to_string();
                         self.push_log(Some(a), format!("{anm} sends a dispatch proposing a Grand Coalition against {hnm}!"));
@@ -13384,6 +13406,7 @@ impl Campaign {
                                 created_day: self.sim_days,
                                 expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
                                 reason: format!("Mutual defense, shared vision, and allied maritime trade (opinion {op:+.0})"),
+                                terms: PeaceTerms::default(),
                             });
                             self.push_log(Some(a), format!("{anm} offers an Alliance! Open Diplomacy [D] to respond."));
                             break;
@@ -13454,7 +13477,7 @@ impl Campaign {
             }
         }
 
-        // 3. War exhaustion peace treaties.
+        // 3. Peace treaties: exhausted realms sue for peace, clear winners dictate terms.
         for a in 0..n {
             if self.polities[a].is_player || !self.polities[a].alive {
                 continue;
@@ -13462,39 +13485,36 @@ impl Campaign {
             let exhausted = self.polities[a].manpower_health() < 0.42
                 || (self.polities[a].treasury < 8.0 && self.polities[a].net_income < 0.0)
                 || self.enemies_of(a).len() >= 2;
-            if !exhausted {
-                continue;
-            }
             for b in 0..n {
-                if a == b || !self.polities[b].alive || !self.are_at_war(a, b) {
+                if a == b || !self.polities[b].alive || !self.are_at_war(a, b) || self.war_age(a, b) < 80.0 {
                     continue;
                 }
-                let war_age = (self.sim_days - self.relations[a][b].changed_day).max(0.0);
-                if war_age < 80.0 {
+                // Nobody lets a realm on the brink of supremacy off the hook lightly.
+                if self.is_supremacy_claimant(b) && self.polities[a].manpower_health() > 0.25 {
+                    continue;
+                }
+                let winning = self.war_score(a, b) >= 30.0;
+                if !exhausted && !winning && self.war_age(a, b) < 400.0 {
                     continue;
                 }
                 if self.polities[b].is_player {
-                    if !has_prop(&self.proposals, a, b)
-                        && prop_count_for(&self.proposals, b) < MAX_PLAYER_PROPOSALS
-                        && self.rand() < 0.30
+                    if has_prop(&self.proposals, a, b)
+                        || prop_count_for(&self.proposals, b) >= MAX_PLAYER_PROPOSALS
+                        || self.rand() >= 0.30
                     {
-                        let id = self.next_id();
+                        continue;
+                    }
+                    let terms = self.suggest_peace_terms(a, b);
+                    if self.propose_peace(a, b, terms).is_ok() {
                         let anm = self.polity_name(a).to_string();
-                        self.proposals.push(DipProposal {
-                            id,
-                            from: a,
-                            to: b,
-                            kind: ProposalKind::Peace,
-                            created_day: self.sim_days,
-                            expires_day: self.sim_days + PROPOSAL_EXPIRY_DAYS,
-                            reason: format!("War exhaustion after {war_age:.0} days ({TRUCE_DAYS:.0}d truce)"),
-                        });
                         self.push_log(Some(a), format!("{anm} sends a peace envoy! Open Diplomacy [D] to respond."));
                         break;
                     }
-                } else if a < b && self.rand() < 0.25 {
-                    let _ = self.offer_peace(a, b);
-                    break;
+                } else if self.rand() < 0.15 {
+                    let terms = self.suggest_peace_terms(a, b);
+                    if self.propose_peace(a, b, terms).is_ok() {
+                        break;
+                    }
                 }
             }
         }
@@ -13522,85 +13542,35 @@ impl Campaign {
             || p.tech.progress_rp < 15.0
             || ((at_war || under_threat)
                 && p.tech.progress_rp < 40.0
-                && !matches!(
-                    p.tech.active,
-                    Some(TechId::Artillery | TechId::Rifling | TechId::CombinedArms)
-                ));
+                && !p.tech.active.is_some_and(|t| t.branch() == crate::tech::TechBranch::Warfare));
         if can_steer {
-            let pref: &[TechId] = match (at_war || under_threat, maritime) {
-                (true, true) => &[
-                    TechId::Artillery,
-                    TechId::Cartography,
-                    TechId::ImperialRoads,
-                    TechId::Rifling,
-                    TechId::Steamships,
-                    TechId::Semaphore,
-                    TechId::Railways,
-                    TechId::Telegraph,
-                    TechId::Spyglass,
-                    TechId::Rangefinders,
-                    TechId::CombinedArms,
-                    TechId::Motorization,
-                    TechId::Radio,
-                    TechId::BlueWater,
-                    TechId::AerialRecon,
-                ],
-                (true, false) => &[
-                    TechId::Artillery,
-                    TechId::ImperialRoads,
-                    TechId::Rifling,
-                    TechId::Cartography,
-                    TechId::Railways,
-                    TechId::Semaphore,
-                    TechId::Telegraph,
-                    TechId::Spyglass,
-                    TechId::CombinedArms,
-                    TechId::Motorization,
-                    TechId::Steamships,
-                    TechId::Rangefinders,
-                    TechId::Radio,
-                    TechId::AerialRecon,
-                    TechId::BlueWater,
-                ],
-                (false, true) => &[
-                    TechId::Cartography,
-                    TechId::ImperialRoads,
-                    TechId::Semaphore,
-                    TechId::Railways,
-                    TechId::Steamships,
-                    TechId::Telegraph,
-                    TechId::Artillery,
-                    TechId::Spyglass,
-                    TechId::Rifling,
-                    TechId::Rangefinders,
-                    TechId::BlueWater,
-                    TechId::Motorization,
-                    TechId::Radio,
-                    TechId::CombinedArms,
-                    TechId::AerialRecon,
-                ],
-                (false, false) => &[
-                    TechId::ImperialRoads,
-                    TechId::Cartography,
-                    TechId::Semaphore,
-                    TechId::Railways,
-                    TechId::Telegraph,
-                    TechId::Artillery,
-                    TechId::Rifling,
-                    TechId::Spyglass,
-                    TechId::Motorization,
-                    TechId::Steamships,
-                    TechId::CombinedArms,
-                    TechId::Radio,
-                    TechId::Rangefinders,
-                    TechId::AerialRecon,
-                    TechId::BlueWater,
-                ],
+            use crate::tech::TechBranch::*;
+            let warring = at_war || under_threat;
+            let weight = |t: TechId| -> f32 {
+                match (t.branch(), warring, maritime) {
+                    (Warfare, true, _) => 3.2,
+                    (Maritime, true, true) => 1.7,
+                    (Maritime, true, false) => 0.8,
+                    (Logistics, true, _) => 1.7,
+                    (Signaling, true, _) => 1.2,
+                    (Optics, true, _) => 1.0,
+                    (Administration, true, _) => 1.0,
+                    (Maritime, false, true) => 2.4,
+                    (Maritime, false, false) => 1.4,
+                    (Logistics, false, true) => 1.6,
+                    (Logistics, false, false) => 2.4,
+                    (Administration, false, _) => 1.7,
+                    (Signaling, false, _) => 1.1,
+                    (Warfare, false, _) => 1.2,
+                    (Optics, false, _) => 0.9,
+                }
             };
-            let pick = pref
-                .iter()
-                .copied()
-                .find(|&t| self.polities[pid].tech.can_research(t));
+            // Cheapest reachable tech for what it is worth to this realm right now.
+            let pick = self.polities[pid]
+                .tech
+                .available()
+                .into_iter()
+                .min_by(|&a, &b| (a.cost_rp() / weight(a)).total_cmp(&(b.cost_rp() / weight(b))));
             self.polities[pid].tech.active = pick;
         }
 
@@ -13609,12 +13579,14 @@ impl Campaign {
             .cities
             .iter()
             .any(|c| c.owner == pid && c.has_or_building(CityBuilding::University));
+        let extra_slots = self.polity_effects(pid).extra_slots;
         let can_build_first_uni = !has_uni
             && self.cities.iter().any(|c| {
                 c.owner == pid
                     && !c.is_under_construction()
                     && c.building_in_progress.is_none()
                     && c.siege <= 0.0
+                    && c.has_free_slot(extra_slots)
                     && c.size + 1e-4 >= CityBuilding::University.min_city_size()
             });
         let want_funding = if self.polities[pid].tech.active.is_none() {
@@ -13624,6 +13596,8 @@ impl Campaign {
         } else if can_build_first_uni && treasury < 130.0 {
             // Save for the first University before spending 1.5g/d on patronage: better RP/gold.
             ResearchFunding::None
+        } else if base_net >= 14.0 && treasury >= 350.0 {
+            ResearchFunding::National
         } else if (base_net >= 6.8 && treasury >= 220.0) || (base_net >= 5.2 && treasury >= 420.0) {
             ResearchFunding::Crash
         } else if (base_net >= 3.5 && treasury >= 145.0) || (base_net >= 2.5 && treasury >= 280.0) {
@@ -13716,6 +13690,8 @@ impl Campaign {
             let base_net = p.net_income + cur_fund_cost;
             let health = p.manpower_health();
             let eff = self.polity_effects(pid);
+            let price = self.price_mult(pid);
+            let roomy = |c: &City| c.has_free_slot(eff.extra_slots) && !c.is_restless();
             let has_carto = p.tech.has(TechId::Cartography);
             let has_artillery = p.tech.has(TechId::Artillery);
             let techs_remaining = TechId::ALL.len().saturating_sub(p.tech.unlocked.len());
@@ -13739,6 +13715,7 @@ impl Campaign {
                             c.owner == pid
                                 && !c.is_under_construction()
                                 && c.building_in_progress.is_none()
+                        && roomy(c)
                                 && c.siege <= 0.0
                                 && !c.has_building(CityBuilding::University)
                                 && c.size + 1e-4 >= CityBuilding::University.min_city_size()
@@ -13750,7 +13727,7 @@ impl Campaign {
                             eff.university_rp * scale * UNIVERSITY_DIMINISHING_FACTOR.powi(unis as i32);
                         let val = marginal_rp * 2.6 - CityBuilding::University.upkeep();
                         if val > 0.10 {
-                            let cost = CityBuilding::University.cost();
+                            let cost = CityBuilding::University.cost() * price;
                             cands.push(Cand {
                                 roi: val / cost,
                                 cost,
@@ -13769,6 +13746,7 @@ impl Campaign {
                     c.owner == pid
                         && !c.is_under_construction()
                         && c.building_in_progress.is_none()
+                        && roomy(c)
                         && c.siege <= 0.0
                         && !c.has_building(CityBuilding::Market)
                         && c.size + 1e-4 >= CityBuilding::Market.min_city_size()
@@ -13781,7 +13759,7 @@ impl Campaign {
                     }
                 }
                 if let Some((cid, val)) = best_mkt {
-                    let cost = CityBuilding::Market.cost();
+                    let cost = CityBuilding::Market.cost() * price;
                     cands.push(Cand {
                         roi: val / cost,
                         cost,
@@ -13799,6 +13777,7 @@ impl Campaign {
                         && !c.is_under_construction()
                         && c.is_port()
                         && c.building_in_progress.is_none()
+                        && roomy(c)
                         && c.siege <= 0.0
                         && !c.has_building(CityBuilding::CustomHouse)
                 }) {
@@ -13810,7 +13789,7 @@ impl Campaign {
                     }
                 }
                 if let Some((cid, val)) = best_ch {
-                    let cost = CityBuilding::CustomHouse.cost();
+                    let cost = CityBuilding::CustomHouse.cost() * price;
                     cands.push(Cand {
                         roi: val / cost,
                         cost,
@@ -14012,6 +13991,7 @@ impl Campaign {
                     c.owner == pid
                         && !c.is_under_construction()
                         && c.building_in_progress.is_none()
+                        && roomy(c)
                         && c.siege <= 0.0
                         && !c.has_building(CityBuilding::Granary)
                         && c.size + 1e-4 >= CityBuilding::Granary.min_city_size()
@@ -14023,7 +14003,7 @@ impl Campaign {
                     }
                 }
                 if let Some((cid, val)) = best_grn {
-                    let cost = CityBuilding::Granary.cost();
+                    let cost = CityBuilding::Granary.cost() * price;
                     cands.push(Cand {
                         roi: val / cost,
                         cost,
@@ -14045,7 +14025,7 @@ impl Campaign {
                 let mut best_fort: Option<(u32, CityBuilding, f32)> = None;
                 let mut best_depot: Option<(u32, f32)> = None;
                 for c in self.cities.iter().filter(|c| {
-                    c.owner == pid && !c.is_under_construction() && c.building_in_progress.is_none() && c.siege <= 0.0
+                    c.owner == pid && !c.is_under_construction() && c.building_in_progress.is_none() && c.siege <= 0.0 && !c.is_restless()
                 }) {
                     let cu = latlon_to_unit(c.lat, c.lon);
                     let max_dot = rival_sites_u
@@ -14063,24 +14043,24 @@ impl Campaign {
                     } else {
                         0.35
                     };
-                    if !c.has_building(CityBuilding::Fortress) {
+                    if !c.has_building(CityBuilding::Fortress) && roomy(c) {
                         let val = (0.24 + 0.20 * border_urg) * war_mult - CityBuilding::Fortress.upkeep();
-                        let roi = val / CityBuilding::Fortress.cost();
+                        let roi = val / (CityBuilding::Fortress.cost() * price);
                         if val > 0.08 && best_fort.map_or(true, |b| roi > b.2) {
                             best_fort = Some((c.id, CityBuilding::Fortress, roi));
                         }
-                    } else if has_artillery && !c.has_building(CityBuilding::Bastion) {
+                    } else if has_artillery && c.has_building(CityBuilding::Fortress) && !c.has_building(CityBuilding::Bastion) {
                         let val = (0.34 + 0.24 * border_urg) * war_mult - CityBuilding::Bastion.upkeep();
-                        let roi = val / CityBuilding::Bastion.cost();
+                        let roi = val / (CityBuilding::Bastion.cost() * price);
                         if val > 0.08 && best_fort.map_or(true, |b| roi > b.2) {
                             best_fort = Some((c.id, CityBuilding::Bastion, roi));
                         }
                     }
-                    if (at_war || health < 0.78) && !c.has_building(CityBuilding::Depot) {
+                    if (at_war || health < 0.78) && !c.has_building(CityBuilding::Depot) && roomy(c) {
                         let strain = (1.0 - health).clamp(0.0, 1.0);
                         let val = (0.14 + 0.18 * strain + 0.08 * border_urg) * war_mult
                             - CityBuilding::Depot.upkeep();
-                        let roi = val / CityBuilding::Depot.cost();
+                        let roi = val / (CityBuilding::Depot.cost() * price);
                         if val > 0.08 && best_depot.map_or(true, |b| roi > b.1) {
                             best_depot = Some((c.id, roi));
                         }
@@ -14089,7 +14069,7 @@ impl Campaign {
                 if let Some((cid, b, roi)) = best_fort {
                     cands.push(Cand {
                         roi,
-                        cost: b.cost(),
+                        cost: b.cost() * price,
                         can_save: under_threat || at_war,
                         kind: AiInvestment::CityUpgrade(cid, b),
                     });
@@ -14097,7 +14077,7 @@ impl Campaign {
                 if let Some((cid, roi)) = best_depot {
                     cands.push(Cand {
                         roi,
-                        cost: CityBuilding::Depot.cost(),
+                        cost: CityBuilding::Depot.cost() * price,
                         can_save: false,
                         kind: AiInvestment::CityUpgrade(cid, CityBuilding::Depot),
                     });
@@ -14119,6 +14099,7 @@ impl Campaign {
                                 && !c.is_under_construction()
                                 && c.is_port()
                                 && c.building_in_progress.is_none()
+                        && roomy(c)
                                 && c.siege <= 0.0
                                 && !c.has_building(CityBuilding::Drydock)
                         })
@@ -14130,8 +14111,8 @@ impl Campaign {
                                 - CityBuilding::Drydock.upkeep();
                             if val > 0.08 {
                                 cands.push(Cand {
-                                    roi: val / CityBuilding::Drydock.cost(),
-                                    cost: CityBuilding::Drydock.cost(),
+                                    roi: val / (CityBuilding::Drydock.cost() * price),
+                                    cost: CityBuilding::Drydock.cost() * price,
                                     can_save: false,
                                     kind: AiInvestment::CityUpgrade(cid, CityBuilding::Drydock),
                                 });
@@ -14145,6 +14126,7 @@ impl Campaign {
                         && !c.is_under_construction()
                         && c.is_port()
                         && c.building_in_progress.is_none()
+                        && roomy(c)
                         && c.siege <= 0.0
                         && !c.has_building(CityBuilding::HarbourFort)
                 }) {
@@ -14159,7 +14141,7 @@ impl Campaign {
                     }
                     let val = (0.14 + 0.22 * trade_v.min(1.2) + 0.25 * h.blockade) * war_mult
                         - CityBuilding::HarbourFort.upkeep();
-                    let roi = val / CityBuilding::HarbourFort.cost();
+                    let roi = val / (CityBuilding::HarbourFort.cost() * price);
                     if val > 0.08 && best_hfort.map_or(true, |b| roi > b.1) {
                         best_hfort = Some((c.id, roi));
                     }
@@ -14167,7 +14149,7 @@ impl Campaign {
                 if let Some((cid, roi)) = best_hfort {
                     cands.push(Cand {
                         roi,
-                        cost: CityBuilding::HarbourFort.cost(),
+                        cost: CityBuilding::HarbourFort.cost() * price,
                         can_save: false,
                         kind: AiInvestment::CityUpgrade(cid, CityBuilding::HarbourFort),
                     });
@@ -14176,24 +14158,24 @@ impl Campaign {
 
             // G. Territorial expansion (new inland & coastal Cities) competing cleanly on ROI.
             if allow_expand && !under_threat && !expanded_this_turn {
-                if treasury >= CITY_COST && my_city_count < 28 {
+                if treasury >= CITY_COST * price && my_city_count < 28 {
                     if let Some((la, lo, daily_val)) = self.ai_city_site(world, snap, pid, my_cities, outlook_ctx) {
                         if daily_val > 0.08 {
                             cands.push(Cand {
-                                roi: daily_val / CITY_COST,
-                                cost: CITY_COST,
+                                roi: daily_val / (CITY_COST * price),
+                                cost: CITY_COST * price,
                                 can_save: false,
                                 kind: AiInvestment::FoundCity(la, lo),
                             });
                         }
                     }
                 }
-                if treasury >= CITY_COST && my_port_count < 10 && my_city_count < 28 {
+                if treasury >= CITY_COST * price && my_port_count < 10 && my_city_count < 28 {
                     if let Some((la, lo, daily_val)) = self.ai_port_site(world, snap, pid, my_cities) {
                         if daily_val > 0.08 {
                             cands.push(Cand {
-                                roi: daily_val / CITY_COST,
-                                cost: CITY_COST,
+                                roi: daily_val / (CITY_COST * price),
+                                cost: CITY_COST * price,
                                 can_save: false,
                                 kind: AiInvestment::FoundCity(la, lo),
                             });
@@ -14471,7 +14453,10 @@ impl Campaign {
         let treasury = self.polities[pid].treasury;
         let net = self.polities[pid].net_income;
         let health = self.polities[pid].manpower_health();
-        let peace_army_cap = (1 + (my_cities.len() + 1) / 2).clamp(2, 6) + usize::from(treasury > 340.0);
+        let peace_army_cap = (1 + (my_cities.len() + 1) / 2).clamp(2, 6)
+            + usize::from(treasury > 340.0)
+            // Realms with gold to burn keep larger standing armies.
+            + ((treasury - 700.0) / 500.0).clamp(0.0, 4.0) as usize;
         let war_army_cap = (my_cities.len() + 2).clamp(3, 10);
         let peace_fleet_cap = (1 + my_ports.len() / 2).clamp(1, 4);
         let war_fleet_cap = (my_ports.len() + 2).clamp(2, 8);
@@ -14486,7 +14471,7 @@ impl Campaign {
             && treasury > ARMY_COST + reserve
             && (army_headroom || existential || war_emergency)
             && (war_emergency || under_threat || at_war || watch_men > my_total_men || roll < 0.55);
-        let fleet_funds = treasury > FLEET_COST + 0.4 * reserve;
+        let fleet_funds = treasury > self.fleet_price(pid) + 0.4 * reserve;
         let allow_more_fleets = (escort && my_fleets < war_fleet_cap)
             || (at_war && !holding_for_econ && my_fleets < war_fleet_cap)
             || (!at_war && !holding_for_econ && my_fleets < peace_fleet_cap);
@@ -14536,7 +14521,7 @@ impl Campaign {
         }
 
         // ---- 2. Coordinated Theater Army Orders (multi-order per turn!) ----
-        let mut assigned: Vec<u32> = Vec::new();
+        let mut assigned: Vec<u32> = self.ai_garrison_cities(world, snap, pid);
         let mut routes_used: usize = 0;
 
         // 2a-0. Abort unsafe pre-embarkation marches & evade enemy fleets with embarked convoys.
@@ -15202,12 +15187,13 @@ impl Campaign {
             .armies
             .iter()
             .filter(|a| a.owner == pid && !a.embarked && !a.in_combat && !a.is_mustering() && a.men_k < 18.0)
+            .filter(|a| !self.is_garrison(a))
             .map(|a| (a.id, a.men_k))
             .find_map(|(id, men)| {
                 let partner = self
                     .merge_candidates(id)
                     .into_iter()
-                    .filter_map(|o| self.army(o).map(|b| (o, b.men_k)))
+                    .filter_map(|o| self.army(o).filter(|b| !b.is_routing() && !self.is_garrison(b)).map(|b| (o, b.men_k)))
                     .filter(|&(_, m)| {
                         m < MAX_CORPS_MEN_K - 0.5 && (men < 10.0 || (m <= 18.0 && men + m <= MAX_CORPS_MEN_K))
                     })
@@ -15799,12 +15785,12 @@ fn build_snap_cells(world: &ContinuumWorld) -> Vec<SnapCell> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::OnceLock;
 
-    fn world() -> &'static ContinuumWorld {
+    pub(crate) fn world() -> &'static ContinuumWorld {
         static W: OnceLock<ContinuumWorld> = OnceLock::new();
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
@@ -17767,6 +17753,7 @@ mod tests {
             created_day: c.sim_days,
             expires_day: c.sim_days + PROPOSAL_EXPIRY_DAYS,
             reason: "Test demand".into(),
+            terms: PeaceTerms::default(),
         });
         c.decline_proposal(pid2).unwrap();
         assert_eq!(c.dip_state(0, brit), DipState::Peace);
@@ -17785,6 +17772,7 @@ mod tests {
             created_day: c.sim_days - 45.0,
             expires_day: c.sim_days + 0.1,
             reason: "Expiring demand".into(),
+            terms: PeaceTerms::default(),
         });
         let snap = FieldSnapshot::new();
         c.tick(0.5, w, &snap);
@@ -18082,6 +18070,9 @@ mod tests {
         c.polities[0].treasury = 500.0;
         let paris_id = c.cities.iter().find(|x| x.name == "Paris").unwrap().id;
         let marseille_id = c.port_cities().find(|x| x.name == "Marseille").unwrap().id;
+        for city in &mut c.cities {
+            city.size = city.size.max(2.2); // room for every upgrade below
+        }
 
         // University increases research output once built; Bastion requires Fortress + Artillery tech.
         let (b0, u0, _) = c.polity_research_rate(0);
@@ -18145,13 +18136,13 @@ mod tests {
         assert!(b + u + f > 3.5, "Capital + Uni + Crash patronage should exceed 3.5 RP/d, got {}", b + u + f);
 
         let snap = owned_snapshot(0, 1.0);
-        // Tick ~115 days -> unlocks at least 3 Tier-1 techs and organically enters Napoleonic epoch!
-        for _ in 0..115 {
+        // Tick ~200 days -> unlocks at least 4 Tier-1 techs and organically enters Napoleonic epoch!
+        for _ in 0..200 {
             c.tick(1.0, w, &snap);
         }
         assert!(
-            c.polities[0].tech.unlocked.len() >= 3,
-            "Expected >= 3 techs unlocked, got {:?}",
+            c.polities[0].tech.unlocked.len() >= 4,
+            "Expected >= 4 techs unlocked, got {:?}",
             c.polities[0].tech.unlocked
         );
         assert!(c.polity_era(0).index() >= Era::Napoleonic.index());
@@ -18159,7 +18150,7 @@ mod tests {
     }
 
     #[test]
-    fn two_universities_pace_tech_tree_near_five_years_with_diminishing_returns() {
+    fn two_universities_pace_tech_tree_near_fourteen_years_with_diminishing_returns() {
         let w = world();
         let mut c = Campaign::new(w, Era::Ancient, "Europe & Med");
         c.polities[0].treasury = 1000.0;
@@ -18193,16 +18184,16 @@ mod tests {
             raw_2nd * UNIVERSITY_DIMINISHING_FACTOR
         );
 
-        // Simulate pure research cadence for 2 Universities (no patronage) from Ancient -> all 15 techs.
+        // Simulate pure research cadence for 2 Universities (no patronage) from Ancient -> the full tree.
         let mut days = 0.0_f32;
-        while c.polities[0].tech.unlocked.len() < TechId::ALL.len() && days < 3000.0 {
+        while c.polities[0].tech.unlocked.len() < TechId::ALL.len() && days < 8000.0 {
             c.step_research(1.0);
             days += 1.0;
         }
         assert_eq!(c.polities[0].tech.unlocked.len(), TechId::ALL.len());
         assert!(
-            (1600.0..=2050.0).contains(&days),
-            "2 typical Universities should clear all 15 techs near ~5 years (1825d), got {days:.0}d"
+            (4600.0..=5400.0).contains(&days),
+            "2 typical Universities should clear the tree near ~14 years (5000d), got {days:.0}d"
         );
 
         // 3rd University adds strictly positive output, scaled by decay^2.
@@ -18632,10 +18623,10 @@ mod tests {
             "Stationary supplied corps should reach full entrenchment, got {}",
             c.army(aid).unwrap().entrenchment
         );
-        // Rail era has Rifling unlocked -> cap should be 0.85!
+        // Rail era has Rifling and Machine Guns unlocked -> cap should be 1.00.
         assert!(
-            (c.army_entrench_bonus(c.army(aid).unwrap()) - 0.85).abs() < 0.02,
-            "Rifling entrenchment bonus should be ~0.85"
+            (c.army_entrench_bonus(c.army(aid).unwrap()) - 1.00).abs() < 0.02,
+            "Machine Guns entrenchment bonus should be ~1.00"
         );
 
         // 2. Cutting off supply erodes entrenchment instead of digging.
@@ -19666,7 +19657,7 @@ mod tests {
         c.step_construction(CityBuilding::Fortress.build_days() * 0.5, w);
         let treas_before = c.polities[0].treasury;
         c.cancel_city_upgrade(0, paris_id).unwrap();
-        let expected_refund = (CityBuilding::Fortress.cost() * 0.25).round();
+        let expected_refund = (c.upgrade_price(0, CityBuilding::Fortress) * 0.25).round();
         assert!((c.polities[0].treasury - (treas_before + expected_refund)).abs() < 1.0);
         assert!(c.city(paris_id).unwrap().building_in_progress.is_none());
 
@@ -19933,13 +19924,13 @@ mod tests {
         // Removing queued Depot refunds 100% of its cost.
         let before_unq = c.polities[0].treasury;
         c.cancel_queued_city_upgrade(0, paris_id, 1).unwrap();
-        assert!((c.polities[0].treasury - (before_unq + CityBuilding::Depot.cost())).abs() < 0.01);
+        assert!((c.polities[0].treasury - (before_unq + c.upgrade_price(0, CityBuilding::Depot))).abs() < 0.01);
         assert_eq!(c.city(paris_id).unwrap().building_queue, vec![CityBuilding::Bastion]);
 
         // Cancelling active Fortress cascades to remove dependent queued Bastion with 100% refund + 50% remaining on Fortress.
         let before_canc = c.polities[0].treasury;
         c.cancel_city_upgrade(0, paris_id).unwrap();
-        let exp = CityBuilding::Fortress.cost() * 0.5 + CityBuilding::Bastion.cost();
+        let exp = c.upgrade_price(0, CityBuilding::Fortress) * 0.5 + c.upgrade_price(0, CityBuilding::Bastion);
         assert!((c.polities[0].treasury - (before_canc + exp)).abs() < 1.0);
         assert!(c.city(paris_id).unwrap().building_in_progress.is_none());
         assert!(c.city(paris_id).unwrap().building_queue.is_empty());

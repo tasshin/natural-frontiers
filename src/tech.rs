@@ -178,6 +178,11 @@ impl CityBuilding {
         }
     }
 
+    /// Upgrades that replace another building take no building slot of their own.
+    pub fn takes_slot(self) -> bool {
+        self.requires_building().is_none()
+    }
+
     /// Minimum settlement size required to construct this building.
     /// Military/frontier and harbour works can stand even in small villages;
     /// civic works require an established town or city.
@@ -216,7 +221,7 @@ impl CityBuilding {
 }
 
 // ---------------------------------------------------------------------------
-// Technology Tree (5 branches x 3 tiers = 15 techs)
+// Technology Tree (6 branches x 6 steps = 36 techs, two steps per tier)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -226,15 +231,17 @@ pub enum TechBranch {
     Optics,
     Warfare,
     Maritime,
+    Administration,
 }
 
 impl TechBranch {
-    pub const ALL: [TechBranch; 5] = [
+    pub const ALL: [TechBranch; 6] = [
         TechBranch::Logistics,
         TechBranch::Signaling,
         TechBranch::Optics,
         TechBranch::Warfare,
         TechBranch::Maritime,
+        TechBranch::Administration,
     ];
 
     pub fn label(self) -> &'static str {
@@ -244,200 +251,415 @@ impl TechBranch {
             Self::Optics => "Optics & Recon",
             Self::Warfare => "Warfare & Siege",
             Self::Maritime => "Maritime & Trade",
+            Self::Administration => "Administration & Society",
         }
     }
 }
 
+/// Discriminants feed [`TechId::bit`]; saves and the wire format store names, so
+/// variants may be appended freely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TechId {
-    // Logistics & Roads
     ImperialRoads,
     Railways,
     Motorization,
-    // Signaling & Command
     Semaphore,
     Telegraph,
     Radio,
-    // Optics & Recon
     Spyglass,
     Rangefinders,
     AerialRecon,
-    // Warfare & Fortification
     Artillery,
     Rifling,
     CombinedArms,
-    // Maritime & Economy
     Cartography,
     Steamships,
     BlueWater,
+    SupplyTrains,
+    PreservedRations,
+    StrategicReserves,
+    PostalRelays,
+    GeneralStaff,
+    SignalsIntelligence,
+    SurveyCorps,
+    ObservationBalloons,
+    Radar,
+    ProfessionalDrill,
+    MachineGuns,
+    ArmoredSpearheads,
+    CharteredCompanies,
+    DryDockYards,
+    ContainerPorts,
+    CivilService,
+    Banking,
+    Industrialization,
+    PublicSchooling,
+    MassMedia,
+    UrbanPlanning,
 }
 
 impl TechId {
     #[inline]
-    pub const fn bit(self) -> u32 {
-        1u32 << (self as u32)
+    pub const fn bit(self) -> u64 {
+        1u64 << (self as u64)
     }
 
-    pub const TIER_1_MASK: u32 = Self::ImperialRoads.bit()
+    pub const TIER_1_MASK: u64 = Self::ImperialRoads.bit()
+        | Self::SupplyTrains.bit()
         | Self::Semaphore.bit()
+        | Self::PostalRelays.bit()
         | Self::Spyglass.bit()
+        | Self::SurveyCorps.bit()
         | Self::Artillery.bit()
-        | Self::Cartography.bit();
+        | Self::ProfessionalDrill.bit()
+        | Self::Cartography.bit()
+        | Self::CharteredCompanies.bit()
+        | Self::CivilService.bit()
+        | Self::Banking.bit();
 
-    pub const TIER_2_MASK: u32 = Self::Railways.bit()
+    pub const TIER_2_MASK: u64 = Self::Railways.bit()
+        | Self::PreservedRations.bit()
         | Self::Telegraph.bit()
+        | Self::GeneralStaff.bit()
         | Self::Rangefinders.bit()
+        | Self::ObservationBalloons.bit()
         | Self::Rifling.bit()
-        | Self::Steamships.bit();
+        | Self::MachineGuns.bit()
+        | Self::Steamships.bit()
+        | Self::DryDockYards.bit()
+        | Self::Industrialization.bit()
+        | Self::PublicSchooling.bit();
 
-    pub const TIER_3_MASK: u32 = Self::Motorization.bit()
+    pub const TIER_3_MASK: u64 = Self::Motorization.bit()
+        | Self::StrategicReserves.bit()
         | Self::Radio.bit()
+        | Self::SignalsIntelligence.bit()
         | Self::AerialRecon.bit()
+        | Self::Radar.bit()
         | Self::CombinedArms.bit()
-        | Self::BlueWater.bit();
+        | Self::ArmoredSpearheads.bit()
+        | Self::BlueWater.bit()
+        | Self::ContainerPorts.bit()
+        | Self::MassMedia.bit()
+        | Self::UrbanPlanning.bit();
 
-    pub const ALL: [TechId; 15] = [
+    /// Every tech, branch by branch in research order.
+    pub const ALL: [TechId; 36] = [
         Self::ImperialRoads,
+        Self::SupplyTrains,
         Self::Railways,
+        Self::PreservedRations,
         Self::Motorization,
+        Self::StrategicReserves,
         Self::Semaphore,
+        Self::PostalRelays,
         Self::Telegraph,
+        Self::GeneralStaff,
         Self::Radio,
+        Self::SignalsIntelligence,
         Self::Spyglass,
+        Self::SurveyCorps,
         Self::Rangefinders,
+        Self::ObservationBalloons,
         Self::AerialRecon,
+        Self::Radar,
         Self::Artillery,
+        Self::ProfessionalDrill,
         Self::Rifling,
+        Self::MachineGuns,
         Self::CombinedArms,
+        Self::ArmoredSpearheads,
         Self::Cartography,
+        Self::CharteredCompanies,
         Self::Steamships,
+        Self::DryDockYards,
         Self::BlueWater,
+        Self::ContainerPorts,
+        Self::CivilService,
+        Self::Banking,
+        Self::Industrialization,
+        Self::PublicSchooling,
+        Self::MassMedia,
+        Self::UrbanPlanning,
     ];
 
-    pub const TIER_1: [TechId; 5] = [
+    pub const TIER_1: [TechId; 12] = [
         Self::ImperialRoads,
+        Self::SupplyTrains,
         Self::Semaphore,
+        Self::PostalRelays,
         Self::Spyglass,
+        Self::SurveyCorps,
         Self::Artillery,
+        Self::ProfessionalDrill,
         Self::Cartography,
+        Self::CharteredCompanies,
+        Self::CivilService,
+        Self::Banking,
     ];
 
-    pub const TIER_2: [TechId; 5] = [
+    pub const TIER_2: [TechId; 12] = [
         Self::Railways,
+        Self::PreservedRations,
         Self::Telegraph,
+        Self::GeneralStaff,
         Self::Rangefinders,
+        Self::ObservationBalloons,
         Self::Rifling,
+        Self::MachineGuns,
         Self::Steamships,
+        Self::DryDockYards,
+        Self::Industrialization,
+        Self::PublicSchooling,
     ];
 
-    pub const TIER_3: [TechId; 5] = [
+    pub const TIER_3: [TechId; 12] = [
         Self::Motorization,
+        Self::StrategicReserves,
         Self::Radio,
+        Self::SignalsIntelligence,
         Self::AerialRecon,
+        Self::Radar,
         Self::CombinedArms,
+        Self::ArmoredSpearheads,
         Self::BlueWater,
+        Self::ContainerPorts,
+        Self::MassMedia,
+        Self::UrbanPlanning,
     ];
 
-    pub fn by_branch(branch: TechBranch) -> [TechId; 3] {
+    /// The branch's six techs in research order.
+    pub fn by_branch(branch: TechBranch) -> [TechId; 6] {
         match branch {
-            TechBranch::Logistics => [Self::ImperialRoads, Self::Railways, Self::Motorization],
-            TechBranch::Signaling => [Self::Semaphore, Self::Telegraph, Self::Radio],
-            TechBranch::Optics => [Self::Spyglass, Self::Rangefinders, Self::AerialRecon],
-            TechBranch::Warfare => [Self::Artillery, Self::Rifling, Self::CombinedArms],
-            TechBranch::Maritime => [Self::Cartography, Self::Steamships, Self::BlueWater],
+            TechBranch::Logistics => [
+                Self::ImperialRoads,
+                Self::SupplyTrains,
+                Self::Railways,
+                Self::PreservedRations,
+                Self::Motorization,
+                Self::StrategicReserves,
+            ],
+            TechBranch::Signaling => [
+                Self::Semaphore,
+                Self::PostalRelays,
+                Self::Telegraph,
+                Self::GeneralStaff,
+                Self::Radio,
+                Self::SignalsIntelligence,
+            ],
+            TechBranch::Optics => [
+                Self::Spyglass,
+                Self::SurveyCorps,
+                Self::Rangefinders,
+                Self::ObservationBalloons,
+                Self::AerialRecon,
+                Self::Radar,
+            ],
+            TechBranch::Warfare => [
+                Self::Artillery,
+                Self::ProfessionalDrill,
+                Self::Rifling,
+                Self::MachineGuns,
+                Self::CombinedArms,
+                Self::ArmoredSpearheads,
+            ],
+            TechBranch::Maritime => [
+                Self::Cartography,
+                Self::CharteredCompanies,
+                Self::Steamships,
+                Self::DryDockYards,
+                Self::BlueWater,
+                Self::ContainerPorts,
+            ],
+            TechBranch::Administration => [
+                Self::CivilService,
+                Self::Banking,
+                Self::Industrialization,
+                Self::PublicSchooling,
+                Self::MassMedia,
+                Self::UrbanPlanning,
+            ],
         }
     }
 
     pub fn branch(self) -> TechBranch {
         match self {
-            Self::ImperialRoads | Self::Railways | Self::Motorization => TechBranch::Logistics,
-            Self::Semaphore | Self::Telegraph | Self::Radio => TechBranch::Signaling,
-            Self::Spyglass | Self::Rangefinders | Self::AerialRecon => TechBranch::Optics,
-            Self::Artillery | Self::Rifling | Self::CombinedArms => TechBranch::Warfare,
-            Self::Cartography | Self::Steamships | Self::BlueWater => TechBranch::Maritime,
+            Self::ImperialRoads
+            | Self::SupplyTrains
+            | Self::Railways
+            | Self::PreservedRations
+            | Self::Motorization
+            | Self::StrategicReserves => TechBranch::Logistics,
+            Self::Semaphore
+            | Self::PostalRelays
+            | Self::Telegraph
+            | Self::GeneralStaff
+            | Self::Radio
+            | Self::SignalsIntelligence => TechBranch::Signaling,
+            Self::Spyglass
+            | Self::SurveyCorps
+            | Self::Rangefinders
+            | Self::ObservationBalloons
+            | Self::AerialRecon
+            | Self::Radar => TechBranch::Optics,
+            Self::Artillery
+            | Self::ProfessionalDrill
+            | Self::Rifling
+            | Self::MachineGuns
+            | Self::CombinedArms
+            | Self::ArmoredSpearheads => TechBranch::Warfare,
+            Self::Cartography
+            | Self::CharteredCompanies
+            | Self::Steamships
+            | Self::DryDockYards
+            | Self::BlueWater
+            | Self::ContainerPorts => TechBranch::Maritime,
+            Self::CivilService
+            | Self::Banking
+            | Self::Industrialization
+            | Self::PublicSchooling
+            | Self::MassMedia
+            | Self::UrbanPlanning => TechBranch::Administration,
         }
+    }
+
+    /// Zero-based position within its branch (`0..=5`).
+    pub fn step(self) -> usize {
+        Self::by_branch(self.branch()).iter().position(|&t| t == self).unwrap_or(0)
     }
 
     /// 1 = Gunpowder/Classical, 2 = Railway/Industrial, 3 = Modern.
     pub fn tier(self) -> u8 {
-        match self {
-            Self::ImperialRoads | Self::Semaphore | Self::Spyglass | Self::Artillery | Self::Cartography => 1,
-            Self::Railways | Self::Telegraph | Self::Rangefinders | Self::Rifling | Self::Steamships => 2,
-            Self::Motorization | Self::Radio | Self::AerialRecon | Self::CombinedArms | Self::BlueWater => 3,
-        }
+        (self.step() / 2 + 1) as u8
     }
 
+    /// The previous tech in the same branch.
     pub fn prereq(self) -> Option<TechId> {
-        match self {
-            Self::Railways => Some(Self::ImperialRoads),
-            Self::Motorization => Some(Self::Railways),
-            Self::Telegraph => Some(Self::Semaphore),
-            Self::Radio => Some(Self::Telegraph),
-            Self::Rangefinders => Some(Self::Spyglass),
-            Self::AerialRecon => Some(Self::Rangefinders),
-            Self::Rifling => Some(Self::Artillery),
-            Self::CombinedArms => Some(Self::Rifling),
-            Self::Steamships => Some(Self::Cartography),
-            Self::BlueWater => Some(Self::Steamships),
-            _ => None,
-        }
+        let i = self.step();
+        (i > 0).then(|| Self::by_branch(self.branch())[i - 1])
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::ImperialRoads => "Imperial Highways",
+            Self::SupplyTrains => "Supply Trains",
             Self::Railways => "Steam Railways",
+            Self::PreservedRations => "Preserved Rations",
             Self::Motorization => "Mechanized Logistics",
+            Self::StrategicReserves => "Strategic Reserves",
             Self::Semaphore => "Optical Semaphore",
+            Self::PostalRelays => "Postal Relays",
             Self::Telegraph => "Electric Telegraph",
+            Self::GeneralStaff => "General Staff",
             Self::Radio => "Wireless Radio",
+            Self::SignalsIntelligence => "Signals Intelligence",
             Self::Spyglass => "Field Optics",
+            Self::SurveyCorps => "Survey Corps",
             Self::Rangefinders => "Telemeters",
+            Self::ObservationBalloons => "Observation Balloons",
             Self::AerialRecon => "Aerial Recon",
+            Self::Radar => "Radar",
             Self::Artillery => "Field Artillery",
+            Self::ProfessionalDrill => "Professional Drill",
             Self::Rifling => "Rifled Arms",
+            Self::MachineGuns => "Machine Guns",
             Self::CombinedArms => "Combined Arms",
+            Self::ArmoredSpearheads => "Armoured Spearheads",
             Self::Cartography => "Oceanic Navigation",
+            Self::CharteredCompanies => "Chartered Companies",
             Self::Steamships => "Steam & Ironclads",
+            Self::DryDockYards => "Industrial Shipyards",
             Self::BlueWater => "Blue-Water Fleet",
+            Self::ContainerPorts => "Container Ports",
+            Self::CivilService => "Civil Service",
+            Self::Banking => "National Banking",
+            Self::Industrialization => "Industrialization",
+            Self::PublicSchooling => "Public Schooling",
+            Self::MassMedia => "Mass Media",
+            Self::UrbanPlanning => "Urban Planning",
         }
     }
 
     /// Research points needed to unlock this tech.
     pub fn cost_rp(self) -> f32 {
         match self {
+            Self::ImperialRoads => 120.0,
+            Self::SupplyTrains => 150.0,
+            Self::Railways => 340.0,
+            Self::PreservedRations => 380.0,
+            Self::Motorization => 800.0,
+            Self::StrategicReserves => 900.0,
+            Self::Semaphore => 120.0,
+            Self::PostalRelays => 155.0,
+            Self::Telegraph => 330.0,
+            Self::GeneralStaff => 390.0,
+            Self::Radio => 780.0,
+            Self::SignalsIntelligence => 910.0,
             Self::Spyglass => 110.0,
-            Self::ImperialRoads | Self::Semaphore => 120.0,
-            Self::Artillery | Self::Cartography => 130.0,
-            Self::Rangefinders => 280.0,
-            Self::Telegraph => 290.0,
-            Self::Railways => 310.0,
-            Self::Rifling | Self::Steamships => 320.0,
-            Self::Radio => 560.0,
-            Self::AerialRecon => 580.0,
-            Self::Motorization => 600.0,
-            Self::BlueWater => 620.0,
-            Self::CombinedArms => 640.0,
+            Self::SurveyCorps => 140.0,
+            Self::Rangefinders => 310.0,
+            Self::ObservationBalloons => 360.0,
+            Self::AerialRecon => 780.0,
+            Self::Radar => 900.0,
+            Self::Artillery => 130.0,
+            Self::ProfessionalDrill => 165.0,
+            Self::Rifling => 350.0,
+            Self::MachineGuns => 410.0,
+            Self::CombinedArms => 850.0,
+            Self::ArmoredSpearheads => 960.0,
+            Self::Cartography => 130.0,
+            Self::CharteredCompanies => 165.0,
+            Self::Steamships => 350.0,
+            Self::DryDockYards => 390.0,
+            Self::BlueWater => 830.0,
+            Self::ContainerPorts => 920.0,
+            Self::CivilService => 125.0,
+            Self::Banking => 170.0,
+            Self::Industrialization => 370.0,
+            Self::PublicSchooling => 400.0,
+            Self::MassMedia => 810.0,
+            Self::UrbanPlanning => 940.0,
         }
     }
 
     pub fn summary(self) -> &'static str {
         match self {
             Self::ImperialRoads => "Unlocks Stone Highways (2x march on roads for all realms) & land reach",
+            Self::SupplyTrains => "-30% attrition when strained or cut off",
             Self::Railways => "Build & run Railways (7.5x march on track; tech needed to operate)",
+            Self::PreservedRations => "-30% attrition; +20% off-road march speed",
             Self::Motorization => "2x off-road, 126 km/d on roads, 216 km/d on rail; low authority decay",
+            Self::StrategicReserves => "+40% army reinforcement; -20% attrition",
             Self::Semaphore => "Order cooldown 10d -> 5d (scouts 4d -> 2d); +15% authority spread",
-            Self::Telegraph => "Order cooldown 5d -> 2d; +25% spread; Universities +0.20 base RP/d",
-            Self::Radio => "Order cooldown 2d -> 0.5d (scouts instant); +30% fleet/land C2",
+            Self::PostalRelays => "Order cooldown 5d -> 3.5d; +8% authority spread",
+            Self::Telegraph => "Order cooldown -> 2d; +25% spread; Universities +0.20 base RP/d",
+            Self::GeneralStaff => "Order cooldown -> 1.25d; armies recover morale 50% faster",
+            Self::Radio => "Order cooldown -> 0.5d (scouts instant); +30% fleet/land C2",
+            Self::SignalsIntelligence => "Order cooldown -> 0.25d; +10% army & fleet firepower",
             Self::Spyglass => "+25% sight radius for all units, cities, ports & scouts",
+            Self::SurveyCorps => "+10% sight radius; -15% mountain ridge shadow",
             Self::Rangefinders => "+30% sight radius; +18% naval gunnery & fleet combat",
+            Self::ObservationBalloons => "+10% sight radius; -15% mountain ridge shadow",
             Self::AerialRecon => "+35% sight radius; cuts mountain ridge LoS shadow by 50%",
+            Self::Radar => "+20% sight radius; +15% fleet combat",
             Self::Artillery => "+25% army firepower; unlocks Bastion Citadel; field redoubts (+0.45 entrench)",
+            Self::ProfessionalDrill => "Armies lose morale 20% slower in battle",
             Self::Rifling => "+30% army firepower; +20% garrison; +25% reinforce; deep trenches (+0.85 entrench)",
+            Self::MachineGuns => "+25% garrison fire; stronger trenches (+1.00 entrench)",
             Self::CombinedArms => "+35% army firepower; +35% siege speed; pierces 55% of enemy entrenchment",
+            Self::ArmoredSpearheads => "+15% army firepower; flanking attacks hit 50% harder",
             Self::Cartography => "Sea reach 1,200 -> 3,200 km; +90% fleet speed; unlocks Market & Custom House",
+            Self::CharteredCompanies => "+10% trade income",
             Self::Steamships => "Sea reach 3,200 -> 6,500 km; +120% fleet speed; +25% naval combat",
+            Self::DryDockYards => "-25% shipyard days; +10% fleet combat",
             Self::BlueWater => "Sea reach 6,500 -> 14,000 km; +70% fleet speed; polar sea-ice lanes",
+            Self::ContainerPorts => "+15% trade income",
+            Self::CivilService => "Govern 14% more income free of administration costs; occupied cities settle 25% faster",
+            Self::Banking => "+15% Grand Market tax",
+            Self::Industrialization => "+1 building slot in every city",
+            Self::PublicSchooling => "Universities +0.15 base RP/d; occupied cities settle 25% faster",
+            Self::MassMedia => "Govern 18% more income free of administration costs; occupied cities settle 50% faster",
+            Self::UrbanPlanning => "+1 building slot in every city",
         }
     }
 }
@@ -450,14 +672,17 @@ pub enum ResearchFunding {
     Modest,
     Generous,
     Crash,
+    /// Late-game sink for industrial treasuries.
+    National,
 }
 
 impl ResearchFunding {
-    pub const ALL: [ResearchFunding; 4] = [
+    pub const ALL: [ResearchFunding; 5] = [
         Self::None,
         Self::Modest,
         Self::Generous,
         Self::Crash,
+        Self::National,
     ];
 
     pub fn label(self) -> &'static str {
@@ -466,6 +691,7 @@ impl ResearchFunding {
             Self::Modest => "1.5g/d",
             Self::Generous => "3.0g/d",
             Self::Crash => "6.0g/d",
+            Self::National => "12g/d",
         }
     }
 
@@ -475,6 +701,7 @@ impl ResearchFunding {
             Self::Modest => 1.5,
             Self::Generous => 3.0,
             Self::Crash => 6.0,
+            Self::National => 12.0,
         }
     }
 
@@ -485,6 +712,7 @@ impl ResearchFunding {
             Self::Modest => 0.6,
             Self::Generous => 1.1,
             Self::Crash => 2.0,
+            Self::National => 3.2,
         }
     }
 }
@@ -534,8 +762,8 @@ impl TechState {
     }
 
     #[inline]
-    pub fn bitmask(&self) -> u32 {
-        let mut mask = 0u32;
+    pub fn bitmask(&self) -> u64 {
+        let mut mask = 0u64;
         for &t in &self.unlocked {
             mask |= t.bit();
         }
@@ -557,25 +785,24 @@ impl TechState {
 
     /// Pick a sensible default research target if none is currently selected.
     pub fn next_default_tech(&self) -> Option<TechId> {
-        // Prefer lowest tier first, balancing logistics/signaling/optics/warfare/maritime.
-        let order = [
-            TechId::ImperialRoads,
-            TechId::Semaphore,
-            TechId::Spyglass,
-            TechId::Artillery,
-            TechId::Cartography,
-            TechId::Railways,
-            TechId::Telegraph,
-            TechId::Rifling,
-            TechId::Steamships,
-            TechId::Rangefinders,
-            TechId::Motorization,
-            TechId::Radio,
-            TechId::CombinedArms,
-            TechId::AerialRecon,
-            TechId::BlueWater,
-        ];
-        order.into_iter().find(|&t| self.can_research(t))
+        // Lowest step first, rotating through the branches.
+        (0..6)
+            .flat_map(|step| TechBranch::ALL.into_iter().map(move |b| TechId::by_branch(b)[step]))
+            .find(|&t| self.can_research(t))
+    }
+
+    /// Grant every prerequisite of an already unlocked tech. Saves from the
+    /// 15-tech tree lack the steps inserted between their old techs.
+    pub fn backfill_prereqs(&mut self) {
+        let mut i = 0;
+        while i < self.unlocked.len() {
+            if let Some(p) = self.unlocked[i].prereq() {
+                if !self.has(p) {
+                    self.unlocked.push(p);
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Organic epoch derived from unlocked technologies.
@@ -583,15 +810,15 @@ impl TechState {
     pub fn derived_era(&self) -> Era {
         let mask = self.bitmask();
         let t3 = (mask & TechId::TIER_3_MASK).count_ones();
-        if t3 >= 2 {
+        if t3 >= 4 {
             return Era::Modern;
         }
         let t2 = (mask & TechId::TIER_2_MASK).count_ones();
-        if t2 >= 3 || t3 >= 1 {
+        if t2 >= 5 || t3 >= 1 {
             return Era::Rail;
         }
         let t1 = (mask & TechId::TIER_1_MASK).count_ones();
-        if t1 >= 3 || t2 >= 1 {
+        if t1 >= 4 || t2 >= 1 {
             Era::Napoleonic
         } else {
             Era::Ancient
@@ -632,11 +859,27 @@ impl TechState {
             e.road_profile.can_use_rail = true;
         }
 
+        if has(TechId::SupplyTrains) {
+            e.attrition_mult *= 0.70;
+        }
+        if has(TechId::PreservedRations) {
+            e.attrition_mult *= 0.70;
+            e.army_speed_km_per_day *= 1.20;
+        }
+        if has(TechId::StrategicReserves) {
+            e.attrition_mult *= 0.80;
+            e.reinforce_mult *= 1.40;
+        }
+
         // Signaling & Command
         if has(TechId::Semaphore) {
             e.order_cooldown_days = 5.0;
             e.scout_order_cooldown_days = 2.0;
             e.land_diff_rate *= 1.15;
+        }
+        if has(TechId::PostalRelays) {
+            e.order_cooldown_days = 3.5;
+            e.land_diff_rate *= 1.08;
         }
         if has(TechId::Telegraph) {
             e.order_cooldown_days = 2.0;
@@ -644,11 +887,21 @@ impl TechState {
             e.land_diff_rate *= 1.20;
             e.university_rp = 0.85;
         }
+        if has(TechId::GeneralStaff) {
+            e.order_cooldown_days = 1.25;
+            e.morale_recovery_mult *= 1.50;
+        }
         if has(TechId::Radio) {
             e.order_cooldown_days = 0.5;
             e.scout_order_cooldown_days = 0.0;
             e.land_diff_rate *= 1.15;
             e.sea_diff_scale *= 1.25;
+        }
+
+        if has(TechId::SignalsIntelligence) {
+            e.order_cooldown_days = 0.25;
+            e.army_combat_mult *= 1.10;
+            e.fleet_combat_mult *= 1.10;
         }
 
         // Optics & Recon
@@ -661,7 +914,19 @@ impl TechState {
         }
         if has(TechId::AerialRecon) {
             e.vision_mult *= 1.35;
-            e.ridge_shadow_mult = 0.50;
+            e.ridge_shadow_mult *= 0.50;
+        }
+        if has(TechId::SurveyCorps) {
+            e.vision_mult *= 1.10;
+            e.ridge_shadow_mult *= 0.85;
+        }
+        if has(TechId::ObservationBalloons) {
+            e.vision_mult *= 1.10;
+            e.ridge_shadow_mult *= 0.85;
+        }
+        if has(TechId::Radar) {
+            e.vision_mult *= 1.20;
+            e.fleet_combat_mult *= 1.15;
         }
 
         // Warfare & Siege
@@ -679,6 +944,17 @@ impl TechState {
             e.army_combat_mult *= 1.35;
             e.siege_speed_mult *= 1.35;
             e.entrench_pierce = 0.55;
+        }
+        if has(TechId::ProfessionalDrill) {
+            e.morale_loss_mult *= 0.80;
+        }
+        if has(TechId::MachineGuns) {
+            e.garrison_mult *= 1.25;
+            e.entrench_cap_def = 1.00;
+        }
+        if has(TechId::ArmoredSpearheads) {
+            e.army_combat_mult *= 1.15;
+            e.flank_mult *= 1.50;
         }
 
         // Maritime & Trade
@@ -704,6 +980,39 @@ impl TechState {
             e.sea_decay *= 0.82;
             e.shipyard_days = 30.0;
             e.sea_ice_passable = true;
+        }
+        if has(TechId::CharteredCompanies) {
+            e.trade_mult *= 1.10;
+        }
+        if has(TechId::DryDockYards) {
+            e.shipyard_days *= 0.75;
+            e.fleet_combat_mult *= 1.10;
+        }
+        if has(TechId::ContainerPorts) {
+            e.trade_mult *= 1.15;
+        }
+
+        // Administration & Society
+        if has(TechId::CivilService) {
+            e.admin_mult *= 0.88;
+            e.settle_mult *= 1.25;
+        }
+        if has(TechId::Banking) {
+            e.market_mult *= 1.15;
+        }
+        if has(TechId::Industrialization) {
+            e.extra_slots += 1;
+        }
+        if has(TechId::PublicSchooling) {
+            e.university_rp += 0.15;
+            e.settle_mult *= 1.25;
+        }
+        if has(TechId::MassMedia) {
+            e.admin_mult *= 0.85;
+            e.settle_mult *= 1.50;
+        }
+        if has(TechId::UrbanPlanning) {
+            e.extra_slots += 1;
         }
 
         e
@@ -744,6 +1053,22 @@ pub struct PolityTechEffects {
     pub university_rp: f32,
     pub max_road_tier: Option<RoadTier>,
     pub road_profile: RoadSpeedProfile,
+    /// Multiplier on hunger / disease losses out of supply.
+    pub attrition_mult: f32,
+    /// Multiplier on morale lost in battle (lower = steadier).
+    pub morale_loss_mult: f32,
+    pub morale_recovery_mult: f32,
+    /// Scales the bonus damage dealt to flanked armies.
+    pub flank_mult: f32,
+    pub trade_mult: f32,
+    pub market_mult: f32,
+    /// Lower values widen the income a realm governs free of administration
+    /// costs (the allowance is divided by this).
+    pub admin_mult: f32,
+    /// How quickly occupied cities settle down.
+    pub settle_mult: f32,
+    /// Extra building slots in every city.
+    pub extra_slots: usize,
 }
 
 impl PolityTechEffects {
@@ -774,6 +1099,15 @@ impl PolityTechEffects {
             university_rp: 0.65,
             max_road_tier: None,
             road_profile: RoadSpeedProfile::foot_base(),
+            attrition_mult: 1.0,
+            morale_loss_mult: 1.0,
+            morale_recovery_mult: 1.0,
+            flank_mult: 1.0,
+            trade_mult: 1.0,
+            market_mult: 1.0,
+            admin_mult: 1.0,
+            settle_mult: 1.0,
+            extra_slots: 0,
         }
     }
 }
@@ -1105,7 +1439,7 @@ mod tests {
         assert!(st.can_research(TechId::ImperialRoads));
         assert!(!st.can_research(TechId::Railways));
 
-        for t in [TechId::ImperialRoads, TechId::Semaphore, TechId::Spyglass] {
+        for t in [TechId::ImperialRoads, TechId::SupplyTrains, TechId::Semaphore, TechId::Spyglass] {
             st.unlocked.push(t);
         }
         assert_eq!(st.derived_era(), Era::Napoleonic);
@@ -1113,13 +1447,40 @@ mod tests {
 
         st.unlocked.push(TechId::Railways);
         assert_eq!(st.derived_era(), Era::Napoleonic);
-        st.unlocked.push(TechId::Telegraph);
-        st.unlocked.push(TechId::Steamships);
+        for t in [TechId::Telegraph, TechId::Steamships, TechId::Rifling, TechId::Industrialization] {
+            st.unlocked.push(t);
+        }
         assert_eq!(st.derived_era(), Era::Rail);
 
-        st.unlocked.push(TechId::Motorization);
-        st.unlocked.push(TechId::Radio);
+        for t in [TechId::Motorization, TechId::Radio, TechId::BlueWater, TechId::MassMedia] {
+            st.unlocked.push(t);
+        }
         assert_eq!(st.derived_era(), Era::Modern);
+    }
+
+    #[test]
+    fn every_branch_is_a_six_step_chain_and_old_saves_backfill() {
+        let mut seen = 0u64;
+        for b in TechBranch::ALL {
+            let chain = TechId::by_branch(b);
+            assert_eq!(chain[0].prereq(), None);
+            for w in chain.windows(2) {
+                assert_eq!(w[1].prereq(), Some(w[0]));
+                assert!(w[1].cost_rp() > w[0].cost_rp(), "{:?} should cost more than {:?}", w[1], w[0]);
+            }
+            for t in chain {
+                assert_eq!(t.branch(), b);
+                seen |= t.bit();
+            }
+        }
+        assert_eq!(seen.count_ones() as usize, TechId::ALL.len());
+
+        // A finished tree from a 15-tech save keeps everything and gains the steps between.
+        let mut st = TechState { unlocked: vec![TechId::Motorization, TechId::Railways, TechId::ImperialRoads], ..Default::default() };
+        st.backfill_prereqs();
+        assert!(st.has(TechId::SupplyTrains) && st.has(TechId::PreservedRations));
+        assert!(st.can_research(TechId::StrategicReserves));
+        assert_eq!(st.unlocked.len(), 5);
     }
 
     #[test]

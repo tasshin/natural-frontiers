@@ -74,6 +74,10 @@ fn calib_city(owner: usize, lat: f32, lon: f32, world: &ContinuumWorld) -> City 
         target_size: 1.7,
         road_trade: 0.0,
         road_transit: 0.0,
+        unrest: 0.0,
+        native_owner: None,
+        revolt_days: 0.0,
+        upgrade_paid: Vec::new(),
     }
 }
 

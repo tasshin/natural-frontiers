@@ -4,7 +4,7 @@
 
 use crate::campaign::{
     Army, BattlePulse, Campaign, City, DipProposal, DipRelation, Fleet, IntelContact, LogEntry, PlacementState,
-    PlayerId, Polity, PursuitTarget, Scout, ShippingLane, TradeTrunk, WarTarget,
+    PlayerId, Polity, PursuitTarget, Scout, ShippingLane, SupremacyClaim, TradeTrunk, WarTarget,
 };
 use crate::continuum::{latlon_to_unit, unit_to_latlon, ContinuumWorld, Era};
 use crate::gpu_sim::{FieldCell, FieldSnapshot, EMPTY_POLITY, FIELD_MAX, SNAP_H, SNAP_W};
@@ -36,6 +36,8 @@ pub struct PolityView {
     pub observer: bool,
     pub game_over: Option<String>,
     pub outcome: Option<CampaignOutcome>,
+    pub supremacy: Option<SupremacyClaim>,
+    pub winner: Option<usize>,
     pub start_era: Option<Era>,
     pub polities: Vec<Polity>,
     pub cities: Vec<City>,
@@ -99,6 +101,7 @@ impl PolityView {
                 if !is_friendly(copy.owner) {
                     copy.building_in_progress = None;
                     copy.building_queue.clear();
+                    copy.upgrade_paid.clear();
                     if !sees(copy.lat, copy.lon) {
                         copy.siege = 0.0;
                         copy.siege_by = None;
@@ -234,7 +237,14 @@ impl PolityView {
             placement,
             observer: viewer_polity.is_none(),
             game_over: campaign.game_over.clone(),
-            outcome: campaign.outcome,
+            // A supremacy win is one realm's victory and everyone else's defeat.
+            outcome: match (campaign.winner, viewer_polity) {
+                (Some(w), Some(me)) if w == me => Some(CampaignOutcome::Victory),
+                (Some(_), Some(_)) => Some(CampaignOutcome::Defeat),
+                _ => campaign.outcome,
+            },
+            supremacy: campaign.supremacy,
+            winner: campaign.winner,
             start_era: campaign.start_era,
             polities: campaign.polities.clone(),
             cities,
@@ -275,6 +285,8 @@ impl PolityView {
         campaign.observer = self.observer;
         campaign.game_over.clone_from(&self.game_over);
         campaign.outcome = self.outcome;
+        campaign.supremacy = self.supremacy;
+        campaign.winner = self.winner;
         campaign.start_era = self.start_era;
         campaign.polities = self.polities.clone();
         // Set `is_player` locally strictly to this client's viewer polity so existing
@@ -342,6 +354,8 @@ pub struct StateDelta {
     pub awaiting_capital: bool,
     pub game_over: Option<String>,
     pub outcome: Option<CampaignOutcome>,
+    pub supremacy: Option<SupremacyClaim>,
+    pub winner: Option<usize>,
     pub polities: Option<Vec<Polity>>,
     pub cities_upserted: Vec<City>,
     pub cities_removed: Vec<u32>,
@@ -427,6 +441,8 @@ impl StateDelta {
             awaiting_capital: next.awaiting_capital,
             game_over: next.game_over.clone(),
             outcome: next.outcome,
+            supremacy: next.supremacy,
+            winner: next.winner,
             polities: (!raw_eq(&prev.polities, &next.polities)).then(|| next.polities.clone()),
             cities_upserted,
             cities_removed,
@@ -459,6 +475,8 @@ impl StateDelta {
         view.awaiting_capital = self.awaiting_capital;
         view.game_over = self.game_over;
         view.outcome = self.outcome;
+        view.supremacy = self.supremacy;
+        view.winner = self.winner;
         if let Some(p) = self.polities {
             view.polities = p;
         }
@@ -840,6 +858,7 @@ mod tests {
             created_day: 0.0,
             expires_day: 45.0,
             reason: "SECRET_PACT_MARKER".into(),
+            terms: Default::default(),
         });
 
         let view = PolityView::from_campaign(&c, &snap, Some(0), Some(PlayerId(0)));
@@ -924,6 +943,31 @@ mod tests {
         assert_eq!(reconstructed.armies.len(), view1.armies.len());
         assert_eq!(reconstructed.cities.len(), view1.cities.len());
         assert_eq!(reconstructed.log_seq, view1.log_seq);
+    }
+
+    #[test]
+    fn supremacy_claims_and_wins_reach_every_player() {
+        let world = load_world();
+        let snap = FieldSnapshot::new();
+        let mut c = Campaign::new(&world, Era::Napoleonic, "Europe & Med");
+        c.on_snapshot(&snap);
+        c.refresh_vision();
+        let before = PolityView::from_campaign(&c, &snap, Some(0), Some(PlayerId(0)));
+
+        c.supremacy = Some(SupremacyClaim { polity: 1, started_day: 400.0, progress_days: 12.0 });
+        c.winner = Some(1);
+        let loser = PolityView::from_campaign(&c, &snap, Some(0), Some(PlayerId(0)));
+        let victor = PolityView::from_campaign(&c, &snap, Some(1), Some(PlayerId(1)));
+        assert_eq!(loser.outcome, Some(CampaignOutcome::Defeat));
+        assert_eq!(victor.outcome, Some(CampaignOutcome::Victory));
+
+        let wire = encode_frame(&StateDelta::diff(&before, &loser)).expect("encode StateDelta");
+        let delta: StateDelta = decode_frame(&wire).expect("decode StateDelta");
+        let mut client = before.clone();
+        delta.apply(&mut client);
+        assert_eq!(client.winner, Some(1));
+        assert_eq!(client.supremacy.map(|s| (s.polity, s.progress_days)), Some((1, 12.0)));
+        assert_eq!(client.outcome, Some(CampaignOutcome::Defeat));
     }
 
     #[test]

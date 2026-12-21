@@ -6,7 +6,7 @@
 //! [`PlayerCommand`] over QUIC to the host and returns [`CommandAck`] (or an
 //! error string) back to the sender.
 
-use crate::campaign::{fmt_men, Campaign, PursuitTarget, UnitPosture, CITY_BUILD_DAYS, SCOUT_MEN_K};
+use crate::campaign::{fmt_men, Campaign, PeaceTerms, PursuitTarget, UnitPosture, CITY_BUILD_DAYS, SCOUT_MEN_K};
 use crate::continuum::ContinuumWorld;
 use crate::gpu_sim::FieldSnapshot;
 use crate::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechId};
@@ -72,6 +72,7 @@ pub enum CommandAction {
     BuildCityUpgrade { city_id: u32, building: CityBuilding },
     CancelCityUpgrade { city_id: u32 },
     CancelQueuedCityUpgrade { city_id: u32, queue_idx: usize },
+    DemolishCityUpgrade { city_id: u32, building: CityBuilding },
     BuildRoad { from: SiteRef, to: SiteRef, tier: RoadTier },
     CancelRoadConstruction { road_id: u32 },
 
@@ -84,6 +85,7 @@ pub enum CommandAction {
     ProposeAlliance { target: usize },
     ProposeCoalition { target: usize, hegemon: usize },
     OfferPeace { target: usize },
+    OfferTreaty { target: usize, terms: PeaceTerms },
     BreakAlliance { target: usize },
     SendSubsidy { target: usize },
     AcceptProposal { proposal_id: u32 },
@@ -126,6 +128,7 @@ impl CommandAction {
             CommandAction::BuildCityUpgrade { .. } => "build_city_upgrade",
             CommandAction::CancelCityUpgrade { .. } => "cancel_city_upgrade",
             CommandAction::CancelQueuedCityUpgrade { .. } => "cancel_queued_city_upgrade",
+            CommandAction::DemolishCityUpgrade { .. } => "demolish_city_upgrade",
             CommandAction::BuildRoad { .. } => "build_road",
             CommandAction::CancelRoadConstruction { .. } => "cancel_road_construction",
             CommandAction::SetActiveTech { .. } => "research_tech",
@@ -134,6 +137,7 @@ impl CommandAction {
             | CommandAction::ProposeAlliance { .. }
             | CommandAction::ProposeCoalition { .. }
             | CommandAction::OfferPeace { .. }
+            | CommandAction::OfferTreaty { .. }
             | CommandAction::BreakAlliance { .. }
             | CommandAction::SendSubsidy { .. }
             | CommandAction::AcceptProposal { .. }
@@ -598,6 +602,11 @@ impl Campaign {
                 ack(msg, AckPayload::None)
             }
 
+            CommandAction::DemolishCityUpgrade { city_id, building } => {
+                let msg = self.demolish_building(actor, city_id, building)?;
+                ack(msg, AckPayload::None)
+            }
+
             CommandAction::BuildRoad { from, to, tier } => {
                 let msg = self.build_road(world, actor, from, to, tier)?;
                 ack(msg, AckPayload::None)
@@ -643,6 +652,12 @@ impl Campaign {
             CommandAction::OfferPeace { target } => {
                 self.require_live_rival(actor, target)?;
                 let msg = self.offer_peace(actor, target)?;
+                ack(msg, AckPayload::None)
+            }
+
+            CommandAction::OfferTreaty { target, terms } => {
+                self.require_live_rival(actor, target)?;
+                let msg = self.propose_peace(actor, target, terms)?;
                 ack(msg, AckPayload::None)
             }
 
@@ -745,6 +760,7 @@ mod tests {
             CommandAction::BuildCityUpgrade { city_id: 1, building: CityBuilding::Market },
             CommandAction::CancelCityUpgrade { city_id: 1 },
             CommandAction::CancelQueuedCityUpgrade { city_id: 1, queue_idx: 0 },
+            CommandAction::DemolishCityUpgrade { city_id: 1, building: CityBuilding::Market },
             CommandAction::BuildRoad { from: SiteRef::City(1), to: SiteRef::City(2), tier: RoadTier::Road },
             CommandAction::CancelRoadConstruction { road_id: 7 },
             CommandAction::SetActiveTech { tech: TechId::ImperialRoads },
@@ -753,6 +769,10 @@ mod tests {
             CommandAction::ProposeAlliance { target: 2 },
             CommandAction::ProposeCoalition { target: 2, hegemon: 3 },
             CommandAction::OfferPeace { target: 2 },
+            CommandAction::OfferTreaty {
+                target: 2,
+                terms: PeaceTerms { take_cities: vec![4], give_gold: 50, ..Default::default() },
+            },
             CommandAction::BreakAlliance { target: 2 },
             CommandAction::SendSubsidy { target: 2 },
             CommandAction::AcceptProposal { proposal_id: 11 },
@@ -828,6 +848,7 @@ mod tests {
             created_day: 0.0,
             expires_day: 45.0,
             reason: "Test".into(),
+            terms: Default::default(),
         });
         assert!(c
             .apply_command(&world, &snap, PlayerCommand::new(0, 6, CommandAction::AcceptProposal { proposal_id: 999 }))

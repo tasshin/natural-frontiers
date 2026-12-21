@@ -49,16 +49,30 @@ pub enum AlertKind {
     WarDeclared,
     /// One of your armies / fleets was destroyed.
     UnitDestroyed,
+    /// One of your armies broke and is running.
+    ArmyRouted,
+    /// An occupied city is rioting or about to revolt.
+    UnrestRising,
+    /// A rival is closing in on winning by supremacy.
+    SupremacyThreat,
+    /// Other supremacy news: your own claim, or a claim collapsing.
+    SupremacyNews,
 }
 
 impl AlertKind {
     pub fn level(self) -> AlertLevel {
         match self {
-            AlertKind::SiegeBegun | AlertKind::SiteLost | AlertKind::CapitalLost | AlertKind::WarDeclared => {
-                AlertLevel::Critical
-            }
-            AlertKind::EnemyApproaching | AlertKind::SiegeCritical | AlertKind::UnitDestroyed => AlertLevel::Warning,
-            AlertKind::SiegeLifted | AlertKind::SiteCaptured => AlertLevel::Info,
+            AlertKind::SiegeBegun
+            | AlertKind::SiteLost
+            | AlertKind::CapitalLost
+            | AlertKind::WarDeclared
+            | AlertKind::SupremacyThreat => AlertLevel::Critical,
+            AlertKind::EnemyApproaching
+            | AlertKind::SiegeCritical
+            | AlertKind::UnitDestroyed
+            | AlertKind::ArmyRouted
+            | AlertKind::UnrestRising => AlertLevel::Warning,
+            AlertKind::SiegeLifted | AlertKind::SiteCaptured | AlertKind::SupremacyNews => AlertLevel::Info,
         }
     }
 
@@ -71,7 +85,11 @@ impl AlertKind {
     pub fn is_emergency(self) -> bool {
         matches!(
             self,
-            AlertKind::SiegeBegun | AlertKind::SiteLost | AlertKind::CapitalLost | AlertKind::WarDeclared
+            AlertKind::SiegeBegun
+                | AlertKind::SiteLost
+                | AlertKind::CapitalLost
+                | AlertKind::WarDeclared
+                | AlertKind::SupremacyThreat
         )
     }
 
@@ -86,6 +104,9 @@ impl AlertKind {
             AlertKind::SiteCaptured => "CAPTURED",
             AlertKind::WarDeclared => "WAR",
             AlertKind::UnitDestroyed => "DESTROYED",
+            AlertKind::ArmyRouted => "ROUTED",
+            AlertKind::UnrestRising => "UNREST",
+            AlertKind::SupremacyThreat | AlertKind::SupremacyNews => "SUPREMACY",
         }
     }
 }

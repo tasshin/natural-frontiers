@@ -23,16 +23,6 @@ pub enum CampaignOutcome {
     Resigned,
 }
 
-impl CampaignOutcome {
-    pub fn headline(self) -> &'static str {
-        match self {
-            CampaignOutcome::Victory => "VICTORY",
-            CampaignOutcome::Defeat => "DEFEAT",
-            CampaignOutcome::Resigned => "CAMPAIGN CONCLUDED",
-        }
-    }
-}
-
 /// Lifetime per-polity statistics accumulated across a campaign.
 /// Every field defaults cleanly so pre-summary saves load without error.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -408,9 +398,9 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
     {
         out.push(CampaignAward {
             title: "Greatest Empire",
-            subtitle: "Peak land control",
+            subtitle: "Most land held at one time",
             polity: pid,
-            value_text: format!("{}k km^2", fmt_commas(val.round() as u32)),
+            value_text: format!("{}k km²", fmt_commas(val.round() as u32)),
         });
     }
 
@@ -425,9 +415,9 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
     {
         out.push(CampaignAward {
             title: "Mistress of the Seas",
-            subtitle: "Peak naval projection",
+            subtitle: "Most sea held at one time",
             polity: pid,
-            value_text: format!("{}k km^2", fmt_commas(val.round() as u32)),
+            value_text: format!("{}k km²", fmt_commas(val.round() as u32)),
         });
     }
 
@@ -442,9 +432,9 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
     {
         out.push(CampaignAward {
             title: "Scourge of Armies",
-            subtitle: "Enemy losses inflicted",
+            subtitle: "Most enemy losses inflicted",
             polity: pid,
-            value_text: format!("{val:.1}k men"),
+            value_text: if val >= 1000.0 { format!("{:.2}M men", val / 1000.0) } else { format!("{val:.1}k men") },
         });
     }
 
@@ -459,9 +449,9 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
     {
         out.push(CampaignAward {
             title: "Master of Commerce",
-            subtitle: "Sea & overland trade",
+            subtitle: "Most gold from trade",
             polity: pid,
-            value_text: format!("{}g earned", fmt_commas(val.round() as u32)),
+            value_text: format!("{} gold", fmt_commas(val.round() as u32)),
         });
     }
 
@@ -476,14 +466,14 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
     {
         out.push(CampaignAward {
             title: "Iron Conqueror",
-            subtitle: "Cities & ports seized",
+            subtitle: "Most cities captured",
             polity: pid,
-            value_text: format!("{val} captured"),
+            value_text: format!("{val} {}", if val == 1 { "city" } else { "cities" }),
         });
     }
 
     // 6. Grand Scholar (Most Techs / Highest Epoch, breaking ties by active research progress)
-    if let Some((pid, techs, era, _)) = c
+    if let Some((pid, techs, _, _)) = c
         .polities
         .iter()
         .enumerate()
@@ -499,13 +489,13 @@ pub fn compute_awards(c: &Campaign) -> Vec<CampaignAward> {
                 })
                 .then_with(|| b.0.cmp(&a.0))
         })
-        .filter(|&(_, t, _, rp)| t > 0 || rp > 1.0)
+        .filter(|&(_, t, _, _)| t > 0)
     {
         out.push(CampaignAward {
             title: "Grand Scholar",
-            subtitle: "Technological mastery",
+            subtitle: "Furthest along the tech tree",
             polity: pid,
-            value_text: format!("{techs}/{} ({})", TechId::ALL.len(), era.short_label()),
+            value_text: format!("{techs} of {} techs", TechId::ALL.len()),
         });
     }
 
@@ -533,19 +523,6 @@ pub fn format_duration(sim_days: f64) -> String {
         format!("Day {total} ({years}y {rem}d)")
     } else {
         format!("Day {total}")
-    }
-}
-
-/// Format a K/D ratio cleanly.
-pub fn format_kd(kills_k: f32, casualties_k: f32) -> String {
-    if casualties_k < 0.05 {
-        if kills_k < 0.05 {
-            "-".to_string()
-        } else {
-            format!("{kills_k:.1}k : 0")
-        }
-    } else {
-        format!("{:.2}", kills_k / casualties_k)
     }
 }
 

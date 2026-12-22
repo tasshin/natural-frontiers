@@ -22,20 +22,25 @@ The prototype that used an H3 hex grid is preserved at the git tag `hex-v1`.
 | Input | Action |
 | --- | --- |
 | **Space** | Pause / resume |
-| `1x 2x 4x 8x` | Simulation speed (1x = 1.5 simulated days per second) |
-| **Left-drag** | Orbit the globe (a short click never orbits) |
+| **+ / −** | Faster / slower (1× is 1.5 simulated days per second) |
+| **Left-drag** | Turn the globe (a short click never turns it) |
 | **Scroll** | Zoom |
-| **Left-click** | Select a unit / city / port (Shift-click, Shift/Cmd-drag box, or double-click to multi-select), or use the active build tool |
-| **Right-click** | March / sail selected unit(s) (snaps cleanly into hovered City or Port centers), or right-click a visible enemy unit to **Pursue** |
-| **1 – 6** | Command Dock: Command, Found City (55), Build Port (60), Raise Army (50), Build Fleet (75), Raise Scout (20) |
-| **S / M / H / X** | Split army (`S`), Combine / rally-merge selected armies (`M`), Hold (`H`), Disband / decommission (`X`) |
-| **D / L / O** | Diplomacy tab (`D`), Imperial Ledger (`L`), collapsible Outliner (`O`) |
-| **F12 / F9** | Save bug-report bundle to `runs/latest/reports/` (`F12`), live GPU pixel debug inspector (`F9`) |
-| **Esc** | Back to Command, close modals, or clear selection |
+| **Left-click** | Select a unit or city (Shift-click, Shift/Cmd-drag a box, or double-click to select several), or use the active build tool |
+| **Right-click** | March or sail the selection (snaps to city centers), or pursue a visible enemy unit. Hold Shift to march overland only |
+| **1 – 6** | Command dock: Command, City, Army, Fleet, Scout, Road or railway |
+| **S / M / H / P / X** | Split, merge, halt, engage or hold, disband |
+| **D / G / B / T / L / O** | Diplomacy, Relations, Cities, Research, Ledger, forces list |
+| **F1** | Every key and mouse action on one sheet |
+| **Cmd/Ctrl ,** | Settings: text size, map labels, music, map layers, automatic pauses |
+| **Cmd/Ctrl + / −** | Text size |
+| **F12 / F9** | Save a bug-report bundle to `runs/latest/reports/` (`F12`), live GPU pixel inspector (`F9`) |
+| **Esc** | Back to Command, close a window, or clear the selection |
 
-The app opens on a **Start Screen** with a live 3D globe preview where you pick a scenario (**Europe & Med**, **Eurasia**, **Americas**, **Ancient Med**, **World Powers**, **Global 64**, or **Custom Start**), a starting epoch, and **Play a Nation** (from the list or directly on the globe) or **Watch Bots (Observer)** for an AI-only battle, or load a saved campaign. Playable games begin **paused** at Day 0 so you can survey your frontier and issue opening orders before pressing `Space` or clicking `▶`; Observer games start live at `2x` with full map visibility, speeds up to `16x` (keys `1`–`5`), live world standings, a **Next Front** battle jumper, and one-click mid-game **Take Command** (or **Switch to Observer Mode** from the Menu).
+The app opens on a **start screen** beside a live globe. Pick a map (**Europe & Med**, **Eurasia**, **Americas**, **Ancient Med**, **World Powers**, **Global 64** or **Custom Start**), an era, and a realm (from the list or on the globe), or watch the AI fight it out. Saved campaigns and multiplayer have their own tabs. Playable games begin **paused** at Day 0 so you can survey your frontier and give opening orders. Observer games start live at 2× with full map visibility, speeds up to 16× (keys `1`–`5`), world standings, a jump to the next front, and mid-game **Take command** (or **Switch to Observer Mode** from the menu).
 
-The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with budget/levy breakdowns on hover), clickable Siege/Choke/Dispatch alerts, clock controls, Ledger (`L`), and the Menu dropdown (Scenario & Nation Select, Theater, Era, Restart, Save/Load, F12 Report, F9 Debug). The bottom-right strip toggles Fog, Sea Control, Shipping Lanes, Roads, Place Names, Map lines, and the Chronicle ticker. In **Custom Start**, click any land on Earth to found your capital; regional AI rivals rise around it.
+The top bar shows your realm, treasury, manpower, research and forces, with breakdowns on hover, then the clock, the main screens and the menu. Sieges, blockades and treaty offers appear just below it and jump to the trouble when clicked. The strip at the bottom right switches fog, sea control, shipping lanes, roads, place names and the event log. In **Custom Start**, click any land on Earth to found your capital; rival realms rise around it.
+
+Declaring war, breaking an alliance and leaving a multiplayer table each ask for a second click.
 
 ## How it plays
 
@@ -52,11 +57,11 @@ The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with b
 - **City slots**: a Village holds 1 building, a Town 2, a City 3 and a Metropolis 4 (capitals get 1 more, and some techs add slots). Demolish a building to make room.
 - **Economy**: harvest is the arable land under your fluid, integrated from the GPU field; add maritime trade, subtract upkeep. Governing costs take a growing share of a large realm's income, buildings and units cost more as your income grows, and graft eats into an idle hoard.
 - **Technology (`T`)**: 36 techs in 6 branches, two steps per tier, paid for with universities and research patronage.
-- **Peace terms**: a running war score (cities taken, armies routed, losses) decides what a beaten realm will sign away. Offer any mix of cities and gold in either direction from the **Terms…** button in Diplomacy.
+- **Peace terms**: a running war score (cities taken, armies routed, losses) decides what a beaten realm will sign away. Offer any mix of cities and gold in either direction from the **Terms** button in Diplomacy.
 - **Supremacy**: from day 365, a realm with 45% of world power (30% with more than 12 realms, 60% in a duel) and a clear lead over the next strongest claims supremacy. If it holds on for 240 days it wins. Everyone sees the countdown, rivals turn on the claimant, and it runs backwards while the claimant is below the mark. Conquering every rival still wins outright.
-- **Military Fog of War & Scouts**: relief and coastlines stay legible like an atlas, while enemy armies, fleets, scouts, sieges, and blockades hide outside live vision until spotted (leaving fading 45-day last-seen intel ghosts). Sight scales with elevation (+35% horizon at 2,000 m) and shadows behind mountain ridges. AI realms obey the exact same per-polity LOS fog and intel memory. Fast Scouts (`[6]`) ride overland or launch dispatch boats from any coast.
+- **Military Fog of War & Scouts**: relief and coastlines stay legible like an atlas, while enemy armies, fleets, scouts, sieges, and blockades hide outside live vision until spotted (leaving fading 45-day last-seen intel ghosts). Sight scales with elevation (+35% horizon at 2,000 m) and shadows behind mountain ridges. AI realms obey the exact same per-polity LOS fog and intel memory. Fast Scouts (`[5]`) ride overland or launch dispatch boats from any coast.
 - **Diplomacy & Alliances (`D`)**: campaigns open at Peace (`Peace`, `War`, `Alliance`), with border friction, decaying goodwill, defensive/coalition calls to arms, shared allied vision/supply/trade lanes, Allied War Target beacons, proactive gold subsidies, graduated subsidy demands from strained allies, and endgame balance-of-power pact breaks.
-- **Adaptive score**: a timeless orchestral soundtrack follows your strategic situation, crossfading between Atlas (start screen), Peacetime (two rotating cues), Tension (hostile borders or a quiet war), War (combat near your cities or forces, sieges, fresh declarations), Crisis (multi-front pressure or your cities besieged), Supremacy (≥ 40% of all cities), and Victory / Defeat stings. It escalates after ~5 s of sustained fighting, relaxes only after ~35 s of calm, and ducks while paused. Volume & mute live under the 🔊 button in the top bar (saved to `saves/audio.json`).
+- **Adaptive score**: a timeless orchestral soundtrack follows your strategic situation, crossfading between Atlas (start screen), Peacetime (two rotating cues), Tension (hostile borders or a quiet war), War (combat near your cities or forces, sieges, fresh declarations), Crisis (multi-front pressure or your cities besieged), Supremacy (≥ 40% of all cities), and Victory / Defeat stings. It escalates after ~5 s of sustained fighting, relaxes only after ~35 s of calm, and ducks while paused. Volume and mute live under the speaker in the top bar and in Settings.
 - **Regional AI**: multi-order theater turns (up to 6 routes/turn) with tactical retreats, siege defense, frontier staging, rally-merging, wartime mobilization, naval wolfpacks, convoy hunting, and symmetric fog-of-war scouting.
 
 ## Code map
@@ -72,7 +77,14 @@ The top bar holds your realm crest, Era badge, Treasury & Manpower pills (with b
 | `src/tech.rs` | The 36-tech tree and its effects |
 | `src/music.rs` | Mood signals, hysteresis director and the crossfading `rodio` playback thread for `assets/music/` (generated by `scripts/gen_music.py`) |
 | `src/telemetry.rs` | Session event log (`runs/latest/events.jsonl`), periodic snapshots, save/load with `.field` sidecars, F12 bug-report bundles |
-| `src/main.rs` | The `egui` application: real-time loop, full-bleed grand-strategy HUD, markers, outliner, ledger, input |
+| `src/main.rs` | The `egui` application: real-time loop, input, top bar, dock, inspector, forces list, map markers and labels |
+| `src/theme.rs` | The design system: palette, typefaces, icons, frames and shared widgets. Style new UI from here |
+| `src/start_ui.rs` | Start screen: new game, saved campaigns, multiplayer |
+| `src/ledger_ui.rs` | Diplomacy, relations, cities, powers, trade and chronicle, plus peace terms |
+| `src/tech_ui.rs` | Research window |
+| `src/table_ui.rs` | Multiplayer lobby, player list, chat and map pings |
+| `src/settings_ui.rs` | Settings window |
+| `src/summary_ui.rs` | End-of-campaign summary |
 
 ## Development
 
@@ -84,8 +96,8 @@ cargo run --release --example continuum_smoke       # real-GPU PDE calibration +
 
 `continuum_smoke` measures how far influence blooms on open plains in every era, down the Nile, Danube and Mississippi, and against the Alps, Himalaya and Sahara. It then runs the Europe & Med preset for 200 days, checks who holds which capital and sea, and writes `continuum_smoke.ppm`.
 
-To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_OBSERVER=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, `NF_OPEN_TECH=1`, `NF_DEMO_STAKES=treaty|city|army|claim` (stages a war, an occupied city and a supremacy bid), and `NF_DEMO_SCOUT=lat,lon`. Set `NF_MUSIC=0` to start without music (automated captures are always silent). See `PLAN.md` for the full living roadmap and phase notes.
+To capture the running app headlessly, set `NF_SCREENSHOT=out.png`. Optional companions: `NF_SCREENSHOT_AFTER=<seconds>` (default 8), `NF_START_SCREEN=1`, `NF_OBSERVER=1`, `NF_SPEED=8`, `NF_THEATER=Eurasia`, `NF_NATION=Ottomans`, `NF_ERA=rail`, `NF_CAMERA=lat,lon,dist`, `NF_SELECT_ARMY=1`, `NF_SELECT_CITY=1`, `NF_TOOL=1..6`, `NF_OPEN_TECH=1`, `NF_LEDGER=diplomacy|relations|cities|powers|trade|chronicle`, `NF_SETTINGS=1`, `NF_HELP=1`, `NF_HOVER=x,y` (fractions of the map), `NF_START_PAGE=saves|online`, `NF_DEMO_TABLE=lobby|play`, `NF_DEMO_SUMMARY=overview|timeline|military|economy|tech|chronicle`, `NF_DEMO_STAKES=treaty|city|army|claim` (stages a war, an occupied city and a supremacy bid), and `NF_DEMO_SCOUT=lat,lon`. Check layouts at `NF_FONT_SCALE=1.0` and `1.4`, and at the smallest window with `NF_WINDOW=1024x660`. Set `NF_MUSIC=0` to start without music (automated captures are always silent). See `PLAN.md` for the full living roadmap and phase notes.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The bundled typefaces, Alegreya Sans and Marcellus, are under the SIL Open Font License; their licenses sit beside them in `assets/fonts/`, and `scripts/bake_fonts.py` rebuilds the subsets.

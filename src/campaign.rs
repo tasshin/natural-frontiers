@@ -4477,9 +4477,9 @@ impl Campaign {
                     day,
                     pid,
                     MilestoneKind::EpochAdvance,
-                    format!("{nm} enters the {}", new_era.label()),
+                    format!("{nm} entered the {} era", new_era.short_label()),
                 );
-                self.push_log(Some(pid), format!("{nm} enters the {}!", new_era.label()));
+                self.push_log(Some(pid), format!("{nm} entered the {} era!", new_era.short_label()));
             }
             if new_era.index() > highest_era.index() {
                 highest_era = new_era;
@@ -7680,7 +7680,7 @@ impl Campaign {
                 }
             }
         }
-        self.push_log(None, format!("The world enters the {}.", era.label()));
+        self.push_log(None, format!("The world enters the {} era.", era.short_label()));
     }
 
     // ---- Shipping lanes ---------------------------------------------------

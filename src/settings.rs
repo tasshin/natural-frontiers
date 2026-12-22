@@ -23,7 +23,7 @@ pub const UI_FONT_PRESETS: &[(&str, f32)] = &[
     ("Small", 0.90),
     ("Standard", 1.00),
     ("Large", 1.20),
-    ("XL", 1.40),
+    ("Largest", 1.40),
 ];
 
 /// Quick-pick map label size presets shown in the Settings window.
@@ -31,7 +31,7 @@ pub const MAP_FONT_PRESETS: &[(&str, f32)] = &[
     ("Small", 0.85),
     ("Standard", 1.00),
     ("Large", 1.25),
-    ("XL", 1.50),
+    ("Largest", 1.50),
 ];
 
 /// Base egui text-style sizes (in logical points) at `ui_font_scale = 1.0`.
@@ -79,6 +79,8 @@ pub struct Settings {
     pub show_coasts: bool,
     pub show_borders: bool,
     pub show_place_names: bool,
+    /// Realm names lettered across the globe when zoomed out.
+    pub show_realm_names: bool,
     /// HUD panels.
     pub show_outliner: bool,
     pub show_event_ticker: bool,
@@ -105,6 +107,7 @@ impl Default for Settings {
             show_coasts: true,
             show_borders: false,
             show_place_names: false,
+            show_realm_names: true,
             show_outliner: true,
             show_event_ticker: true,
             show_threat_board: true,

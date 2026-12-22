@@ -682,24 +682,29 @@ impl Campaign {
         &mut self,
         world: &ContinuumWorld,
         dmg: &[f32],
-        dmg_by: &[[f32; MAX_POLITIES]],
+        dmg_by: &[(usize, usize, f32)],
         flanked: &[bool],
     ) {
         let mut broken: Vec<(u32, usize)> = Vec::new();
         for i in 0..self.armies.len() {
+            if dmg[i] <= 0.0 || self.armies[i].embarked {
+                continue;
+            }
             let owner = self.armies[i].owner;
             let steady = self.polity_effects(owner).morale_loss_mult;
             let a = &mut self.armies[i];
-            if dmg[i] <= 0.0 || a.embarked {
-                continue;
-            }
             let frac = dmg[i] / (a.men_k + dmg[i]).max(0.1);
             let shock = if flanked[i] { 1.35 } else { 1.0 } * if matches!(a.supply, SupplyStatus::CutOff) { 1.5 } else { 1.0 };
             a.morale = (a.morale - MORALE_LOSS_PER_FRAC * frac * shock * steady).max(0.0);
             if a.morale < ROUT_MORALE && !a.is_routing() && !a.is_mustering() && a.men_k > ARMY_DISSOLVE_K {
-                let victor = (0..self.polities.len().min(MAX_POLITIES))
-                    .max_by(|&x, &y| dmg_by[i][x].total_cmp(&dmg_by[i][y]))
-                    .unwrap_or(owner);
+                let mut victor = owner;
+                let mut best_dmg = -1.0f32;
+                for &(unit_idx, att, d) in dmg_by {
+                    if unit_idx == i && d > best_dmg {
+                        best_dmg = d;
+                        victor = att;
+                    }
+                }
                 broken.push((a.id, victor));
             }
         }

@@ -1370,14 +1370,44 @@ impl Road {
 
     /// Geographic `(lat_rad, lon_rad)` of the active construction head (railhead / roadhead).
     pub fn head_pos(&self) -> Option<(f32, f32)> {
-        if self.waypoints.is_empty() {
+        let wps = &self.waypoints;
+        if wps.is_empty() {
             return None;
         }
-        if self.is_complete() {
-            return self.waypoints.last().copied();
+        if self.is_complete() || wps.len() < 2 {
+            return wps.last().copied();
         }
-        let (built, planned) = self.split_at_frac(self.built_frac);
-        built.last().copied().or_else(|| planned.first().copied())
+        let f = self.built_frac.clamp(0.0, 1.0);
+        if f <= 1e-5 {
+            return wps.first().copied();
+        }
+        if f >= 1.0 - 1e-5 {
+            return wps.last().copied();
+        }
+        let total: f32 = wps.windows(2).map(|w| great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
+        if total <= 1e-4 {
+            return wps.last().copied();
+        }
+        let target = total * f;
+        let mut acc = 0.0f32;
+        let last_seg = wps.len() - 2;
+        for (i, w) in wps.windows(2).enumerate() {
+            let seg = great_circle_km(w[0].0, w[0].1, w[1].0, w[1].1);
+            let next_acc = acc + seg;
+            if next_acc >= target || i == last_seg {
+                let t = if seg > 1e-5 { ((target - acc) / seg).clamp(0.0, 1.0) } else { 1.0 };
+                let (a, b) = (w[0], w[1]);
+                let mut dlon = b.1 - a.1;
+                if dlon > std::f32::consts::PI {
+                    dlon -= std::f32::consts::TAU;
+                } else if dlon < -std::f32::consts::PI {
+                    dlon += std::f32::consts::TAU;
+                }
+                return Some((a.0 + (b.0 - a.0) * t, a.1 + dlon * t));
+            }
+            acc = next_acc;
+        }
+        wps.last().copied()
     }
 }
 

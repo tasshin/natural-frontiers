@@ -260,6 +260,25 @@ impl FixedStepClock {
         self.total_ticks = self.total_ticks.saturating_add(ticks as u64);
         ticks
     }
+
+    /// Feed `delta_sim_days` into the accumulator (clamped to `max_ticks_per_frame`)
+    /// and return how many ticks are ready to run this frame. Pair with
+    /// [`Self::commit_tick`] after each executed tick so a wall-clock frame budget
+    /// can stop early cleanly without miscounting `total_ticks`.
+    pub fn prepare(&mut self, delta_sim_days: f32) -> u32 {
+        if !delta_sim_days.is_finite() || delta_sim_days <= 0.0 {
+            return 0;
+        }
+        let max_backlog = self.step_days * self.max_ticks_per_frame as f32;
+        self.accum_days = (self.accum_days + delta_sim_days).min(max_backlog);
+        ((self.accum_days / self.step_days).floor() as u32).min(self.max_ticks_per_frame)
+    }
+
+    /// Consume one executed fixed tick from the accumulator.
+    pub fn commit_tick(&mut self) {
+        self.accum_days = (self.accum_days - self.step_days).max(0.0);
+        self.total_ticks = self.total_ticks.saturating_add(1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,5 +1128,21 @@ mod tests {
             dist >= PLACEMENT_MIN_SEP_KM - 25.0,
             "colliding human pins should be separated: got {dist:.1} km"
         );
+    }
+
+    #[test]
+    fn fixed_step_clock_prepare_and_commit_support_budget_break() {
+        let mut clock = FixedStepClock::new(0.05, 16);
+        let ready = clock.prepare(0.50);
+        assert_eq!(ready, 10);
+        for _ in 0..4 {
+            clock.commit_tick();
+        }
+        clock.reset_remainder();
+        assert_eq!(clock.total_ticks(), 4);
+        // Next frame starts cleanly with no backlog spiral.
+        assert_eq!(clock.prepare(0.05), 1);
+        clock.commit_tick();
+        assert_eq!(clock.total_ticks(), 5);
     }
 }

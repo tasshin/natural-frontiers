@@ -14,8 +14,8 @@ use crate::alerts::{Alert, AlertKind, AlertSite, AlertWatch};
 use crate::continuum::{great_circle_km, latlon_to_unit, unit_to_latlon, ContinuumWorld, Era, MAX_POLITIES};
 use crate::gpu_sim::{FieldCell, FieldSnapshot, FieldSource, GpuSimParams, SIM_H, SIM_W, SNAP_H, SNAP_W};
 use crate::pathfind::{
-    find_army_route, find_army_route_pair, find_army_route_with_roads, find_land_path, find_sea_path, land_arc_clear,
-    sea_arc_clear,
+    find_army_route, find_army_route_pair, find_army_route_with_roads, find_land_path, find_sea_path,
+    find_sea_path_bounded, land_arc_clear, sea_arc_clear,
 };
 use crate::summary::{
     build_history_sample, format_duration, CampaignHistory, CampaignOutcome, MilestoneKind, PolityStats, INITIAL_HISTORY_INTERVAL_DAYS,
@@ -1854,7 +1854,7 @@ pub struct Campaign {
     elev_h: usize,
     /// Pathfinding cache (derived, not saved).
     #[serde(skip)]
-    lane_cache: HashMap<(u32, u32), Option<SeaRoute>>,
+    lane_cache: HashMap<(u32, u32), LaneCacheEntry>,
     last_snapshot_day: Option<f64>,
     ai_turn_rr: usize,
     /// Demographic health (0..1) of every `SNAP_W x SNAP_H` cell: the fraction
@@ -1913,10 +1913,56 @@ pub struct Campaign {
     /// The realm that won by supremacy.
     #[serde(default)]
     pub winner: Option<usize>,
+    /// Derived per-cell urban/harbour levy capacity cache (rebuilt on demand, never cloned/saved).
+    #[serde(skip)]
+    urban_levy_cache: Transient<UrbanLevyCache>,
+    /// Derived per-cell Granary/Depot manpower regrowth multiplier grid (never cloned/saved).
+    #[serde(skip)]
+    regrow_mult_cache: Transient<RegrowMultCache>,
+    /// Derived city-catchment outlook cache for AI expansion sweeps (never cloned/saved).
+    #[serde(skip)]
+    outlook_cache: Transient<CityOutlookCache>,
+}
+
+/// Wrapper for derived scratch/cache state that resets to `Default` on `Clone`
+/// so `Campaign::clone()` (used for saves/telemetry) copies zero cache memory.
+#[derive(Default)]
+struct Transient<T>(T);
+
+impl<T: Default> Clone for Transient<T> {
+    fn clone(&self) -> Self {
+        Self(T::default())
+    }
+}
+
+impl<T> std::fmt::Debug for Transient<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Transient(..)")
+    }
+}
+
+#[derive(Default)]
+struct UrbanLevyCache {
+    fingerprint: u64,
+    grid: Vec<f32>,
+    touched: Vec<usize>,
+}
+
+#[derive(Default)]
+struct RegrowMultCache {
+    fingerprint: u64,
+    grid: Vec<f32>,
 }
 
 /// A sea route: `(lat, lon)` waypoints and length in km.
 type SeaRoute = (Vec<(f32, f32)>, f32);
+
+#[derive(Clone, Debug)]
+enum LaneCacheEntry {
+    Route(SeaRoute),
+    /// Confirmed no sea route exists with length <= `f32` (`f32::INFINITY` if disconnected).
+    NoneUpTo(f32),
+}
 
 /// Seed data: `(name, lat_deg, lon_deg)`.
 type Site = (&'static str, f32, f32);
@@ -2534,6 +2580,14 @@ struct PolitySightCache {
     pid: usize,
     friendly_mask: u64,
     discs: Vec<SightDisc>,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+#[derive(Default)]
+struct CityOutlookCache {
+    fingerprint: u64,
+    ctx: Option<CityOutlookCtx>,
 }
 
 struct CityOutlookCtx {
@@ -2959,6 +3013,9 @@ impl Campaign {
             road_grid: vec![0u8; SIM_W * SIM_H],
             supremacy: None,
             winner: None,
+            urban_levy_cache: Transient::default(),
+            regrow_mult_cache: Transient::default(),
+            outlook_cache: Transient::default(),
         }
     }
 
@@ -3918,8 +3975,30 @@ impl Campaign {
             a.legacy_strength = None;
         }
         self.lane_cache.clear();
+        let port_sea_comp: HashMap<u32, u32> = self
+            .cities
+            .iter()
+            .filter_map(|c| {
+                let (wl, wo) = c.water_pos()?;
+                let (wx, wy) = world.latlon_to_px(wl, wo);
+                let comp = world.sea_component(wx, wy, self.era);
+                (comp != 0).then_some((c.id, comp))
+            })
+            .collect();
         for lane in &mut self.lanes {
             lane.samples = resample(&lane.waypoints, 60.0);
+            if lane.waypoints.len() >= 2 && lane.sea_km > 0.0 {
+                if let (Some(&ca), Some(&cb)) = (port_sea_comp.get(&lane.from_port_id), port_sea_comp.get(&lane.to_port_id)) {
+                    if ca == cb {
+                        let key = (lane.from_port_id.min(lane.to_port_id), lane.from_port_id.max(lane.to_port_id));
+                        let mut pts = lane.waypoints.clone();
+                        if lane.from_port_id > lane.to_port_id {
+                            pts.reverse();
+                        }
+                        self.lane_cache.insert(key, LaneCacheEntry::Route((pts, lane.sea_km)));
+                    }
+                }
+            }
         }
         // Re-plan the sea-leg graph with this build's rules (older saves carry
         // lanes built with a longer era reach); throughputs carry over.
@@ -4441,14 +4520,44 @@ impl Campaign {
     /// Advance research for every living polity; unlock completed techs and evolve epochs.
     fn step_research(&mut self, dt: f32) {
         let n = self.polities.len();
+        let mut uni_rp_each = [0.0f32; MAX_POLITIES];
+        for (pid, p) in self.polities.iter().enumerate().take(MAX_POLITIES) {
+            if p.alive {
+                uni_rp_each[pid] = p.tech.effects().university_rp;
+            }
+        }
+        let mut uni_outputs: Vec<Vec<f32>> = vec![Vec::new(); n];
+        for c in &self.cities {
+            if c.owner < n && self.polities[c.owner].alive && !c.is_under_construction() && c.has_building(CityBuilding::University) {
+                let urp = if c.owner < MAX_POLITIES {
+                    uni_rp_each[c.owner]
+                } else {
+                    self.polities[c.owner].tech.effects().university_rp
+                };
+                let rp = c.university_rp(urp);
+                if rp > 0.0 {
+                    uni_outputs[c.owner].push(rp);
+                }
+            }
+        }
         let mut completed: Vec<(usize, TechId, Era, Era)> = Vec::new();
         for pid in 0..n {
             if !self.polities[pid].alive {
                 continue;
             }
-            let (base, unis, patronage) = self.polity_research_rate(pid);
-            let rate = base + unis + patronage;
+            let unis: f32 = if uni_outputs[pid].is_empty() {
+                0.0
+            } else {
+                uni_outputs[pid].sort_by(|a, b| b.total_cmp(a));
+                uni_outputs[pid]
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, &rp)| rp * UNIVERSITY_DIMINISHING_FACTOR.powi(rank as i32))
+                    .sum()
+            };
             let p = &mut self.polities[pid];
+            let patronage = if p.treasury > 0.0 { p.tech.funding.bonus_rp_per_day() } else { 0.0 };
+            let rate = BASE_RESEARCH_RP_PER_DAY + unis + patronage;
             p.tech.rp_per_day = rate;
             if p.tech.active.is_none() || p.tech.active.is_some_and(|t| !p.tech.can_research(t)) {
                 p.tech.active = p.tech.next_default_tech();
@@ -4919,60 +5028,56 @@ impl Campaign {
     }
 
     /// Economic base of a City (including harbour commerce if coastal) for overland road/rail trade pricing.
+    fn city_overland_wealth_fast(c: &City, basin_override: Option<f32>) -> f32 {
+        if c.is_under_construction() {
+            return 0.0;
+        }
+        let basin = basin_override
+            .unwrap_or_else(|| if c.basin_wealth > 0.0 { c.basin_wealth } else { c.estimate_initial_basin() });
+        let mut bmult = 1.0f32;
+        if c.has_building(CityBuilding::Market) {
+            bmult *= 1.35;
+        }
+        if c.has_building(CityBuilding::Granary) {
+            bmult *= 1.12;
+        }
+        if c.has_building(CityBuilding::CustomHouse) {
+            bmult *= 1.20;
+        }
+        let size_fac = (0.45 + 0.35 * c.size).min(1.5);
+        let harbour_bonus = c.harbour.as_ref().map_or(0.0, |h| {
+            h.export_wealth * 0.30 + h.own_trade * 0.35 + h.transit_cargo * 0.15
+        });
+        (basin.max(0.0) * bmult * size_fac + harbour_bonus).max(0.0)
+    }
+
     fn site_overland_wealth(&self, site: SiteRef, city_land_basin: Option<&[f32]>) -> f32 {
         match site {
             SiteRef::City(id) => {
                 let Some((idx, c)) = self.cities.iter().enumerate().find(|(_, c)| c.id == id) else {
                     return 0.0;
                 };
-                if c.is_under_construction() {
-                    return 0.0;
-                }
-                let basin = city_land_basin
-                    .and_then(|lb| lb.get(idx).copied())
-                    .unwrap_or_else(|| if c.basin_wealth > 0.0 { c.basin_wealth } else { c.estimate_initial_basin() });
-                let mut bmult = 1.0f32;
-                if c.has_building(CityBuilding::Market) {
-                    bmult *= 1.35;
-                }
-                if c.has_building(CityBuilding::Granary) {
-                    bmult *= 1.12;
-                }
-                if c.has_building(CityBuilding::CustomHouse) {
-                    bmult *= 1.20;
-                }
-                let size_fac = (0.45 + 0.35 * c.size).min(1.5);
-                let harbour_bonus = c.harbour.as_ref().map_or(0.0, |h| {
-                    h.export_wealth * 0.30 + h.own_trade * 0.35 + h.transit_cargo * 0.15
-                });
-                (basin.max(0.0) * bmult * size_fac + harbour_bonus).max(0.0)
+                Self::city_overland_wealth_fast(c, city_land_basin.and_then(|lb| lb.get(idx).copied()))
             }
         }
     }
 
-    /// Quick estimate of daily overland trade revenue (`pid`'s share, gold/day) earned by a
-    /// direct road/rail link `(from, to)` at `tier` (or the incremental gain when upgrading).
-    pub fn estimate_road_trade_delta(
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_road_trade_delta_fast(
         &self,
         pid: usize,
-        from: SiteRef,
-        to: SiteRef,
+        o1: usize,
+        la1: f32,
+        wa: f32,
+        o2: usize,
+        la2: f32,
+        wb: f32,
+        span: f32,
         tier: RoadTier,
         est_km: f32,
         is_upgrade: bool,
     ) -> f32 {
-        let Some((o1, la1, lo1, _)) = self.site_info(from) else { return 0.0 };
-        let Some((o2, la2, lo2, _)) = self.site_info(to) else { return 0.0 };
-        if self.are_at_war(o1, o2) {
-            return 0.0;
-        }
-        let span = great_circle_km(la1, lo1, la2, lo2);
-        if span < OVERLAND_MIN_SPAN_KM {
-            return 0.0;
-        }
-        let wa = self.site_overland_wealth(from, None);
-        let wb = self.site_overland_wealth(to, None);
-        if wa < OVERLAND_MIN_WEALTH || wb < OVERLAND_MIN_WEALTH {
+        if self.are_at_war(o1, o2) || span < OVERLAND_MIN_SPAN_KM || wa < OVERLAND_MIN_WEALTH || wb < OVERLAND_MIN_WEALTH {
             return 0.0;
         }
         let dip_mult = if o1 == o2 {
@@ -5006,6 +5111,25 @@ impl Campaign {
         } else {
             new_val
         }
+    }
+
+    /// Quick estimate of daily overland trade revenue (`pid`'s share, gold/day) earned by a
+    /// direct road/rail link `(from, to)` at `tier` (or the incremental gain when upgrading).
+    pub fn estimate_road_trade_delta(
+        &self,
+        pid: usize,
+        from: SiteRef,
+        to: SiteRef,
+        tier: RoadTier,
+        est_km: f32,
+        is_upgrade: bool,
+    ) -> f32 {
+        let Some((o1, la1, lo1, _)) = self.site_info(from) else { return 0.0 };
+        let Some((o2, la2, lo2, _)) = self.site_info(to) else { return 0.0 };
+        let span = great_circle_km(la1, lo1, la2, lo2);
+        let wa = self.site_overland_wealth(from, None);
+        let wb = self.site_overland_wealth(to, None);
+        self.estimate_road_trade_delta_fast(pid, o1, la1, wa, o2, la2, wb, span, tier, est_km, is_upgrade)
     }
 
     /// Nearby sites eligible for a new/upgraded road from `from`:
@@ -5226,41 +5350,47 @@ impl Campaign {
         // Losing `from` (or missing endpoint) cancels unfinished work; war with `to`,
         // siege on `from`, or hostile armies near the active construction head pauses it.
         if self.roads.iter().any(|r| !r.is_complete()) {
-            let n_pol = self.polities.len();
-            let war_mat: Vec<Vec<bool>> = (0..n_pol)
-                .map(|a| (0..n_pol).map(|b| self.are_at_war(a, b)).collect())
-                .collect();
-            let land_armies: Vec<(usize, f32, f32)> = self
+            let n_pol = self.polities.len().min(MAX_POLITIES);
+            let mut war_mask = [0u64; MAX_POLITIES];
+            for a in 0..n_pol {
+                let mut wm = 0u64;
+                for b in 0..n_pol {
+                    if self.are_at_war(a, b) {
+                        wm |= 1u64 << b;
+                    }
+                }
+                war_mask[a] = wm;
+            }
+            let cos_head_threat = (ROAD_HEAD_THREAT_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+            let land_armies: Vec<(usize, Vec3)> = self
                 .armies
                 .iter()
-                .filter(|a| !a.embarked && a.men_k > 0.5)
-                .map(|a| (a.owner, a.lat, a.lon))
+                .filter(|a| !a.embarked && a.men_k > 0.5 && a.owner < n_pol && war_mask[a.owner] != 0)
+                .map(|a| (a.owner, latlon_to_unit(a.lat, a.lon)))
                 .collect();
-            // Snapshot site metadata up front so we can mutate `self.roads` freely.
-            let road_meta: Vec<(Option<(usize, f32, String)>, Option<(usize, String)>)> = self
-                .roads
+            // Index cities by id once so incomplete-road lookups are O(1) with no String clones.
+            let city_lookup: HashMap<u32, (usize, f32, usize)> = self
+                .cities
                 .iter()
-                .map(|r| {
-                    if r.is_complete() {
-                        return (None, None);
-                    }
-                    let fi = self.site_info(r.from).map(|x| (x.0, self.site_siege(r.from), x.3));
-                    let ti = self.site_info(r.to).map(|x| (x.0, x.3));
-                    (fi, ti)
-                })
+                .enumerate()
+                .map(|(idx, c)| (c.id, (c.owner, c.siege, idx)))
                 .collect();
 
             let mut remove_ids: Vec<u32> = Vec::new();
             let mut need_full_rebuild = false;
             let mut incremental_polys: Vec<(Vec<(f32, f32)>, u8)> = Vec::new();
 
-            for (r, (from_info, to_info)) in self.roads.iter_mut().zip(road_meta) {
+            for r in &mut self.roads {
                 if r.is_complete() {
                     continue;
                 }
+                let SiteRef::City(from_id) = r.from;
+                let SiteRef::City(to_id) = r.to;
+                let from_info = city_lookup.get(&from_id).copied();
+                let to_info = city_lookup.get(&to_id).copied();
                 let alive = self.polities.get(r.owner).is_some_and(|p| p.alive);
                 let lost_origin = !alive
-                    || from_info.as_ref().map_or(true, |(fo, _, _)| *fo != r.owner)
+                    || from_info.map_or(true, |(fo, _, _)| fo != r.owner)
                     || to_info.is_none();
                 if lost_origin {
                     if let Some(base) = r.base_tier.take() {
@@ -5275,17 +5405,16 @@ impl Campaign {
                     need_full_rebuild = true;
                     continue;
                 }
-                let (_, from_siege, n1) = from_info.unwrap();
-                let (to_owner, n2) = to_info.unwrap();
-                let war_with_to = r.owner < n_pol && to_owner < n_pol && war_mat[r.owner][to_owner];
-                let head_threat = r.head_pos().is_some_and(|(hla, hlo)| {
-                    land_armies.iter().any(|&(ao, ala, alo)| {
-                        ao < n_pol
-                            && r.owner < n_pol
-                            && war_mat[r.owner][ao]
-                            && great_circle_km(hla, hlo, ala, alo) <= ROAD_HEAD_THREAT_KM
-                    })
-                });
+                let (_, from_siege, from_ci) = from_info.unwrap();
+                let (to_owner, _, to_ci) = to_info.unwrap();
+                let wmask = if r.owner < n_pol { war_mask[r.owner] } else { 0 };
+                let war_with_to = to_owner < n_pol && (wmask & (1u64 << to_owner)) != 0;
+                let head_threat = wmask != 0
+                    && !land_armies.is_empty()
+                    && r.head_pos().is_some_and(|(hla, hlo)| {
+                        let hu = latlon_to_unit(hla, hlo);
+                        land_armies.iter().any(|&(ao, au)| (wmask & (1u64 << ao)) != 0 && hu.dot(au) >= cos_head_threat)
+                    });
                 if from_siege > 0.0 || war_with_to || head_threat {
                     r.build_stalled = true;
                     continue;
@@ -5307,6 +5436,8 @@ impl Campaign {
                     }
                     roads_done.push(r.owner);
                     let pn = self.polities.get(r.owner).map_or("?", |p| p.name.as_str());
+                    let n1 = &self.cities[from_ci].name;
+                    let n2 = &self.cities[to_ci].name;
                     let verb = if was_upg { "finishes upgrading to a" } else { "completes the" };
                     logs.push((
                         Some(r.owner),
@@ -5397,28 +5528,39 @@ impl Campaign {
             return (None, RoadSpeedProfile::foot_base());
         }
         let direct_km = great_circle_km(start.0, start.1, goal.0, goal.1);
-        let max_sum_km = direct_km * 2.2 + 800.0;
+        let max_sum_km = direct_km * 1.85 + 260.0;
         let su = latlon_to_unit(start.0, start.1);
         let gu = latlon_to_unit(goal.0, goal.1);
-        let max_single_km = direct_km * 1.4 + 600.0;
-        let cos_single = (max_single_km / crate::continuum::EARTH_RADIUS_KM).min(std::f32::consts::PI).cos();
+        let cos_bound = (max_sum_km / crate::continuum::EARTH_RADIUS_KM).min(std::f32::consts::PI).cos();
+        let in_ellipse = |p: (f32, f32)| -> bool {
+            let u = latlon_to_unit(p.0, p.1);
+            let ds = su.dot(u);
+            if ds < cos_bound {
+                return false;
+            }
+            let dg = gu.dot(u);
+            if dg < cos_bound {
+                return false;
+            }
+            let km = (ds.clamp(-1.0, 1.0).acos() + dg.clamp(-1.0, 1.0).acos()) * crate::continuum::EARTH_RADIUS_KM;
+            km <= max_sum_km
+        };
         let mut any_road = false;
         let mut any_rail = false;
         let base_profile = self.polity_effects(pid).road_profile;
         for r in &self.roads {
-            if r.waypoints.is_empty() || r.built_frac <= 0.01 {
+            let wlen = r.waypoints.len();
+            if wlen == 0 || r.built_frac <= 0.01 {
                 continue;
             }
-            let first = r.waypoints[0];
-            let last = *r.waypoints.last().unwrap();
-            let u0 = latlon_to_unit(first.0, first.1);
-            let u1 = latlon_to_unit(last.0, last.1);
-            let near = (su.dot(u0) >= cos_single && gu.dot(u0) >= cos_single)
-                || (su.dot(u1) >= cos_single && gu.dot(u1) >= cos_single)
-                || (great_circle_km(start.0, start.1, first.0, first.1) + great_circle_km(first.0, first.1, goal.0, goal.1) <= max_sum_km)
-                || (great_circle_km(start.0, start.1, last.0, last.1) + great_circle_km(last.0, last.1, goal.0, goal.1) <= max_sum_km);
+            let near = in_ellipse(r.waypoints[0])
+                || (wlen > 1 && in_ellipse(r.waypoints[wlen - 1]))
+                || (wlen > 2 && in_ellipse(r.waypoints[wlen / 2]));
             if near {
                 any_road = true;
+                if !base_profile.can_use_rail {
+                    break;
+                }
                 if r.has_any_rail_segment() {
                     any_rail = true;
                     break;
@@ -6693,6 +6835,8 @@ impl Campaign {
             }
         }
         let mut discs = Vec::new();
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
         let mut push_disc = |lat: f32, lon: f32, base_r: f32, hg: bool, owner: usize| {
             let (vm, rm) = if owner < MAX_POLITIES { vr[owner] } else { (1.0, own_ridge) };
             let r = if hg {
@@ -6700,8 +6844,14 @@ impl Campaign {
             } else {
                 base_r * vm
             };
+            let u = latlon_to_unit(lat, lon);
+            let half_ang = (0.5 * r / crate::continuum::EARTH_RADIUS_KM).min(std::f32::consts::FRAC_PI_2);
+            let chord_r = 2.0 * half_ang.sin();
+            let ext = Vec3::splat(chord_r);
+            aabb_min = aabb_min.min(u - ext);
+            aabb_max = aabb_max.max(u + ext);
             discs.push(SightDisc {
-                u: latlon_to_unit(lat, lon),
+                u,
                 cos_r: (r / crate::continuum::EARTH_RADIUS_KM).cos(),
                 r,
                 lat,
@@ -6744,6 +6894,8 @@ impl Campaign {
             pid,
             friendly_mask,
             discs,
+            aabb_min,
+            aabb_max,
         }
     }
 
@@ -6767,7 +6919,19 @@ impl Campaign {
                 return true;
             }
         }
+        if cache.discs.is_empty() {
+            return false;
+        }
         let target_u = latlon_to_unit(lat, lon);
+        if target_u.x < cache.aabb_min.x
+            || target_u.x > cache.aabb_max.x
+            || target_u.y < cache.aabb_min.y
+            || target_u.y > cache.aabb_max.y
+            || target_u.z < cache.aabb_min.z
+            || target_u.z > cache.aabb_max.z
+        {
+            return false;
+        }
         for d in &cache.discs {
             let dot = target_u.dot(d.u);
             if dot < d.cos_r {
@@ -7385,52 +7549,148 @@ impl Campaign {
         &self.manpower_health
     }
 
-    /// Urban levy bonus per city / harbour cell `(cell, k men)`.
-    /// Scales city levies with captured basin wealth and dampens sister ports'
-    /// flat harbour base so packing settlements into one bay cannot print free manpower.
-    fn urban_levy(&self) -> Vec<(usize, f32)> {
-        let cities = self.cities.iter().filter(|c| !c.is_under_construction()).map(|c| {
+    #[inline]
+    fn fnv_mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+
+    /// Lightweight fingerprint of every city/harbour field that affects `urban_levy`.
+    fn urban_levy_fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        Self::fnv_mix(&mut h, self.cities.len() as u64);
+        for c in &self.cities {
+            if c.is_under_construction() {
+                continue;
+            }
+            let bflags = (u64::from(c.has_building(CityBuilding::Granary)))
+                | (u64::from(c.has_building(CityBuilding::Drydock)) << 1);
+            let hfeed = c.harbour.as_ref().map_or(u64::MAX, |hb| hb.incoming_lane_feed.to_bits() as u64);
+            Self::fnv_mix(&mut h, ((c.id as u64) << 32) | (c.owner as u64) | (bflags << 24));
+            Self::fnv_mix(&mut h, ((c.lat.to_bits() as u64) << 32) | (c.lon.to_bits() as u64));
+            Self::fnv_mix(&mut h, ((c.size.to_bits() as u64) << 32) | (c.basin_wealth.to_bits() as u64));
+            Self::fnv_mix(&mut h, ((c.arability.to_bits() as u64) << 32) ^ hfeed);
+        }
+        h | 1
+    }
+
+    /// Populate `out_add(cell, extra_k)` for all operational cities and coastal harbours.
+    /// Groups ports by owner in a single flat buffer so sister-port overlap runs in
+    /// O(sum(ports_per_owner^2)) without per-polity heap allocations.
+    fn emit_urban_levy(&self, mut add: impl FnMut(usize, f32)) {
+        let n_pol = self.polities.len().min(MAX_POLITIES);
+        let mut port_cnt = [0usize; MAX_POLITIES];
+        for c in &self.cities {
+            if c.is_under_construction() {
+                continue;
+            }
+            let cell = snap_cell_of(c.lat, c.lon);
             let basin = if c.basin_wealth > 0.0 { c.basin_wealth } else { c.estimate_initial_basin() };
             let basin_mult = (basin / 3.0).clamp(0.15, 1.05).sqrt();
             let urban = URBAN_LEVY_K * (c.size - 0.75).max(0.0) * basin_mult;
-            (snap_cell_of(c.lat, c.lon), urban + c.granary_levy_k())
-        });
-        let port_cities: Vec<(&City, &Harbour, Vec3)> = self
-            .cities
-            .iter()
-            .filter(|c| !c.is_under_construction())
-            .filter_map(|c| c.harbour.as_ref().map(|h| (c, h, latlon_to_unit(c.lat, c.lon))))
-            .collect();
-        let cos_sister = (LANE_SISTER_KM / crate::continuum::EARTH_RADIUS_KM).cos();
-        const INV_110_2: f32 = (crate::continuum::EARTH_RADIUS_KM * crate::continuum::EARTH_RADIUS_KM * 2.0) / (110.0 * 110.0);
-        let ports = port_cities.iter().enumerate().map(|(i, &(c, h, pu))| {
-            let mut overlap = 1.0f32;
-            for (j, &(o, _, ou)) in port_cities.iter().enumerate() {
-                if i == j || o.owner != c.owner {
-                    continue;
-                }
-                let dot = pu.dot(ou);
-                if dot > cos_sister {
-                    overlap += 1.0 / (1.0 + (1.0 - dot).max(0.0) * INV_110_2);
+            let city_k = urban + c.granary_levy_k();
+            if city_k > 0.0 {
+                add(cell, city_k);
+            }
+            if let Some(h) = &c.harbour {
+                if c.owner < n_pol {
+                    port_cnt[c.owner] += 1;
+                } else {
+                    let feed = h.incoming_lane_feed.clamp(0.0, 2.0);
+                    let dd = if c.has_building(CityBuilding::Drydock) { 3.0 } else { 0.0 };
+                    add(cell, HARBOUR_LEVY_K * (1.0 + 0.5 * feed) + dd);
                 }
             }
-            let sister_share = 1.0 / overlap;
-            let drydock = if c.has_building(CityBuilding::Drydock) { 3.0 * sister_share } else { 0.0 };
-            (
-                snap_cell_of(c.lat, c.lon),
-                HARBOUR_LEVY_K * (sister_share + 0.5 * h.incoming_lane_feed.clamp(0.0, 2.0)) + drydock,
-            )
-        });
-        cities.chain(ports).collect()
+        }
+        let mut port_off = [0usize; MAX_POLITIES + 1];
+        for i in 0..n_pol {
+            port_off[i + 1] = port_off[i] + port_cnt[i];
+        }
+        let total_ports = port_off[n_pol];
+        if total_ports == 0 {
+            return;
+        }
+        let mut ports = vec![(0usize, Vec3::ZERO, 0.0f32, false); total_ports];
+        let mut pw = port_off;
+        for c in &self.cities {
+            if c.is_under_construction() || c.owner >= n_pol {
+                continue;
+            }
+            if let Some(h) = &c.harbour {
+                let feed = h.incoming_lane_feed.clamp(0.0, 2.0);
+                let drydock = c.has_building(CityBuilding::Drydock);
+                ports[pw[c.owner]] = (snap_cell_of(c.lat, c.lon), latlon_to_unit(c.lat, c.lon), feed, drydock);
+                pw[c.owner] += 1;
+            }
+        }
+        let cos_sister = (LANE_SISTER_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        const INV_110_2: f32 =
+            (crate::continuum::EARTH_RADIUS_KM * crate::continuum::EARTH_RADIUS_KM * 2.0) / (110.0 * 110.0);
+        for o in 0..n_pol {
+            let slice = &ports[port_off[o]..port_off[o + 1]];
+            for (i, &(cell, pu, feed, drydock)) in slice.iter().enumerate() {
+                let mut overlap = 1.0f32;
+                for (j, &(_, ou, _, _)) in slice.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let dot = pu.dot(ou);
+                    if dot > cos_sister {
+                        overlap += 1.0 / (1.0 + (1.0 - dot).max(0.0) * INV_110_2);
+                    }
+                }
+                let sister_share = 1.0 / overlap;
+                let dd = if drydock { 3.0 * sister_share } else { 0.0 };
+                add(cell, HARBOUR_LEVY_K * (sister_share + 0.5 * feed) + dd);
+            }
+        }
     }
 
-    /// Total levy capacity (k men, all polities) of cell `i`.
-    fn cell_cap(&self, i: usize, urban: &[(usize, f32)]) -> f32 {
-        let base = self.snap_cells.get(i).map_or(0.0, |c| c.levy_k);
-        base + urban.iter().filter(|u| u.0 == i).map(|u| u.1).sum::<f32>()
+    /// Refresh the O(1) `SNAP_CELLS` urban/harbour levy cache when cities/harbours changed.
+    fn refresh_urban_levy_cache(&mut self) {
+        let fp = self.urban_levy_fingerprint();
+        if self.urban_levy_cache.0.fingerprint == fp && self.urban_levy_cache.0.grid.len() == SNAP_CELLS {
+            return;
+        }
+        let mut cache = std::mem::take(&mut self.urban_levy_cache.0);
+        if cache.grid.len() != SNAP_CELLS {
+            cache.grid = vec![0.0f32; SNAP_CELLS];
+            cache.touched.clear();
+        } else {
+            for idx in cache.touched.drain(..) {
+                cache.grid[idx] = 0.0;
+            }
+        }
+        self.emit_urban_levy(|cell, k| {
+            if cell < SNAP_CELLS && k > 0.0 {
+                if cache.grid[cell] == 0.0 {
+                    cache.touched.push(cell);
+                }
+                cache.grid[cell] += k;
+            }
+        });
+        cache.fingerprint = fp;
+        self.urban_levy_cache.0 = cache;
+    }
+
+    /// Sorted, cell-merged urban levy fallback for immutable `&self` queries when cache is cold.
+    fn urban_levy_sorted(&self) -> Vec<(usize, f32)> {
+        let mut out: Vec<(usize, f32)> = Vec::with_capacity(self.cities.len());
+        self.emit_urban_levy(|cell, k| out.push((cell, k)));
+        out.sort_unstable_by_key(|x| x.0);
+        let mut merged: Vec<(usize, f32)> = Vec::with_capacity(out.len());
+        for (cell, k) in out {
+            if let Some(last) = merged.last_mut().filter(|m| m.0 == cell) {
+                last.1 += k;
+            } else {
+                merged.push((cell, k));
+            }
+        }
+        merged
     }
 
     /// `pid`'s land share of cell `i` (same normalisation as the economy).
+    #[inline]
     fn land_share(snap: &FieldSnapshot, i: usize, pid: usize) -> f32 {
         if pid >= MAX_POLITIES {
             return 0.0;
@@ -7443,11 +7703,33 @@ impl Campaign {
         l[pid] / total.max(1.0)
     }
 
-    /// Cells of `pid`'s recruitment basin: `(cell, total cap k, share)` for
-    /// every snapshot cell centred within `radius_km` that `pid` holds.
-    fn basin_cells(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32) -> Vec<(usize, f32, f32)> {
-        let urban = self.urban_levy();
-        let mut out = Vec::new();
+    #[inline]
+    fn snap_row_cos(y: usize) -> f32 {
+        static TABLE: std::sync::OnceLock<[f32; SNAP_H]> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut t = [0.0f32; SNAP_H];
+            for (row, slot) in t.iter_mut().enumerate() {
+                let (clat, _) = snap_cell_center(row * SNAP_W);
+                *slot = clat.cos().max(0.02);
+            }
+            t
+        })[y]
+    }
+
+    /// Core basin-cell gather into `out` using either the O(1) cached grid or a sorted fallback slice.
+    #[allow(clippy::too_many_arguments)]
+    fn basin_cells_into(
+        &self,
+        snap: &FieldSnapshot,
+        pid: usize,
+        lat: f32,
+        lon: f32,
+        radius_km: f32,
+        urban_grid: Option<&[f32]>,
+        urban_sorted: &[(usize, f32)],
+        out: &mut Vec<(usize, f32, f32)>,
+    ) {
+        out.clear();
         let center_u = latlon_to_unit(lat, lon);
         let cos_r = (radius_km / crate::continuum::EARTH_RADIUS_KM).cos();
         let row_deg = 180.0 / SNAP_H as f32;
@@ -7459,29 +7741,78 @@ impl Campaign {
         };
         let (u_lon, _) = crate::continuum::latlon_to_uv(lat, lon);
         let cx = (u_lon * SNAP_W as f32) as i32;
+        let deg_scale = radius_km / (111.2 * (360.0 / SNAP_W as f32));
+        let snap_w_i = SNAP_W as i32;
+        let cells = &self.snap_cells;
         for y in y0..=y1 {
-            let (clat, _) = snap_cell_center(y * SNAP_W);
-            let cos = clat.cos().max(0.02);
-            let span = ((radius_km / (111.2 * cos)) / (360.0 / SNAP_W as f32)).ceil() as i32 + 1;
-            let full_row = 2 * span + 1 >= SNAP_W as i32;
-            let (xa, xb) = if full_row { (0, SNAP_W as i32 - 1) } else { (cx - span, cx + span) };
+            let cos = Self::snap_row_cos(y);
+            let span = (deg_scale / cos).ceil() as i32 + 1;
+            let full_row = 2 * span + 1 >= snap_w_i;
+            let (xa, xb) = if full_row { (0, snap_w_i - 1) } else { (cx - span, cx + span) };
+            let row_base = y * SNAP_W;
             for xx in xa..=xb {
-                let x = xx.rem_euclid(SNAP_W as i32) as usize;
-                let i = y * SNAP_W + x;
-                if self.snap_cells[i].center.dot(center_u) < cos_r {
-                    continue;
-                }
-                let cap = self.cell_cap(i, &urban);
-                if cap <= 1e-4 {
+                let x = if xx < 0 {
+                    (xx + snap_w_i) as usize
+                } else if xx >= snap_w_i {
+                    (xx - snap_w_i) as usize
+                } else {
+                    xx as usize
+                };
+                let i = row_base + x;
+                if cells[i].center.dot(center_u) < cos_r {
                     continue;
                 }
                 let share = Self::land_share(snap, i, pid);
-                if share > 1e-3 {
-                    out.push((i, cap, share));
+                if share <= 1e-3 {
+                    continue;
                 }
+                let base = cells[i].levy_k;
+                let extra = match urban_grid {
+                    Some(g) => g[i],
+                    None => urban_sorted.binary_search_by_key(&i, |u| u.0).map_or(0.0, |idx| urban_sorted[idx].1),
+                };
+                let cap = base + extra;
+                if cap <= 1e-4 {
+                    continue;
+                }
+                out.push((i, cap, share));
             }
         }
+    }
+
+    /// Core basin-cell gather using either the O(1) cached grid or a sorted fallback slice.
+    fn basin_cells_inner(
+        &self,
+        snap: &FieldSnapshot,
+        pid: usize,
+        lat: f32,
+        lon: f32,
+        radius_km: f32,
+        urban_grid: Option<&[f32]>,
+        urban_sorted: &[(usize, f32)],
+    ) -> Vec<(usize, f32, f32)> {
+        let mut out = Vec::new();
+        self.basin_cells_into(snap, pid, lat, lon, radius_km, urban_grid, urban_sorted, &mut out);
         out
+    }
+
+    /// Cells of `pid`'s recruitment basin: `(cell, total cap k, share)` for
+    /// every snapshot cell centred within `radius_km` that `pid` holds.
+    fn basin_cells(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32) -> Vec<(usize, f32, f32)> {
+        if self.urban_levy_cache.0.grid.len() == SNAP_CELLS
+            && self.urban_levy_cache.0.fingerprint == self.urban_levy_fingerprint()
+        {
+            self.basin_cells_inner(snap, pid, lat, lon, radius_km, Some(&self.urban_levy_cache.0.grid), &[])
+        } else {
+            let sorted = self.urban_levy_sorted();
+            self.basin_cells_inner(snap, pid, lat, lon, radius_km, None, &sorted)
+        }
+    }
+
+    /// Fast basin query assuming `self.refresh_urban_levy_cache()` was just called.
+    #[inline]
+    fn basin_cells_cached(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32) -> Vec<(usize, f32, f32)> {
+        self.basin_cells_inner(snap, pid, lat, lon, radius_km, Some(&self.urban_levy_cache.0.grid), &[])
     }
 
     /// Levy-eligible men of `pid` within `radius_km` of `(lat, lon)`.
@@ -7506,7 +7837,8 @@ impl Campaign {
     /// own pool shrinks by exactly the men it drafts; rival claimants on a
     /// shared cell feel the lost labour too.
     pub fn draw_basin_manpower(&mut self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32, want_k: f32) -> f32 {
-        let cells = self.basin_cells(snap, pid, lat, lon, radius_km);
+        self.refresh_urban_levy_cache();
+        let cells = self.basin_cells_cached(snap, pid, lat, lon, radius_km);
         self.basin_flow(&cells, want_k, true)
     }
 
@@ -7514,50 +7846,75 @@ impl Campaign {
     /// [`Campaign::draw_basin_manpower`]); men beyond the basin's deficit are
     /// absorbed elsewhere and not tracked. Returns the men resettled.
     pub fn return_basin_manpower(&mut self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32, radius_km: f32, men_k: f32) -> f32 {
-        let cells = self.basin_cells(snap, pid, lat, lon, radius_km);
+        self.refresh_urban_levy_cache();
+        let cells = self.basin_cells_cached(snap, pid, lat, lon, radius_km);
         self.basin_flow(&cells, men_k, false)
     }
 
-    /// Move `amount` k men out of (`draw`) or back into basin `cells`.
-    ///
-    /// Water-filling: cell `i` gives up (or takes back) the fraction
-    /// `min(1, share_i * f)` of its room, with one `f` solved so the total
-    /// matches `amount`. Cells a realm holds outright move first; a march it
-    /// shares with a rival is only scraped once its heartland is exhausted.
-    fn basin_flow(&mut self, cells: &[(usize, f32, f32)], amount: f32, draw: bool) -> f32 {
+    /// Move `amount` k men out of (`draw`) or back into basin `cells`, reusing `rooms` scratch.
+    fn basin_flow_with_buf(
+        &mut self,
+        cells: &[(usize, f32, f32)],
+        amount: f32,
+        draw: bool,
+        rooms: &mut Vec<(usize, f32, f32)>,
+    ) -> f32 {
         if amount <= 0.0 || cells.is_empty() {
             return 0.0;
         }
-        // (cell, room in k men, share)
-        let rooms: Vec<(usize, f32, f32)> = cells
-            .iter()
-            .map(|&(i, cap, share)| {
-                let h = self.manpower_health.get(i).copied().unwrap_or(1.0);
-                (i, cap * share * if draw { h } else { 1.0 - h }, share)
-            })
-            .collect();
-        let total: f32 = rooms.iter().map(|r| r.1).sum();
+        rooms.clear();
+        let mut total = 0.0f32;
+        let mut min_share = 1.0f32;
+        let mut max_share = 0.0f32;
+        let mut linear_denom = 0.0f32;
+        for &(i, cap, share) in cells {
+            let h = self.manpower_health.get(i).copied().unwrap_or(1.0);
+            let room = cap * share * if draw { h } else { 1.0 - h };
+            if room > 0.0 {
+                total += room;
+                if share < min_share {
+                    min_share = share;
+                }
+                if share > max_share {
+                    max_share = share;
+                }
+                linear_denom += room * share;
+                rooms.push((i, room, share));
+            }
+        }
         if total <= 1e-6 {
             return 0.0;
         }
-        let moved_at = |f: f32| rooms.iter().map(|&(_, room, share)| room * (share * f).min(1.0)).sum::<f32>();
         let f = if amount >= total {
             f32::INFINITY
         } else {
-            let min_share = rooms.iter().map(|r| r.2).fold(1.0, f32::min).max(1e-3);
-            let (mut lo, mut hi) = (0.0f32, 1.0 / min_share);
-            for _ in 0..40 {
-                let mid = 0.5 * (lo + hi);
-                if moved_at(mid) < amount {
-                    lo = mid;
-                } else {
-                    hi = mid;
+            // Exact closed-form solution whenever no cell saturates (`share * f <= 1` for all cells),
+            // which holds for 99.9%+ of per-tick reinforcement draws.
+            let f_lin = if linear_denom > 1e-12 { amount / linear_denom } else { f32::INFINITY };
+            if f_lin * max_share <= 1.0 {
+                f_lin
+            } else {
+                let (mut lo, mut hi) = (0.0f32, 1.0 / min_share.max(1e-3));
+                for _ in 0..28 {
+                    let mid = 0.5 * (lo + hi);
+                    let mut m = 0.0f32;
+                    for &(_, room, share) in rooms.iter() {
+                        m += room * (share * mid).min(1.0);
+                    }
+                    if m < amount {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                    if (hi - lo) <= 1e-5 * hi.max(1.0) {
+                        break;
+                    }
                 }
+                hi
             }
-            hi
         };
         let mut moved = 0.0;
-        for &(i, room, share) in &rooms {
+        for &(i, room, share) in rooms.iter() {
             let frac = (share * f).min(1.0);
             let Some(h) = self.manpower_health.get_mut(i) else { continue };
             *h = if draw { *h * (1.0 - frac) } else { *h + (1.0 - *h) * frac }.clamp(0.0, 1.0);
@@ -7566,15 +7923,36 @@ impl Campaign {
         moved.min(amount)
     }
 
+    fn basin_flow(&mut self, cells: &[(usize, f32, f32)], amount: f32, draw: bool) -> f32 {
+        let mut rooms = Vec::with_capacity(cells.len());
+        self.basin_flow_with_buf(cells, amount, draw, &mut rooms)
+    }
+
     /// Slow demographic regrowth toward full health; Granaries (+60%) and Supply
     /// Depots (+25%) accelerate recovery across their regional basins.
     fn regrow_manpower(&mut self, dt: f32) {
-        let base_step = dt / MANPOWER_RECOVERY_DAYS;
-        let cos_r = (GRANARY_RECOVERY_KM / crate::continuum::EARTH_RADIUS_KM).cos();
-        let boosters: Vec<(Vec3, f32)> = self
-            .cities
-            .iter()
-            .filter_map(|c| {
+        let mut fp = 0xcbf2_9ce4_8422_2325u64;
+        for c in &self.cities {
+            let g = c.has_building(CityBuilding::Granary);
+            let d = c.has_building(CityBuilding::Depot);
+            if g || d {
+                let flags = u64::from(g) | (u64::from(d) << 1);
+                Self::fnv_mix(&mut fp, ((c.id as u64) << 2) | flags);
+                Self::fnv_mix(&mut fp, ((c.lat.to_bits() as u64) << 32) | (c.lon.to_bits() as u64));
+            }
+        }
+        fp |= 1;
+        if self.regrow_mult_cache.0.fingerprint != fp || self.regrow_mult_cache.0.grid.len() != SNAP_CELLS {
+            let mut grid = std::mem::take(&mut self.regrow_mult_cache.0.grid);
+            if grid.len() != SNAP_CELLS {
+                grid = vec![1.0f32; SNAP_CELLS];
+            } else {
+                grid.fill(1.0);
+            }
+            let cos_r = (GRANARY_RECOVERY_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+            let row_deg = 180.0 / SNAP_H as f32;
+            let dlat = (GRANARY_RECOVERY_KM / 111.2).to_radians() + row_deg.to_radians();
+            for c in &self.cities {
                 let mut bonus = 0.0f32;
                 if c.has_building(CityBuilding::Granary) {
                     bonus += 0.60;
@@ -7582,23 +7960,40 @@ impl Campaign {
                 if c.has_building(CityBuilding::Depot) {
                     bonus += 0.25;
                 }
-                (bonus > 0.0).then(|| (latlon_to_unit(c.lat, c.lon), bonus))
-            })
-            .collect();
-        for (i, h) in self.manpower_health.iter_mut().enumerate() {
-            if *h < 1.0 {
-                let mut mult = 1.0f32;
-                if !boosters.is_empty() {
-                    let cell_u = self.snap_cells[i].center;
-                    let mut extra = 0.0f32;
-                    for &(bu, b) in &boosters {
-                        if cell_u.dot(bu) >= cos_r && b > extra {
-                            extra = b;
+                if bonus <= 0.0 {
+                    continue;
+                }
+                let mult = 1.0 + bonus;
+                let bu = latlon_to_unit(c.lat, c.lon);
+                let (_, v0) = crate::continuum::latlon_to_uv((c.lat + dlat).min(std::f32::consts::FRAC_PI_2), 0.0);
+                let (_, v1) = crate::continuum::latlon_to_uv((c.lat - dlat).max(-std::f32::consts::FRAC_PI_2), 0.0);
+                let y0 = ((v0 * SNAP_H as f32) as usize).min(SNAP_H - 1);
+                let y1 = ((v1 * SNAP_H as f32) as usize).min(SNAP_H - 1);
+                let (u_lon, _) = crate::continuum::latlon_to_uv(c.lat, c.lon);
+                let cx = (u_lon * SNAP_W as f32) as i32;
+                for y in y0..=y1 {
+                    let (clat, _) = snap_cell_center(y * SNAP_W);
+                    let cos = clat.cos().max(0.02);
+                    let span = ((GRANARY_RECOVERY_KM / (111.2 * cos)) / (360.0 / SNAP_W as f32)).ceil() as i32 + 1;
+                    let full_row = 2 * span + 1 >= SNAP_W as i32;
+                    let (xa, xb) = if full_row { (0, SNAP_W as i32 - 1) } else { (cx - span, cx + span) };
+                    for xx in xa..=xb {
+                        let x = xx.rem_euclid(SNAP_W as i32) as usize;
+                        let i = y * SNAP_W + x;
+                        if self.snap_cells[i].center.dot(bu) >= cos_r && mult > grid[i] {
+                            grid[i] = mult;
                         }
                     }
-                    mult += extra;
                 }
-                *h = (*h + base_step * mult).min(1.0);
+            }
+            self.regrow_mult_cache.0.grid = grid;
+            self.regrow_mult_cache.0.fingerprint = fp;
+        }
+        let base_step = dt / MANPOWER_RECOVERY_DAYS;
+        let mults = &self.regrow_mult_cache.0.grid;
+        for (h, &m) in self.manpower_health.iter_mut().zip(mults.iter()) {
+            if *h < 1.0 {
+                *h = (*h + base_step * m).min(1.0);
             }
         }
     }
@@ -7685,26 +8080,44 @@ impl Campaign {
 
     // ---- Shipping lanes ---------------------------------------------------
 
-    fn lane_path(&mut self, world: &ContinuumWorld, a: &City, b: &City) -> Option<SeaRoute> {
+    fn lane_path(&mut self, world: &ContinuumWorld, a: &City, b: &City, max_km: f32) -> Option<SeaRoute> {
         let (wa, wb) = (a.water_pos()?, b.water_pos()?);
         let key = (a.id.min(b.id), a.id.max(b.id));
-        if let Some(v) = self.lane_cache.get(&key) {
-            return v.clone().map(|(mut pts, km)| {
+        if let Some(entry) = self.lane_cache.get(&key) {
+            match entry {
+                LaneCacheEntry::Route((pts, km)) => {
+                    let mut pts = pts.clone();
+                    if a.id > b.id {
+                        pts.reverse();
+                    }
+                    return Some((pts, *km));
+                }
+                LaneCacheEntry::NoneUpTo(tested) if max_km <= *tested => return None,
+                LaneCacheEntry::NoneUpTo(_) => {}
+            }
+        }
+        let (lo, hi) = if a.id <= b.id { (wa, wb) } else { (wb, wa) };
+        let (sx, sy) = world.latlon_to_px(lo.0, lo.1);
+        let (gx, gy) = world.latlon_to_px(hi.0, hi.1);
+        let (cs, cg) = (world.sea_component(sx, sy, self.era), world.sea_component(gx, gy, self.era));
+        if cs == 0 || cs != cg {
+            self.lane_cache.insert(key, LaneCacheEntry::NoneUpTo(f32::INFINITY));
+            return None;
+        }
+        let r = find_sea_path_bounded(world, self.era, lo, hi, max_km);
+        match r {
+            Some((mut pts, km)) => {
+                self.lane_cache.insert(key, LaneCacheEntry::Route((pts.clone(), km)));
                 if a.id > b.id {
                     pts.reverse();
                 }
-                (pts, km)
-            });
-        }
-        let (lo, hi) = if a.id <= b.id { (wa, wb) } else { (wb, wa) };
-        let r = find_sea_path(world, self.era, lo, hi);
-        self.lane_cache.insert(key, r.clone());
-        r.map(|(mut pts, km)| {
-            if a.id > b.id {
-                pts.reverse();
+                Some((pts, km))
             }
-            (pts, km)
-        })
+            None => {
+                self.lane_cache.insert(key, LaneCacheEntry::NoneUpTo(max_km));
+                None
+            }
+        }
     }
 
     /// Rebuild every polity's sea-leg graph (cheap when routes are cached).
@@ -7755,7 +8168,7 @@ impl Campaign {
                     if routes.contains_key(&key) {
                         continue;
                     }
-                    if let Some((pts, km)) = self.lane_path(world, &ports[key.0], &ports[key.1]) {
+                    if let Some((pts, km)) = self.lane_path(world, &ports[key.0], &ports[key.1], max_km) {
                         // Sister ports get a short feeder so one long haul serves the basin.
                         let min_km = if land_km(i, j) < LANE_SISTER_KM { SISTER_FEEDER_MIN_KM } else { LANE_MIN_KM };
                         if (min_km..=max_km).contains(&km) {
@@ -7937,7 +8350,7 @@ impl Campaign {
                 pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
                 for (i, j, _) in pairs.into_iter().take(4) {
                     let (pa, pb) = (&ports1[i], &ports2[j]);
-                    if let Some((pts, km)) = self.lane_path(world, pa, pb) {
+                    if let Some((pts, km)) = self.lane_path(world, pa, pb, max_km) {
                         if (LANE_MIN_KM..=max_km).contains(&km) {
                             let thr = old.get(&(pa.id.min(pb.id), pa.id.max(pb.id))).copied().unwrap_or(1.0);
                             lanes.push(ShippingLane {
@@ -8045,10 +8458,20 @@ impl Campaign {
             .collect();
         let cos_90 = (90.0 / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_65 = (65.0 / crate::continuum::EARTH_RADIUS_KM).cos();
+        let city_owner_by_id: HashMap<u32, usize> = self
+            .cities
+            .iter()
+            .filter(|c| !c.is_under_construction())
+            .map(|c| (c.id, c.owner))
+            .collect();
         let site_owners: Vec<(Option<usize>, Option<usize>)> = self
             .roads
             .iter()
-            .map(|r| (self.site_info(r.from).map(|x| x.0), self.site_info(r.to).map(|x| x.0)))
+            .map(|r| {
+                let SiteRef::City(fa) = r.from;
+                let SiteRef::City(fb) = r.to;
+                (city_owner_by_id.get(&fa).copied(), city_owner_by_id.get(&fb).copied())
+            })
             .collect();
         for (road, (o_from, o_to)) in self.roads.iter_mut().zip(site_owners) {
             let (Some(oa), Some(ob)) = (o_from, o_to) else {
@@ -8351,8 +8774,10 @@ impl Campaign {
         // Add urban/harbour levy capacity AFTER `c.basin_wealth` is refreshed so `on_snapshot`
         // and `basin_manpower` always agree on urban levy capacity in the same frame.
         // Base rural `cell.levy_k` was already accumulated in Pass 1 above.
-        for (i, cap) in self.urban_levy() {
-            if self.snap_cells.get(i).is_some_and(|c| c.land_frac > 0.0) {
+        self.refresh_urban_levy_cache();
+        for &i in &self.urban_levy_cache.0.touched {
+            let cap = self.urban_levy_cache.0.grid[i];
+            if cap > 0.0 && self.snap_cells.get(i).is_some_and(|c| c.land_frac > 0.0) {
                 let l = &snap.land[i];
                 let total = l.total();
                 if total > 0.02 {
@@ -8716,6 +9141,13 @@ impl Campaign {
         }
 
         // Collect every active site touched by at least one road/rail leg.
+        let city_idx_by_id: HashMap<u32, usize> = self
+            .cities
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_under_construction())
+            .map(|(i, c)| (c.id, i))
+            .collect();
         let mut site_map: HashMap<SiteRef, usize> = HashMap::new();
         let mut sites: Vec<SiteRef> = Vec::new();
         let mut site_owner: Vec<usize> = Vec::new();
@@ -8725,7 +9157,10 @@ impl Campaign {
             if let Some(&idx) = site_map.get(&s) {
                 return Some(idx);
             }
-            let (owner, lat, lon, _) = camp.site_info(s)?;
+            let SiteRef::City(id) = s;
+            let &ci = city_idx_by_id.get(&id)?;
+            let c = &camp.cities[ci];
+            let owner = c.owner;
             if !camp.polities.get(owner).is_some_and(|p| p.alive) {
                 return None;
             }
@@ -8733,8 +9168,22 @@ impl Campaign {
             site_map.insert(s, idx);
             sites.push(s);
             site_owner.push(owner);
-            site_pos.push((lat, lon));
-            site_wealth.push(camp.site_overland_wealth(s, Some(land_basin)));
+            site_pos.push((c.lat, c.lon));
+            let lb = land_basin.get(ci).copied().unwrap_or_else(|| {
+                if c.basin_wealth > 0.0 { c.basin_wealth } else { c.estimate_initial_basin() }
+            });
+            let mut mult = 1.0f32;
+            if c.has_building(CityBuilding::Market) {
+                mult += 0.35;
+            }
+            if c.has_building(CityBuilding::Granary) {
+                mult += 0.20;
+            }
+            if c.is_capital {
+                mult += 0.15;
+            }
+            let w = (lb * (0.28 + 0.30 * c.size) * mult).max(0.0);
+            site_wealth.push(w);
             Some(idx)
         };
         let mut edge_nodes: Vec<Option<(usize, usize)>> = Vec::with_capacity(self.roads.len());
@@ -9061,6 +9510,22 @@ impl Campaign {
 
     // ---- Player / AI actions ----------------------------------------------
 
+    /// Fast zero-allocation founding check for AI site sweeps (checks O(1) influence & treasury
+    /// before scanning city spacing with unit-vector dot products).
+    fn can_found_city_fast(&self, world: &ContinuumWorld, snapshot: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> bool {
+        let Some(p) = self.polities.get(pid) else { return false };
+        if !p.alive || p.treasury < self.city_price(pid) || !world.is_land(lat, lon, self.era) {
+            return false;
+        }
+        let fresh = !self.cities.iter().any(|c| c.owner == pid);
+        if !fresh && snapshot.sample_land(lat, lon)[pid.min(MAX_POLITIES - 1)] < FOUND_CITY_MIN_INFLUENCE {
+            return false;
+        }
+        let u = latlon_to_unit(lat, lon);
+        let cos_min = (CITY_MIN_SPACING_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        !self.cities.iter().any(|c| u.dot(latlon_to_unit(c.lat, c.lon)) > cos_min)
+    }
+
     pub fn can_found_city(&self, world: &ContinuumWorld, snapshot: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> Result<f32, String> {
         let p = self.polities.get(pid).ok_or("No such polity")?;
         if !p.alive {
@@ -9069,11 +9534,9 @@ impl Campaign {
         if !world.is_land(lat, lon, self.era) {
             return Err("Cities must be founded on land".into());
         }
-        if let Some(c) = self
-            .cities
-            .iter()
-            .find(|c| great_circle_km(lat, lon, c.lat, c.lon) < CITY_MIN_SPACING_KM)
-        {
+        let u = latlon_to_unit(lat, lon);
+        let cos_min = (CITY_MIN_SPACING_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        if let Some(c) = self.cities.iter().find(|c| u.dot(latlon_to_unit(c.lat, c.lon)) > cos_min) {
             return Err(format!("Too close to {} (min {CITY_MIN_SPACING_KM:.0} km)", c.name));
         }
         let fresh = !self.cities.iter().any(|c| c.owner == pid);
@@ -9099,6 +9562,7 @@ impl Campaign {
         lat: f32,
         lon: f32,
         ctx: &CityOutlookCtx,
+        need_overshadowed: bool,
     ) -> CityOutlook {
         let n = ctx.n;
         let war_mask = &ctx.war_mask;
@@ -9113,7 +9577,7 @@ impl Campaign {
 
         let mut captured = 0.0f32;
         let mut solo_potential = 0.0f32;
-        let mut rival_bites = vec![0.0f32; self.cities.len()];
+        let mut rival_bites = if need_overshadowed { vec![0.0f32; self.cities.len()] } else { Vec::new() };
 
         let row_deg = 180.0 / SNAP_H as f32;
         let dlat = (CITY_BASIN_KM / 111.2).to_radians() + row_deg.to_radians();
@@ -9123,15 +9587,22 @@ impl Campaign {
         let y1 = ((v1 * SNAP_H as f32) as usize).min(SNAP_H - 1);
         let (u_lon, _) = crate::continuum::latlon_to_uv(lat, lon);
         let cx = (u_lon * SNAP_W as f32) as i32;
+        let deg_scale = CITY_BASIN_KM / (111.2 * (360.0 / SNAP_W as f32));
+        let snap_w_i = SNAP_W as i32;
 
         for y in y0..=y1 {
-            let (clat, _) = snap_cell_center(y * SNAP_W);
-            let cos = clat.cos().max(0.02);
-            let span = ((CITY_BASIN_KM / (111.2 * cos)) / (360.0 / SNAP_W as f32)).ceil() as i32 + 1;
-            let full_row = 2 * span + 1 >= SNAP_W as i32;
-            let (xa, xb) = if full_row { (0, SNAP_W as i32 - 1) } else { (cx - span, cx + span) };
+            let cos = Self::snap_row_cos(y);
+            let span = (deg_scale / cos).ceil() as i32 + 1;
+            let full_row = 2 * span + 1 >= snap_w_i;
+            let (xa, xb) = if full_row { (0, snap_w_i - 1) } else { (cx - span, cx + span) };
             for xx in xa..=xb {
-                let x = xx.rem_euclid(SNAP_W as i32) as usize;
+                let x = if xx < 0 {
+                    (xx + snap_w_i) as usize
+                } else if xx >= snap_w_i {
+                    (xx - snap_w_i) as usize
+                } else {
+                    xx as usize
+                };
                 let i = y * SNAP_W + x;
                 let cell = &self.snap_cells[i];
                 if cell.land_frac <= 0.0 || cell.arability <= 0.0 {
@@ -9178,7 +9649,7 @@ impl Campaign {
                     if pull > 1e-6 {
                         sum_pull += pull;
                         max_reach = max_reach.max(reach);
-                        if hc < hits.len() {
+                        if need_overshadowed && hc < hits.len() {
                             hits[hc] = (k, pull);
                             hc += 1;
                         }
@@ -9189,9 +9660,11 @@ impl Campaign {
                 if sum_pull > 0.0 {
                     let inv_sum = 1.0 / sum_pull;
                     captured += mobilized * pull_c * inv_sum;
-                    let base_bite = surplus * reach_c * inv_sum;
-                    for &(k, pull) in &hits[..hc] {
-                        rival_bites[k] += base_bite * pull;
+                    if need_overshadowed {
+                        let base_bite = surplus * reach_c * inv_sum;
+                        for &(k, pull) in &hits[..hc] {
+                            rival_bites[k] += base_bite * pull;
+                        }
                     }
                 }
             }
@@ -9202,12 +9675,16 @@ impl Campaign {
         } else {
             1.0
         };
-        let overshadowed_by = rival_bites
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .filter(|(_, &bite)| solo_potential > 1e-4 && bite > 0.45 * solo_potential)
-            .and_then(|(k, _)| self.cities.get(k).map(|c| (c.name.clone(), c.owner)));
+        let overshadowed_by = if need_overshadowed {
+            rival_bites
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .filter(|(_, &bite)| solo_potential > 1e-4 && bite > 0.45 * solo_potential)
+                .and_then(|(k, _)| self.cities.get(k).map(|c| (c.name.clone(), c.owner)))
+        } else {
+            None
+        };
 
         let local_inf = snap.sample_land(lat, lon)[pid.min(MAX_POLITIES - 1)].max(0.45);
         let target_size = city_target_size(captured, local_inf, false, false, false);
@@ -9217,6 +9694,53 @@ impl Campaign {
             local_share,
             overshadowed_by,
         }
+    }
+
+    fn city_outlook_fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        Self::fnv_mix(&mut h, self.cities.len() as u64);
+        Self::fnv_mix(&mut h, self.roads.len() as u64);
+        for c in &self.cities {
+            let flags = u64::from(c.is_under_construction())
+                | (u64::from(c.is_capital) << 1)
+                | (u64::from(c.has_building(CityBuilding::Market)) << 2)
+                | (u64::from(c.has_building(CityBuilding::Granary)) << 3);
+            let qsize = (c.size * 20.0).round() as u32;
+            Self::fnv_mix(&mut h, ((c.id as u64) << 32) | ((c.owner as u64) << 16) | flags);
+            Self::fnv_mix(&mut h, qsize as u64);
+        }
+        for r in &self.roads {
+            let tier = match r.completed_tier() {
+                None => 0u64,
+                Some(RoadTier::Road) => 1,
+                Some(RoadTier::Rail) => 2,
+            };
+            Self::fnv_mix(&mut h, tier);
+        }
+        let n = self.polities.len().min(MAX_POLITIES);
+        for a in 0..n {
+            let mut bits = 0u64;
+            for b in 0..n {
+                if self.are_at_war(a, b) {
+                    bits ^= 1u64 << b;
+                }
+                if self.is_friendly(a, b) {
+                    bits ^= (1u64 << b).rotate_left(17);
+                }
+            }
+            Self::fnv_mix(&mut h, bits);
+        }
+        h | 1
+    }
+
+    fn refresh_city_outlook_cache(&mut self) {
+        let fp = self.city_outlook_fingerprint();
+        if self.outlook_cache.0.fingerprint == fp && self.outlook_cache.0.ctx.is_some() {
+            return;
+        }
+        let ctx = self.build_city_outlook_ctx();
+        self.outlook_cache.0.fingerprint = fp;
+        self.outlook_cache.0.ctx = Some(ctx);
     }
 
     fn build_city_outlook_ctx(&self) -> CityOutlookCtx {
@@ -9252,7 +9776,7 @@ impl Campaign {
     /// would capture against existing friendly and rival cities.
     pub fn found_city_outlook(&self, snap: &FieldSnapshot, pid: usize, lat: f32, lon: f32) -> CityOutlook {
         let ctx = self.build_city_outlook_ctx();
-        self.found_city_outlook_with_ctx(snap, pid, lat, lon, &ctx)
+        self.found_city_outlook_with_ctx(snap, pid, lat, lon, &ctx, true)
     }
 
     /// Strongest nearby city `(name, owner)` overshadowing `city_id`'s basin, if any.
@@ -9610,6 +10134,11 @@ impl Campaign {
             .map(|(i, _)| i)
             .collect();
 
+        if indices.is_empty() {
+            return;
+        }
+        self.refresh_urban_levy_cache();
+
         for i in indices {
             let (aid, owner, lat, lon, men_k, in_combat, embarked, mut m) = {
                 let a = &self.armies[i];
@@ -9666,7 +10195,8 @@ impl Campaign {
             let rate = self.city_muster_rate_k_per_day(owner, m.city_id);
             let max_by_gold = treasury / m.gold_per_k.max(0.01);
             let want = (rate * dt).min(rem).min(max_by_gold);
-            let got = self.draw_basin_manpower(snap, owner, lat, lon, LEVY_RADIUS_KM, want);
+            let cells = self.basin_cells_cached(snap, owner, lat, lon, LEVY_RADIUS_KM);
+            let got = self.basin_flow(&cells, want, true);
             if got <= 1e-4 {
                 if men_k >= MIN_ARMY_LEVY_K {
                     let aname = self.armies[i].name.clone();
@@ -10341,11 +10871,22 @@ impl Campaign {
 
     /// Known hostile fleets for AI polity `pid` under fog of war:
     /// live-visible war squadrons plus recent (<= 18d) `ai_intel` fleet ghosts.
-    fn ai_known_hostile_fleets(&self, snap: &FieldSnapshot, pid: usize) -> Vec<(f32, f32, f32)> {
+    fn ai_known_hostile_fleets_with_cache(
+        &self,
+        snap: &FieldSnapshot,
+        pid: usize,
+        sight_cache: Option<&PolitySightCache>,
+    ) -> Vec<(f32, f32, f32)> {
         let mut out: Vec<(f32, f32, f32)> = self
             .fleets
             .iter()
-            .filter(|f| self.are_at_war(pid, f.owner) && self.polity_sees_point(snap, pid, f.lat, f.lon))
+            .filter(|f| {
+                self.are_at_war(pid, f.owner)
+                    && match sight_cache {
+                        Some(sc) => self.sight_cache_sees(sc, snap, f.lat, f.lon),
+                        None => self.polity_sees_point(snap, pid, f.lat, f.lon),
+                    }
+            })
             .map(|f| (f.lat, f.lon, f.strength))
             .collect();
         if let Some(intel) = self.intel_by_polity.get(pid) {
@@ -10360,6 +10901,10 @@ impl Campaign {
             }
         }
         out
+    }
+
+    fn ai_known_hostile_fleets(&self, snap: &FieldSnapshot, pid: usize) -> Vec<(f32, f32, f32)> {
+        self.ai_known_hostile_fleets_with_cache(snap, pid, None)
     }
 
     fn ai_friendly_fleet_cover(&self, pid: usize, lat: f32, lon: f32, radius_km: f32) -> f32 {
@@ -10460,9 +11005,22 @@ impl Campaign {
         target_lat: f32,
         target_lon: f32,
     ) -> Result<(), String> {
-        self.ai_order_army_inner(world, snap, army_id, target_lat, target_lon, true)
+        self.ai_order_army_inner(world, snap, army_id, target_lat, target_lon, true, None)
     }
 
+    fn ai_order_army_cached(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        army_id: u32,
+        target_lat: f32,
+        target_lon: f32,
+        known_hostiles: &[(f32, f32, f32)],
+    ) -> Result<(), String> {
+        self.ai_order_army_inner(world, snap, army_id, target_lat, target_lon, true, Some(known_hostiles))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ai_order_army_inner(
         &mut self,
         world: &ContinuumWorld,
@@ -10471,6 +11029,7 @@ impl Campaign {
         target_lat: f32,
         target_lon: f32,
         enforce_cooldown: bool,
+        known_hostiles_opt: Option<&[(f32, f32, f32)]>,
     ) -> Result<(), String> {
         let a = self.army(army_id).ok_or("No such army")?;
         if a.is_routing() {
@@ -10483,11 +11042,18 @@ impl Campaign {
         let eff = self.polity_effects(pid);
         let (t_lat, t_lon) = self.snap_army_target(target_lat, target_lon);
         let (road_opt, road_profile) = self.road_grid_and_profile_for_corridor(pid, start, (t_lat, t_lon));
-        let known_hostiles = self.ai_known_hostile_fleets(snap, pid);
+        let owned_hostiles;
+        let known_hostiles: &[(f32, f32, f32)] = match known_hostiles_opt {
+            Some(kh) => kh,
+            None => {
+                owned_hostiles = self.ai_known_hostile_fleets(snap, pid);
+                &owned_hostiles
+            }
+        };
         let safe_ports: Vec<(f32, f32, f32, f32)> = self
             .cities
             .iter()
-            .filter(|c| !c.is_under_construction() && self.is_friendly(pid, c.owner) && self.ai_port_embark_safe(pid, c, &known_hostiles))
+            .filter(|c| !c.is_under_construction() && self.is_friendly(pid, c.owner) && self.ai_port_embark_safe(pid, c, known_hostiles))
             .filter_map(|c| c.harbour.as_ref().map(|h| (c.lat, c.lon, h.water_lat, h.water_lon)))
             .collect();
 
@@ -10508,7 +11074,7 @@ impl Campaign {
             (Some(r), Some(lr)) if r.amphibious => {
                 let sea_pts: Vec<(f32, f32)> = r.waypoints.iter().filter(|w| w.2).map(|w| (w.0, w.1)).collect();
                 let worth_sea = r.est_days < lr.est_days * 0.70;
-                if worth_sea && self.ai_sea_leg_safe(snap, pid, &sea_pts, &known_hostiles, true) {
+                if worth_sea && self.ai_sea_leg_safe(snap, pid, &sea_pts, known_hostiles, true) {
                     r
                 } else {
                     lr
@@ -10516,7 +11082,7 @@ impl Campaign {
             }
             (Some(r), None) if r.amphibious => {
                 let sea_pts: Vec<(f32, f32)> = r.waypoints.iter().filter(|w| w.2).map(|w| (w.0, w.1)).collect();
-                if self.ai_sea_leg_safe(snap, pid, &sea_pts, &known_hostiles, false) {
+                if self.ai_sea_leg_safe(snap, pid, &sea_pts, known_hostiles, false) {
                     r
                 } else {
                     return Err("Sea route contested by hostile fleets".into());
@@ -10552,6 +11118,7 @@ impl Campaign {
         snap: &FieldSnapshot,
         army_id: u32,
         target: PursuitTarget,
+        known_hostiles: Option<&[(f32, f32, f32)]>,
     ) -> Result<String, String> {
         let a = self.army(army_id).ok_or("No such army")?;
         let (owner, aname) = (a.owner, a.name.clone());
@@ -10562,7 +11129,7 @@ impl Campaign {
         if emb {
             return Err(format!("{tname} is at sea: send a squadron to intercept"));
         }
-        self.ai_order_army(world, snap, army_id, la, lo)?;
+        self.ai_order_army_inner(world, snap, army_id, la, lo, true, known_hostiles)?;
         self.set_pursuit(PursuitTarget::Army(army_id), Some(target), false);
         Ok(format!("{aname} pursues {tname}"))
     }
@@ -11222,26 +11789,62 @@ impl Campaign {
         }
 
         // 2. Auto-latch fleets in `Engage` posture onto visible wartime hostiles within engagement range.
-        let fleet_cands: Vec<(u32, usize, (f32, f32), bool)> = self
+        let n_pol = self.polities.len().min(MAX_POLITIES);
+        let mut war_mask = [0u64; MAX_POLITIES];
+        let mut any_war = false;
+        for a in 0..n_pol {
+            let mut wm = 0u64;
+            for b in 0..n_pol {
+                if self.are_at_war(a, b) {
+                    wm |= 1u64 << b;
+                }
+            }
+            war_mask[a] = wm;
+            if wm != 0 {
+                any_war = true;
+            }
+        }
+        if !any_war {
+            return;
+        }
+        let fleet_u: Vec<Vec3> = self.fleets.iter().map(|f| latlon_to_unit(f.lat, f.lon)).collect();
+        let army_u: Vec<Vec3> = self.armies.iter().map(|a| latlon_to_unit(a.lat, a.lon)).collect();
+        let city_u: Vec<(usize, Vec3)> = self
+            .cities
+            .iter()
+            .filter(|c| c.owner < n_pol && war_mask[c.owner] != 0)
+            .map(|c| (c.owner, latlon_to_unit(c.lat, c.lon)))
+            .collect();
+        let cos_capture = (CAPTURE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_army_eng = (ARMY_ENGAGE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_fleet_eng = (FLEET_ENGAGE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_fleet_idle = (FLEET_ENGAGE_KM * 1.35 / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_convoy_eng = (CONVOY_INTERCEPT_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_convoy_idle = (CONVOY_INTERCEPT_KM * 1.40 / crate::continuum::EARTH_RADIUS_KM).cos();
+
+        let fleet_cands: Vec<(u32, usize, (f32, f32), Vec3, bool)> = self
             .fleets
             .iter()
-            .filter(|f| f.posture == UnitPosture::Engage && f.pursue.is_none())
-            .map(|f| (f.id, f.owner, (f.lat, f.lon), f.waypoints.is_empty()))
+            .enumerate()
+            .filter(|(_, f)| f.posture == UnitPosture::Engage && f.pursue.is_none() && f.owner < n_pol && war_mask[f.owner] != 0)
+            .map(|(i, f)| (f.id, f.owner, (f.lat, f.lon), fleet_u[i], f.waypoints.is_empty()))
             .collect();
         let mut fleet_latches: Vec<(u32, PursuitTarget, (f32, f32))> = Vec::new();
-        for (fid, owner, pos, idle) in fleet_cands {
+        for (fid, owner, pos, pos_u, idle) in fleet_cands {
+            let wm = war_mask[owner];
             let mine = me == Some(owner);
-            let fleet_range = if idle { FLEET_ENGAGE_KM * 1.35 } else { FLEET_ENGAGE_KM };
-            let convoy_range = if idle { CONVOY_INTERCEPT_KM * 1.40 } else { CONVOY_INTERCEPT_KM };
+            let cos_f = if idle { cos_fleet_idle } else { cos_fleet_eng };
+            let cos_c = if idle { cos_convoy_idle } else { cos_convoy_eng };
             let mut best: Option<(PursuitTarget, f32)> = None;
-            for ef in &self.fleets {
-                if !self.are_at_war(owner, ef.owner) {
+            for (ei, ef) in self.fleets.iter().enumerate() {
+                if ef.owner >= n_pol || (wm & (1u64 << ef.owner)) == 0 {
                     continue;
                 }
-                let d = great_circle_km(pos.0, pos.1, ef.lat, ef.lon);
-                if d > fleet_range {
+                let dot = pos_u.dot(fleet_u[ei]);
+                if dot < cos_f {
                     continue;
                 }
+                let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
                 let seen = if mine {
                     self.is_visible_to_player(ef.lat, ef.lon)
                 } else {
@@ -11251,20 +11854,20 @@ impl Campaign {
                     best = Some((PursuitTarget::Fleet(ef.id), d));
                 }
             }
-            for ea in &self.armies {
-                if !ea.embarked || !self.are_at_war(owner, ea.owner) {
+            for (ei, ea) in self.armies.iter().enumerate() {
+                if !ea.embarked || ea.owner >= n_pol || (wm & (1u64 << ea.owner)) == 0 {
                     continue;
                 }
-                let d = great_circle_km(pos.0, pos.1, ea.lat, ea.lon);
-                if d > convoy_range {
+                let dot = pos_u.dot(army_u[ei]);
+                if dot < cos_c {
                     continue;
                 }
+                let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
                 let seen = if mine {
                     self.is_visible_to_player(ea.lat, ea.lon)
                 } else {
                     self.polity_sees_point(snap, owner, ea.lat, ea.lon)
                 };
-                // Slight priority to vulnerable embarked troop convoys at similar range.
                 let score = d - 25.0;
                 if seen && best.map_or(true, |b| score < b.1) {
                     best = Some((PursuitTarget::Army(ea.id), score));
@@ -11280,38 +11883,44 @@ impl Campaign {
 
         // 3. Auto-latch land armies in `Engage` posture onto visible wartime enemy armies inside engagement distance
         // (never pull an army off an active city/port siege or a pending rally-merge).
-        let army_cands: Vec<(u32, usize, (f32, f32))> = self
+        let army_cands: Vec<(u32, usize, (f32, f32), Vec3)> = self
             .armies
             .iter()
-            .filter(|a| {
+            .enumerate()
+            .filter(|(_, a)| {
                 a.posture == UnitPosture::Engage
                     && a.pursue.is_none()
                     && !a.is_routing()
                     && !a.embarked
                     && a.landing_penalty_days <= 0.0
                     && a.merge_into.is_none()
+                    && a.owner < n_pol
+                    && war_mask[a.owner] != 0
             })
-            .map(|a| (a.id, a.owner, (a.lat, a.lon)))
+            .map(|(i, a)| (a.id, a.owner, (a.lat, a.lon), army_u[i]))
+            .collect();
+        let war_land_targets: Vec<usize> = (0..self.armies.len())
+            .filter(|&i| !self.armies[i].embarked && self.armies[i].owner < n_pol && war_mask[self.armies[i].owner] != 0)
             .collect();
         let mut army_latches: Vec<(u32, PursuitTarget, (f32, f32))> = Vec::new();
-        for (aid, owner, pos) in army_cands {
-            let besieging = self
-                .cities
-                .iter()
-                .any(|c| self.are_at_war(owner, c.owner) && great_circle_km(pos.0, pos.1, c.lat, c.lon) < CAPTURE_KM);
+        for (aid, owner, pos, pos_u) in army_cands {
+            let wm = war_mask[owner];
+            let besieging = city_u.iter().any(|&(co, cu)| (wm & (1u64 << co)) != 0 && pos_u.dot(cu) > cos_capture);
             if besieging {
                 continue;
             }
             let mine = me == Some(owner);
             let mut best: Option<(PursuitTarget, f32)> = None;
-            for ea in &self.armies {
-                if ea.embarked || !self.are_at_war(owner, ea.owner) {
+            for &ei in &war_land_targets {
+                let ea = &self.armies[ei];
+                if (wm & (1u64 << ea.owner)) == 0 {
                     continue;
                 }
-                let d = great_circle_km(pos.0, pos.1, ea.lat, ea.lon);
-                if d > ARMY_ENGAGE_KM {
+                let dot = pos_u.dot(army_u[ei]);
+                if dot < cos_army_eng {
                     continue;
                 }
+                let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
                 let seen = if mine {
                     self.is_visible_to_player(ea.lat, ea.lon)
                 } else {
@@ -11538,7 +12147,7 @@ impl Campaign {
                     .and_then(|a| self.polities.get(a.owner))
                     .is_some_and(|p| !p.is_player);
                 if is_ai {
-                    self.ai_order_army_inner(world, snap, id, lat, lon, false)
+                    self.ai_order_army_inner(world, snap, id, lat, lon, false, None)
                 } else {
                     self.order_army_inner(world, id, lat, lon, overland, false)
                 }
@@ -11550,7 +12159,13 @@ impl Campaign {
 
     /// AI reconnaissance: a solvent realm keeps one scout detachment probing
     /// the nearest rival cities.
-    fn ai_scouting(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
+    fn ai_scouting(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        pid: usize,
+        sight_cache_opt: Option<&PolitySightCache>,
+    ) {
         if self.sim_days < AI_CALM_DAYS as f64 {
             return;
         }
@@ -11574,7 +12189,14 @@ impl Campaign {
         if !mine.iter().any(|m| m.3) {
             return;
         }
-        let sight_cache = self.build_sight_cache(pid);
+        let owned_sc;
+        let sight_cache = match sight_cache_opt {
+            Some(sc) => sc,
+            None => {
+                owned_sc = self.build_sight_cache(pid);
+                &owned_sc
+            }
+        };
         let cos_140 = (140.0 / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_1600 = (1600.0 / crate::continuum::EARTH_RADIUS_KM).cos();
         let my_port_comps: Vec<u32> = self
@@ -11782,7 +12404,7 @@ impl Campaign {
                 if drifted {
                     let is_ai = self.polities.get(a.owner).is_some_and(|p| !p.is_player);
                     let ok = if is_ai {
-                        self.ai_order_army_inner(world, snap, aid, t.lat, t.lon, false).is_ok()
+                        self.ai_order_army_inner(world, snap, aid, t.lat, t.lon, false, None).is_ok()
                     } else {
                         self.order_army_inner(world, aid, t.lat, t.lon, false, false).is_ok()
                     };
@@ -11989,23 +12611,42 @@ impl Campaign {
     /// City or Port we therefore bound supply by a `200 km` ring outside the army's
     /// own peak and by distance to the nearest friendly City or Port.
     pub fn land_supply_at(&self, snap: &FieldSnapshot, owner: usize, lat: f32, lon: f32) -> f32 {
+        let n = self.polities.len().min(MAX_POLITIES);
+        let mut fmask = 0u64;
+        for p in 0..n {
+            if self.is_friendly(owner, p) {
+                fmask |= 1u64 << p;
+            }
+        }
         let friendly_land = |la: f32, lo: f32| -> f32 {
             let f = snap.sample_land(la, lo);
-            (0..self.polities.len().min(MAX_POLITIES))
-                .filter(|&p| self.is_friendly(owner, p))
-                .map(|p| f[p])
-                .sum()
+            let mut sum = 0.0f32;
+            for (p, v) in f.iter() {
+                if p < n && (fmask & (1u64 << p)) != 0 {
+                    sum += v;
+                }
+            }
+            sum
         };
         let local = friendly_land(lat, lon);
-        let d_anchor = self
-            .cities
-            .iter()
-            .filter(|c| self.is_friendly(owner, c.owner))
-            .map(|c| great_circle_km(lat, lon, c.lat, c.lon))
-            .fold(f32::INFINITY, f32::min);
-        if !d_anchor.is_finite() {
+        let pos_u = latlon_to_unit(lat, lon);
+        let cos_220 = (220.0 / crate::continuum::EARTH_RADIUS_KM).cos();
+        let mut max_dot = -2.0f32;
+        for c in &self.cities {
+            if c.owner < n && (fmask & (1u64 << c.owner)) != 0 {
+                let d = pos_u.dot(latlon_to_unit(c.lat, c.lon));
+                if d >= cos_220 {
+                    return local;
+                }
+                if d > max_dot {
+                    max_dot = d;
+                }
+            }
+        }
+        if max_dot < -1.5 {
             return 0.0;
         }
+        let d_anchor = max_dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
         if d_anchor <= 220.0 {
             return local;
         }
@@ -12026,123 +12667,260 @@ impl Campaign {
 
     fn update_supply(&mut self, snap: &FieldSnapshot, dt: f32) {
         let n = self.polities.len().min(MAX_POLITIES);
-        let port_water: Vec<(usize, f32, f32)> = self
-            .cities
-            .iter()
-            .filter(|c| !c.is_under_construction())
-            .filter_map(|c| c.harbour.as_ref().map(|h| (c.owner, h.water_lat, h.water_lon)))
-            .collect();
-        let friend_mat: Vec<Vec<bool>> = (0..n)
-            .map(|a| (0..n).map(|b| self.is_friendly(a, b)).collect())
-            .collect();
-        let port_reach = |owner: usize, lat: f32, lon: f32| -> f32 {
-            let o = owner.min(n.saturating_sub(1));
-            let d = port_water
-                .iter()
-                .filter(|p| p.0 < n && friend_mat[o][p.0])
-                .map(|p| great_circle_km(lat, lon, p.1, p.2))
-                .fold(f32::INFINITY, f32::min);
+        let mut friend_mask = [0u64; MAX_POLITIES];
+        for a in 0..n {
+            let mut fm = 0u64;
+            for b in 0..n {
+                if self.is_friendly(a, b) {
+                    fm |= 1u64 << b;
+                }
+            }
+            friend_mask[a] = fm;
+        }
+
+        // Bucket cities, operational ports, and depots by owner into flat slices so
+        // every army/fleet checks only its own (and allied) sites via unit-vector dot products.
+        let mut city_cnt = [0usize; MAX_POLITIES];
+        let mut port_cnt = [0usize; MAX_POLITIES];
+        let mut depot_cnt = [0usize; MAX_POLITIES];
+        for c in &self.cities {
+            if c.owner < n {
+                city_cnt[c.owner] += 1;
+                if !c.is_under_construction() {
+                    if c.harbour.is_some() {
+                        port_cnt[c.owner] += 1;
+                    }
+                    if c.has_building(CityBuilding::Depot) {
+                        depot_cnt[c.owner] += 1;
+                    }
+                }
+            }
+        }
+        let make_offsets = |cnt: &[usize; MAX_POLITIES]| -> [usize; MAX_POLITIES + 1] {
+            let mut off = [0usize; MAX_POLITIES + 1];
+            for i in 0..n {
+                off[i + 1] = off[i] + cnt[i];
+            }
+            off
+        };
+        let city_off = make_offsets(&city_cnt);
+        let port_off = make_offsets(&port_cnt);
+        let depot_off = make_offsets(&depot_cnt);
+
+        let mut city_u = vec![Vec3::ZERO; city_off[n]];
+        // (water_u, city_lat, city_lon, has_drydock)
+        let mut port_u: Vec<(Vec3, f32, f32, bool)> = vec![(Vec3::ZERO, 0.0, 0.0, false); port_off[n]];
+        let mut depot_u = vec![Vec3::ZERO; depot_off[n]];
+        let mut cw = city_off;
+        let mut pw = port_off;
+        let mut dw = depot_off;
+        for c in &self.cities {
+            let o = c.owner;
+            if o >= n {
+                continue;
+            }
+            let u = latlon_to_unit(c.lat, c.lon);
+            city_u[cw[o]] = u;
+            cw[o] += 1;
+            if !c.is_under_construction() {
+                if let Some(h) = &c.harbour {
+                    port_u[pw[o]] = (
+                        latlon_to_unit(h.water_lat, h.water_lon),
+                        c.lat,
+                        c.lon,
+                        c.has_building(CityBuilding::Drydock),
+                    );
+                    pw[o] += 1;
+                }
+                if c.has_building(CityBuilding::Depot) {
+                    depot_u[dw[o]] = u;
+                    dw[o] += 1;
+                }
+            }
+        }
+
+        let cos_220 = (220.0 / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_1500 = (1500.0 / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_depot = (DEPOT_REINFORCE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let cos_refit = (FLEET_REFIT_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+
+        let friendly_land = |fmask: u64, la: f32, lo: f32| -> f32 {
+            let f = snap.sample_land(la, lo);
+            let mut sum = 0.0f32;
+            for (p, v) in f.iter() {
+                if p < n && (fmask & (1u64 << p)) != 0 {
+                    sum += v;
+                }
+            }
+            sum
+        };
+        let friendly_sea = |fmask: u64, la: f32, lo: f32| -> f32 {
+            let s = snap.sample_sea(la, lo);
+            let mut sum = 0.0f32;
+            for (p, v) in s.iter() {
+                if p < n && (fmask & (1u64 << p)) != 0 {
+                    sum += v;
+                }
+            }
+            sum
+        };
+        let port_reach = |fmask: u64, pos_u: Vec3| -> f32 {
+            let mut max_dot = cos_1500;
+            let mut found = false;
+            let mut m = fmask;
+            while m != 0 {
+                let p = m.trailing_zeros() as usize;
+                m &= m - 1;
+                for &(wu, _, _, _) in &port_u[port_off[p]..port_off[p + 1]] {
+                    let dot = pos_u.dot(wu);
+                    if dot >= max_dot {
+                        max_dot = dot;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return 0.0;
+            }
+            let d = max_dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
             (1.0 - d / 1500.0).clamp(0.0, 1.0) * 0.5
         };
-        let friendly_sea = |owner: usize, lat: f32, lon: f32| -> f32 {
-            let o = owner.min(n.saturating_sub(1));
-            let s = snap.sample_sea(lat, lon);
-            (0..n).filter(|&p| friend_mat[o][p]).map(|p| s[p]).sum()
-        };
-        let army_levels: Vec<f32> = self
-            .armies
-            .iter()
-            .map(|a| {
-                if a.embarked {
-                    friendly_sea(a.owner, a.lat, a.lon).max(port_reach(a.owner, a.lat, a.lon))
-                } else {
-                    self.land_supply_at(snap, a.owner, a.lat, a.lon)
-                }
-            })
-            .collect();
-        for (a, level) in self.armies.iter_mut().zip(army_levels) {
-            a.supply = SupplyStatus::from_level(level);
+
+        let mut effects = [PolityTechEffects::ancient_base(); MAX_POLITIES];
+        for (i, eff) in effects.iter_mut().enumerate().take(n) {
+            *eff = self.polities[i].tech.effects();
         }
-        for f in &mut self.fleets {
-            let level = friendly_sea(f.owner, f.lat, f.lon) + port_reach(f.owner, f.lat, f.lon);
-            f.supply = SupplyStatus::from_level(level);
+        let mut treasury = [0.0f32; MAX_POLITIES];
+        for (i, tr) in treasury.iter_mut().enumerate().take(n) {
+            *tr = self.polities[i].treasury;
         }
-        // Attrition (disease, hunger, desertion) and unpaid desertion.
-        let treasury: Vec<f32> = self.polities.iter().map(|p| p.treasury).collect();
-        let effects: Vec<PolityTechEffects> = (0..self.polities.len()).map(|i| self.polity_effects(i)).collect();
-        let depots: Vec<(usize, f32, f32)> = self
-            .cities
-            .iter()
-            .filter(|c| !c.is_under_construction() && c.has_building(CityBuilding::Depot))
-            .map(|c| (c.owner, c.lat, c.lon))
-            .collect();
-        let mut dead = vec![0.0f32; self.polities.len()];
-        let mut army_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new(); // (army idx, owner, lat, lon, want)
+
+        let mut dead = [0.0f32; MAX_POLITIES];
+        let mut army_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
         for (k, a) in self.armies.iter_mut().enumerate() {
+            let o = a.owner.min(n.saturating_sub(1));
+            let fmask = if n > 0 { friend_mask[o] } else { 0 };
+            let au = latlon_to_unit(a.lat, a.lon);
+            let level = if a.embarked {
+                friendly_sea(fmask, a.lat, a.lon).max(port_reach(fmask, au))
+            } else {
+                let local = friendly_land(fmask, a.lat, a.lon);
+                let mut max_dot = -2.0f32;
+                let mut close = false;
+                // Check own cities first so 90%+ of armies exit within a few dot products.
+                for &cu in &city_u[city_off[o]..city_off[o + 1]] {
+                    let d = au.dot(cu);
+                    if d >= cos_220 {
+                        close = true;
+                        break;
+                    }
+                    if d > max_dot {
+                        max_dot = d;
+                    }
+                }
+                if !close {
+                    let mut m = fmask & !(1u64 << o);
+                    'allies: while m != 0 {
+                        let p = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        for &cu in &city_u[city_off[p]..city_off[p + 1]] {
+                            let d = au.dot(cu);
+                            if d >= cos_220 {
+                                close = true;
+                                break 'allies;
+                            }
+                            if d > max_dot {
+                                max_dot = d;
+                            }
+                        }
+                    }
+                }
+                if close {
+                    local
+                } else if max_dot < -1.5 {
+                    0.0
+                } else {
+                    let d_anchor = max_dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
+                    if d_anchor <= 220.0 {
+                        local
+                    } else {
+                        let r_rad = 200.0 / crate::continuum::EARTH_RADIUS_KM;
+                        let cos_lat = a.lat.cos().max(0.15);
+                        let mut ring_max = 0.0f32;
+                        for step in 0..6 {
+                            let ang = step as f32 * std::f32::consts::TAU / 6.0;
+                            let rlat = (a.lat + r_rad * ang.sin()).clamp(-1.55, 1.55);
+                            let rlon = a.lon + r_rad * ang.cos() / cos_lat;
+                            ring_max = ring_max.max(friendly_land(fmask, rlat, rlon));
+                        }
+                        let anchor_cap = (1.0 - ((d_anchor - 450.0) / 550.0).clamp(0.0, 1.0)).max(0.0);
+                        local.min(ring_max * 1.15) * anchor_cap
+                    }
+                }
+            };
+            a.supply = SupplyStatus::from_level(level);
             a.reinforce_k_per_day = 0.0;
-            let paid = treasury.get(a.owner).copied().unwrap_or(0.0) > 0.0;
+            let paid = a.owner < n && treasury[a.owner] > 0.0;
+            let eff = if a.owner < n { effects[a.owner] } else { PolityTechEffects::ancient_base() };
             let lost = match a.supply {
                 SupplyStatus::Supplied(_) => {
                     let cap = a.target_men_k.clamp(ARMY_DISSOLVE_K, MAX_CORPS_MEN_K);
                     if paid && !a.in_combat && !a.embarked && !a.is_mustering() && a.men_k < cap {
-                        let tech_mult = effects.get(a.owner).map_or(1.0, |e| e.reinforce_mult);
-                        let near_depot = depots.iter().any(|&(o, cl, co)| {
-                            o < n && friend_mat[a.owner.min(n.saturating_sub(1))][o] && great_circle_km(a.lat, a.lon, cl, co) <= DEPOT_REINFORCE_KM
-                        });
+                        let mut near_depot = false;
+                        let mut m = fmask;
+                        'depots: while m != 0 {
+                            let p = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            for &du in &depot_u[depot_off[p]..depot_off[p + 1]] {
+                                if au.dot(du) >= cos_depot {
+                                    near_depot = true;
+                                    break 'depots;
+                                }
+                            }
+                        }
                         let depot_mult = if near_depot { 1.50 } else { 1.0 };
-                        let want = (REINFORCE_K_PER_DAY * tech_mult * depot_mult * dt).min(cap - a.men_k);
+                        let want = (REINFORCE_K_PER_DAY * eff.reinforce_mult * depot_mult * dt).min(cap - a.men_k);
                         army_drafts.push((k, a.owner, a.lat, a.lon, want));
                     }
                     0.0
                 }
                 SupplyStatus::Strained(_) => 0.003 * a.men_k * dt,
                 SupplyStatus::CutOff => (0.025 * a.men_k + 0.2) * dt,
-            } * effects.get(a.owner).map_or(1.0, |e| e.attrition_mult);
+            } * eff.attrition_mult;
             let lost = lost.min(a.men_k);
             a.men_k -= lost;
-            if let Some(d) = dead.get_mut(a.owner) {
-                *d += lost;
+            if a.owner < n {
+                dead[a.owner] += lost;
             }
             if !paid {
                 a.men_k -= 0.005 * a.men_k * dt;
             }
         }
-        // Replacements are real levies drawn from the basin around the army: a
-        // strained basin yields recruits slowly and a bled-dry one stalls
-        // reinforcement until the army pulls back or the population recovers.
-        for (k, owner, lat, lon, want) in army_drafts {
-            let health = self.basin_manpower(snap, owner, lat, lon, LEVY_RADIUS_KM).avg_health;
-            let got = self.draw_basin_manpower(snap, owner, lat, lon, LEVY_RADIUS_KM, want * health);
-            if let Some(a) = self.armies.get_mut(k) {
-                a.men_k += got;
-                a.reinforce_k_per_day = got / dt.max(1e-4);
-            }
-        }
-        let refit_ports: Vec<(usize, f32, f32, f32, f32, bool)> = self
-            .cities
-            .iter()
-            .filter(|c| !c.is_under_construction())
-            .filter_map(|c| {
-                c.harbour
-                    .as_ref()
-                    .map(|h| (c.owner, h.water_lat, h.water_lon, c.lat, c.lon, c.has_building(CityBuilding::Drydock)))
-            })
-            .collect();
-        let mut fleet_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new(); // (fleet idx, owner, port lat, lon, hull pts)
+
+        let mut fleet_drafts: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
         for (k, f) in self.fleets.iter_mut().enumerate() {
-            let paid = treasury.get(f.owner).copied().unwrap_or(0.0) > 0.0;
+            let o = f.owner.min(n.saturating_sub(1));
+            let fmask = if n > 0 { friend_mask[o] } else { 0 };
+            let fu = latlon_to_unit(f.lat, f.lon);
+            let level = friendly_sea(fmask, f.lat, f.lon) + port_reach(fmask, fu);
+            f.supply = SupplyStatus::from_level(level);
+            let paid = f.owner < n && treasury[f.owner] > 0.0;
             let lost = match f.supply {
                 SupplyStatus::Supplied(_) => {
-                    // Refits need a friendly dockyard and fresh coastal sailors.
-                    let dock = refit_ports
-                        .iter()
-                        .filter(|p| p.0 == f.owner)
-                        .map(|p| (great_circle_km(f.lat, f.lon, p.1, p.2), p.3, p.4, p.5))
-                        .filter(|p| p.0 <= FLEET_REFIT_KM)
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let (true, false, true, Some((_, pl, po, drydock))) = (paid, f.in_combat, f.strength < 100.0, dock) {
-                        let refit_rate = if drydock { 1.2 * 1.60 } else { 1.2 };
-                        fleet_drafts.push((k, f.owner, pl, po, (refit_rate * dt).min(100.0 - f.strength)));
+                    if paid && !f.in_combat && f.strength < 100.0 && f.owner < n {
+                        let mut best_dot = cos_refit;
+                        let mut best_dock: Option<(f32, f32, bool)> = None;
+                        for &(wu, cl, co, drydock) in &port_u[port_off[f.owner]..port_off[f.owner + 1]] {
+                            let dot = fu.dot(wu);
+                            if dot >= best_dot {
+                                best_dot = dot;
+                                best_dock = Some((cl, co, drydock));
+                            }
+                        }
+                        if let Some((pl, po, drydock)) = best_dock {
+                            let refit_rate = if drydock { 1.2 * 1.60 } else { 1.2 };
+                            fleet_drafts.push((k, f.owner, pl, po, (refit_rate * dt).min(100.0 - f.strength)));
+                        }
                     }
                     0.0
                 }
@@ -12151,18 +12929,61 @@ impl Campaign {
             };
             let lost = lost.min(f.strength.max(0.0));
             f.strength -= lost;
-            if let Some(d) = dead.get_mut(f.owner) {
-                *d += FLEET_CREW_K * lost / 100.0;
+            if f.owner < n {
+                dead[f.owner] += FLEET_CREW_K * lost / 100.0;
+            }
+        }
+
+        if !army_drafts.is_empty() || !fleet_drafts.is_empty() {
+            self.refresh_urban_levy_cache();
+        }
+        // Replacements are real levies drawn from the basin around the army: a
+        // strained basin yields recruits slowly and a bled-dry one stalls
+        // reinforcement until the army pulls back or the population recovers.
+        let mut cells_buf: Vec<(usize, f32, f32)> = Vec::with_capacity(64);
+        let mut rooms_buf: Vec<(usize, f32, f32)> = Vec::with_capacity(64);
+        for (k, owner, lat, lon, want) in army_drafts {
+            self.basin_cells_into(
+                snap,
+                owner,
+                lat,
+                lon,
+                LEVY_RADIUS_KM,
+                Some(&self.urban_levy_cache.0.grid),
+                &[],
+                &mut cells_buf,
+            );
+            let (mut avail, mut max_k) = (0.0f32, 0.0f32);
+            for &(i, cap, share) in &cells_buf {
+                let h = self.manpower_health.get(i).copied().unwrap_or(1.0);
+                avail += cap * share * h;
+                max_k += cap * share;
+            }
+            let health = if max_k > 1e-4 { (avail / max_k).clamp(0.0, 1.0) } else { 1.0 };
+            let got = self.basin_flow_with_buf(&cells_buf, want * health, true, &mut rooms_buf);
+            if let Some(a) = self.armies.get_mut(k) {
+                a.men_k += got;
+                a.reinforce_k_per_day = got / dt.max(1e-4);
             }
         }
         for (k, owner, pl, po, pts) in fleet_drafts {
             let want = FLEET_CREW_K * pts / 100.0;
-            let got = self.draw_basin_manpower(snap, owner, pl, po, SAILOR_RADIUS_KM, want);
+            self.basin_cells_into(
+                snap,
+                owner,
+                pl,
+                po,
+                SAILOR_RADIUS_KM,
+                Some(&self.urban_levy_cache.0.grid),
+                &[],
+                &mut cells_buf,
+            );
+            let got = self.basin_flow_with_buf(&cells_buf, want, true, &mut rooms_buf);
             if let Some(f) = self.fleets.get_mut(k) {
                 f.strength = (f.strength + 100.0 * got / FLEET_CREW_K).min(100.0);
             }
         }
-        for (p, d) in self.polities.iter_mut().zip(dead) {
+        for (p, &d) in self.polities.iter_mut().zip(dead.iter()) {
             p.casualties_k += d;
         }
     }
@@ -12231,16 +13052,9 @@ impl Campaign {
     fn resolve_combat(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, dt: f32, pulse_now: bool) {
         let na = self.armies.len();
         let nf = self.fleets.len();
-        let mut army_dmg = vec![0.0f32; na];
-        let mut fleet_dmg = vec![0.0f32; nf];
-        let mut army_dmg_by = vec![[0.0f32; MAX_POLITIES]; na];
-        let mut fleet_dmg_by = vec![[0.0f32; MAX_POLITIES]; nf];
-        let mut army_fight = vec![false; na];
-        let mut fleet_fight = vec![false; nf];
-        let mut pulses = Vec::new();
-
         let n_pol = self.polities.len().min(MAX_POLITIES);
         let mut war_mask = [0u64; MAX_POLITIES];
+        let mut any_war = false;
         for a in 0..n_pol {
             let mut wm = 0u64;
             for b in 0..n_pol {
@@ -12249,10 +13063,46 @@ impl Campaign {
                 }
             }
             war_mask[a] = wm;
+            if wm != 0 {
+                any_war = true;
+            }
+        }
+        if !any_war {
+            for a in &mut self.armies {
+                a.in_combat = false;
+            }
+            for f in &mut self.fleets {
+                f.in_combat = false;
+            }
+            return;
         }
         let at_war = |a: usize, b: usize| a < n_pol && b < n_pol && (war_mask[a] & (1u64 << b)) != 0;
 
-        let effects: Vec<PolityTechEffects> = (0..self.polities.len()).map(|i| self.polity_effects(i)).collect();
+        let mut army_dmg = vec![0.0f32; na];
+        let mut fleet_dmg = vec![0.0f32; nf];
+        // Sparse `(unit_idx, attacker_polity, dmg)` lists avoid allocating `na * 64` floats every tick.
+        let mut army_dmg_by: Vec<(usize, usize, f32)> = Vec::new();
+        let mut fleet_dmg_by: Vec<(usize, usize, f32)> = Vec::new();
+        let add_dmg_by = |list: &mut Vec<(usize, usize, f32)>, idx: usize, att: usize, amt: f32| {
+            if amt <= 0.0 || att >= n_pol {
+                return;
+            }
+            if let Some(entry) = list.iter_mut().find(|e| e.0 == idx && e.1 == att) {
+                entry.2 += amt;
+            } else {
+                list.push((idx, att, amt));
+            }
+        };
+        let mut army_fight = vec![false; na];
+        let mut fleet_fight = vec![false; nf];
+        let mut pulses = Vec::new();
+
+        let mut effects = [PolityTechEffects::ancient_base(); MAX_POLITIES];
+        for (i, eff) in effects.iter_mut().enumerate().take(n_pol) {
+            if war_mask[i] != 0 {
+                *eff = self.polities[i].tech.effects();
+            }
+        }
         let army_u: Vec<Vec3> = self.armies.iter().map(|a| latlon_to_unit(a.lat, a.lon)).collect();
         let fleet_u: Vec<Vec3> = self.fleets.iter().map(|f| latlon_to_unit(f.lat, f.lon)).collect();
         let cos_army_eng = (ARMY_ENGAGE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
@@ -12261,28 +13111,81 @@ impl Campaign {
         let cos_capture = (CAPTURE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
         let cos_battery = (HARBOUR_BATTERY_KM / crate::continuum::EARTH_RADIUS_KM).cos();
 
+        // Bucket warring units by owner into compact L1-friendly slices so every combat/siege
+        // loop touches ONLY owners linked by `war_mask` (~30x fewer pairs on 64-polity maps).
+        let mut la_cnt = [0usize; MAX_POLITIES];
+        let mut fl_cnt = [0usize; MAX_POLITIES];
+        let mut emb_war_armies: Vec<(usize, usize, Vec3)> = Vec::new();
+        for (i, a) in self.armies.iter().enumerate() {
+            if a.owner < n_pol && war_mask[a.owner] != 0 {
+                if a.embarked {
+                    emb_war_armies.push((i, a.owner, army_u[i]));
+                } else {
+                    la_cnt[a.owner] += 1;
+                }
+            }
+        }
+        for f in &self.fleets {
+            if f.owner < n_pol && war_mask[f.owner] != 0 {
+                fl_cnt[f.owner] += 1;
+            }
+        }
+        let make_off = |cnt: &[usize; MAX_POLITIES]| -> [usize; MAX_POLITIES + 1] {
+            let mut off = [0usize; MAX_POLITIES + 1];
+            for i in 0..n_pol {
+                off[i + 1] = off[i] + cnt[i];
+            }
+            off
+        };
+        let la_off = make_off(&la_cnt);
+        let fl_off = make_off(&fl_cnt);
+        // (army_idx, unit_vec, is_routing)
+        let mut la_buf = vec![(0usize, Vec3::ZERO, false); la_off[n_pol]];
+        let mut fl_buf = vec![(0usize, Vec3::ZERO); fl_off[n_pol]];
+        let mut lw = la_off;
+        let mut fw = fl_off;
+        for (i, a) in self.armies.iter().enumerate() {
+            if !a.embarked && a.owner < n_pol && war_mask[a.owner] != 0 {
+                la_buf[lw[a.owner]] = (i, army_u[i], a.is_routing());
+                lw[a.owner] += 1;
+            }
+        }
+        for (i, f) in self.fleets.iter().enumerate() {
+            if f.owner < n_pol && war_mask[f.owner] != 0 {
+                fl_buf[fw[f.owner]] = (i, fleet_u[i]);
+                fw[f.owner] += 1;
+            }
+        }
+
         // Army vs army (on land): each corps splits its firepower across engaged
         // enemies in proportion to target manpower so splitting/merging corps
         // neither multiplies enemy DPS nor lets tiny remnants soak fire.
         let mut army_pairs: Vec<(usize, usize)> = Vec::new();
         let mut army_target_men = vec![0.0f32; na];
-        for i in 0..na {
-            let a = &self.armies[i];
-            if a.embarked {
+        for pa in 0..n_pol {
+            let sa = &la_buf[la_off[pa]..la_off[pa + 1]];
+            if sa.is_empty() {
                 continue;
             }
-            let ua = army_u[i];
-            for j in (i + 1)..na {
-                let b = &self.armies[j];
-                if b.embarked || !at_war(a.owner, b.owner) {
+            let mut wm = war_mask[pa] & (!0u64 << (pa + 1));
+            while wm != 0 {
+                let pb = wm.trailing_zeros() as usize;
+                wm &= wm - 1;
+                let sb = &la_buf[la_off[pb]..la_off[pb + 1]];
+                if sb.is_empty() {
                     continue;
                 }
-                if ua.dot(army_u[j]) < cos_army_eng {
-                    continue;
+                for &(i, ua, _) in sa {
+                    for &(j, ub, _) in sb {
+                        if ua.dot(ub) < cos_army_eng {
+                            continue;
+                        }
+                        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                        army_pairs.push((lo, hi));
+                        army_target_men[lo] += self.armies[hi].men_k.max(0.0);
+                        army_target_men[hi] += self.armies[lo].men_k.max(0.0);
+                    }
                 }
-                army_pairs.push((i, j));
-                army_target_men[i] += b.men_k.max(0.0);
-                army_target_men[j] += a.men_k.max(0.0);
             }
         }
         // Compute defense_at_parts lazily ONLY for armies actually in land combat.
@@ -12306,10 +13209,8 @@ impl Campaign {
             let (a, b) = (&self.armies[i], &self.armies[j]);
             army_fight[i] = true;
             army_fight[j] = true;
-            let ea = effects.get(a.owner).copied().unwrap_or_else(PolityTechEffects::ancient_base);
-            let eb = effects.get(b.owner).copied().unwrap_or_else(PolityTechEffects::ancient_base);
-            // Field entrenchment fills open ground without double-stacking wildly over city bastions,
-            // and yields to CombinedArms piercing in the Modern tier.
+            let ea = effects[a.owner];
+            let eb = effects[b.owner];
             let ent_j = b.entrenchment.clamp(0.0, 1.0) * eb.entrench_cap_def * (1.0 - ea.entrench_pierce);
             let ent_i = a.entrenchment.clamp(0.0, 1.0) * ea.entrench_cap_def * (1.0 - eb.entrench_pierce);
             let (tj, fj, hj) = defense_parts[j].unwrap();
@@ -12326,20 +13227,14 @@ impl Campaign {
             } else {
                 1.0
             };
-            // Losses (k men / day) scale with the enemy's men, firepower tech, and supply,
-            // divided by the defender's terrain, fortress/entrenchment, and home-ground bonus.
             let fire_a = 0.09 * a.men_k * ea.army_combat_mult * a.supply.combat_mult() * a.morale_mult();
             let fire_b = 0.09 * b.men_k * eb.army_combat_mult * b.supply.combat_mult() * b.morale_mult();
             let dj = fire_a * share_ij / def_j * Self::vulnerability(b, flanked[j], ea.flank_mult) * dt;
             let di = fire_b * share_ji / def_i * Self::vulnerability(a, flanked[i], eb.flank_mult) * dt;
             army_dmg[j] += dj;
             army_dmg[i] += di;
-            if a.owner < MAX_POLITIES {
-                army_dmg_by[j][a.owner] += dj;
-            }
-            if b.owner < MAX_POLITIES {
-                army_dmg_by[i][b.owner] += di;
-            }
+            add_dmg_by(&mut army_dmg_by, j, a.owner, dj);
+            add_dmg_by(&mut army_dmg_by, i, b.owner, di);
             if pulse_now {
                 pulses.push(mid(a.lat, a.lon, b.lat, b.lon, false));
             }
@@ -12347,27 +13242,40 @@ impl Campaign {
         // Fleet vs fleet (strength-weighted firepower split across engaged squadrons).
         let mut fleet_pairs: Vec<(usize, usize)> = Vec::new();
         let mut fleet_target_str = vec![0.0f32; nf];
-        for i in 0..nf {
-            let a = &self.fleets[i];
-            let ua = fleet_u[i];
-            for j in (i + 1)..nf {
-                let b = &self.fleets[j];
-                if !at_war(a.owner, b.owner) || ua.dot(fleet_u[j]) < cos_fleet_eng {
+        for pa in 0..n_pol {
+            let sa = &fl_buf[fl_off[pa]..fl_off[pa + 1]];
+            if sa.is_empty() {
+                continue;
+            }
+            let mut wm = war_mask[pa] & (!0u64 << (pa + 1));
+            while wm != 0 {
+                let pb = wm.trailing_zeros() as usize;
+                wm &= wm - 1;
+                let sb = &fl_buf[fl_off[pb]..fl_off[pb + 1]];
+                if sb.is_empty() {
                     continue;
                 }
-                fleet_pairs.push((i, j));
-                fleet_target_str[i] += b.strength.max(0.0);
-                fleet_target_str[j] += a.strength.max(0.0);
+                for &(i, ua) in sa {
+                    for &(j, ub) in sb {
+                        if ua.dot(ub) < cos_fleet_eng {
+                            continue;
+                        }
+                        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                        fleet_pairs.push((lo, hi));
+                        fleet_target_str[lo] += self.fleets[hi].strength.max(0.0);
+                        fleet_target_str[hi] += self.fleets[lo].strength.max(0.0);
+                    }
+                }
             }
         }
         for (i, j) in fleet_pairs {
             let (a, b) = (&self.fleets[i], &self.fleets[j]);
             fleet_fight[i] = true;
             fleet_fight[j] = true;
-            let fa = effects.get(a.owner).map_or(1.0, |e| e.fleet_combat_mult);
-            let fb = effects.get(b.owner).map_or(1.0, |e| e.fleet_combat_mult);
-            let sb = snap.sample_sea(b.lat, b.lon)[b.owner.min(MAX_POLITIES - 1)].min(1.0);
-            let sa = snap.sample_sea(a.lat, a.lon)[a.owner.min(MAX_POLITIES - 1)].min(1.0);
+            let fa = effects[a.owner].fleet_combat_mult;
+            let fb = effects[b.owner].fleet_combat_mult;
+            let sb = snap.sample_sea(b.lat, b.lon)[b.owner].min(1.0);
+            let sa = snap.sample_sea(a.lat, a.lon)[a.owner].min(1.0);
             let share_ij = if fleet_target_str[i] > 1e-4 {
                 (b.strength.max(0.0) / fleet_target_str[i]).clamp(0.0, 1.0)
             } else {
@@ -12382,167 +13290,186 @@ impl Campaign {
             let di = 0.10 * b.strength * fb * b.supply.combat_mult() * share_ji / (1.0 + 0.25 * sa) * dt;
             fleet_dmg[j] += dj;
             fleet_dmg[i] += di;
-            if a.owner < MAX_POLITIES {
-                fleet_dmg_by[j][a.owner] += dj;
-            }
-            if b.owner < MAX_POLITIES {
-                fleet_dmg_by[i][b.owner] += di;
-            }
+            add_dmg_by(&mut fleet_dmg_by, j, a.owner, dj);
+            add_dmg_by(&mut fleet_dmg_by, i, b.owner, di);
             if pulse_now {
                 pulses.push(mid(a.lat, a.lon, b.lat, b.lon, true));
             }
         }
         // Fleets intercept embarked convoys (split fire across multiple convoys / escorts).
-        let mut convoy_pairs: Vec<(usize, usize)> = Vec::new();
-        let mut fleet_convoy_men = vec![0.0f32; nf];
-        let mut convoy_fleet_str = vec![0.0f32; na];
-        for (ai, a) in self.armies.iter().enumerate() {
-            if !a.embarked {
-                continue;
-            }
-            let ua = army_u[ai];
-            for (fi, f) in self.fleets.iter().enumerate() {
-                if !at_war(a.owner, f.owner) || ua.dot(fleet_u[fi]) < cos_convoy {
-                    continue;
+        if fl_off[n_pol] > 0 && !emb_war_armies.is_empty() {
+            let mut convoy_pairs: Vec<(usize, usize)> = Vec::new();
+            let mut fleet_convoy_men = vec![0.0f32; nf];
+            let mut convoy_fleet_str = vec![0.0f32; na];
+            for &(ai, ao, ua) in &emb_war_armies {
+                let mut wm = war_mask[ao];
+                while wm != 0 {
+                    let pb = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    for &(fi, uf) in &fl_buf[fl_off[pb]..fl_off[pb + 1]] {
+                        if ua.dot(uf) < cos_convoy {
+                            continue;
+                        }
+                        convoy_pairs.push((fi, ai));
+                        fleet_convoy_men[fi] += self.armies[ai].men_k.max(0.0);
+                        convoy_fleet_str[ai] += self.fleets[fi].strength.max(0.0);
+                    }
                 }
-                convoy_pairs.push((fi, ai));
-                fleet_convoy_men[fi] += a.men_k.max(0.0);
-                convoy_fleet_str[ai] += f.strength.max(0.0);
             }
-        }
-        for (fi, ai) in convoy_pairs {
-            let f = &self.fleets[fi];
-            let a = &self.armies[ai];
-            fleet_fight[fi] = true;
-            army_fight[ai] = true;
-            let share_f = if fleet_convoy_men[fi] > 1e-4 {
-                (a.men_k.max(0.0) / fleet_convoy_men[fi]).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let share_a = if convoy_fleet_str[ai] > 1e-4 {
-                (f.strength.max(0.0) / convoy_fleet_str[ai]).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            // A full squadron sinks ~35% of a standard 25k convoy per day.
-            let da = 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * share_f * dt;
-            let df = 0.08 * a.men_k * share_a * dt;
-            army_dmg[ai] += da;
-            fleet_dmg[fi] += df;
-            if f.owner < MAX_POLITIES {
-                army_dmg_by[ai][f.owner] += da;
-            }
-            if a.owner < MAX_POLITIES {
-                fleet_dmg_by[fi][a.owner] += df;
-            }
-            if pulse_now {
-                pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
+            for (fi, ai) in convoy_pairs {
+                let f = &self.fleets[fi];
+                let a = &self.armies[ai];
+                fleet_fight[fi] = true;
+                army_fight[ai] = true;
+                let share_f = if fleet_convoy_men[fi] > 1e-4 {
+                    (a.men_k.max(0.0) / fleet_convoy_men[fi]).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let share_a = if convoy_fleet_str[ai] > 1e-4 {
+                    (f.strength.max(0.0) / convoy_fleet_str[ai]).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let da = 0.35 * TARGET_ARMY_LEVY_K / 100.0 * f.strength * f.supply.combat_mult() * share_f * dt;
+                let df = 0.08 * a.men_k * share_a * dt;
+                army_dmg[ai] += da;
+                fleet_dmg[fi] += df;
+                add_dmg_by(&mut army_dmg_by, ai, f.owner, da);
+                add_dmg_by(&mut fleet_dmg_by, fi, a.owner, df);
+                if pulse_now {
+                    pulses.push(mid(a.lat, a.lon, f.lat, f.lon, true));
+                }
             }
         }
 
         // City militia / fortress attrition against armies actively besieging a city.
         let mut besiegers: Vec<usize> = Vec::new();
-        for c in self.cities.iter().filter(|c| !c.is_under_construction()) {
-            let cu = latlon_to_unit(c.lat, c.lon);
-            besiegers.clear();
-            for (idx, a) in self.armies.iter().enumerate() {
-                if !a.embarked && !a.is_routing() && at_war(c.owner, a.owner) && cu.dot(army_u[idx]) > cos_capture {
-                    besiegers.push(idx);
+        if la_off[n_pol] > 0 {
+            for c in self.cities.iter().filter(|c| !c.is_under_construction() && c.owner < n_pol && war_mask[c.owner] != 0) {
+                let cu = latlon_to_unit(c.lat, c.lon);
+                let mut wm = war_mask[c.owner];
+                besiegers.clear();
+                while wm != 0 {
+                    let att = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    for &(idx, au, routing) in &la_buf[la_off[att]..la_off[att + 1]] {
+                        if !routing && cu.dot(au) > cos_capture {
+                            besiegers.push(idx);
+                        }
+                    }
                 }
-            }
-            if besiegers.is_empty() {
-                continue;
-            }
-            let fort_dps = match c.fort_level() {
-                2 => 0.95,
-                1 => 0.45,
-                _ => 0.0,
-            };
-            let gmult = effects.get(c.owner).map_or(1.0, |e| e.garrison_mult);
-            let garrison_dps = (0.25 + 0.20 * c.size + if c.is_capital { 0.30 } else { 0.0 } + fort_dps) * gmult;
-            let share = garrison_dps * dt / besiegers.len() as f32;
-            for &idx in &besiegers {
-                army_dmg[idx] += share;
-                if c.owner < MAX_POLITIES {
-                    army_dmg_by[idx][c.owner] += share;
+                if besiegers.is_empty() {
+                    continue;
                 }
-                army_fight[idx] = true;
+                let fort_dps = match c.fort_level() {
+                    2 => 0.95,
+                    1 => 0.45,
+                    _ => 0.0,
+                };
+                let gmult = effects[c.owner].garrison_mult;
+                let garrison_dps = (0.25 + 0.20 * c.size + if c.is_capital { 0.30 } else { 0.0 } + fort_dps) * gmult;
+                let share = garrison_dps * dt / besiegers.len() as f32;
+                for &idx in &besiegers {
+                    army_dmg[idx] += share;
+                    add_dmg_by(&mut army_dmg_by, idx, c.owner, share);
+                    army_fight[idx] = true;
+                }
             }
         }
         // Coastal Battery shore fire against hostile fleets blockading a fortified coastal city.
-        let mut targets: Vec<usize> = Vec::new();
-        for c in self
-            .cities
-            .iter()
-            .filter(|c| !c.is_under_construction() && c.has_building(CityBuilding::HarbourFort))
-        {
-            let Some(h) = &c.harbour else { continue };
-            let pu = latlon_to_unit(h.water_lat, h.water_lon);
-            targets.clear();
-            for (idx, f) in self.fleets.iter().enumerate() {
-                if at_war(c.owner, f.owner) && pu.dot(fleet_u[idx]) >= cos_battery {
-                    targets.push(idx);
+        if fl_off[n_pol] > 0 {
+            let mut targets: Vec<usize> = Vec::new();
+            for c in self.cities.iter().filter(|c| {
+                !c.is_under_construction()
+                    && c.owner < n_pol
+                    && war_mask[c.owner] != 0
+                    && c.has_building(CityBuilding::HarbourFort)
+            }) {
+                let Some(h) = &c.harbour else { continue };
+                let pu = latlon_to_unit(h.water_lat, h.water_lon);
+                let mut wm = war_mask[c.owner];
+                targets.clear();
+                while wm != 0 {
+                    let att = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    for &(idx, fu) in &fl_buf[fl_off[att]..fl_off[att + 1]] {
+                        if pu.dot(fu) >= cos_battery {
+                            targets.push(idx);
+                        }
+                    }
                 }
-            }
-            if targets.is_empty() {
-                continue;
-            }
-            let gmult = effects.get(c.owner).map_or(1.0, |e| e.garrison_mult);
-            let dmg = 0.50 * gmult * dt / targets.len() as f32;
-            for &idx in &targets {
-                fleet_dmg[idx] += dmg;
-                if c.owner < MAX_POLITIES {
-                    fleet_dmg_by[idx][c.owner] += dmg;
+                if targets.is_empty() {
+                    continue;
                 }
-                fleet_fight[idx] = true;
+                let gmult = effects[c.owner].garrison_mult;
+                let dmg = 0.50 * gmult * dt / targets.len() as f32;
+                for &idx in &targets {
+                    fleet_dmg[idx] += dmg;
+                    add_dmg_by(&mut fleet_dmg_by, idx, c.owner, dmg);
+                    fleet_fight[idx] = true;
+                }
             }
         }
 
-        let mut dead = vec![0.0f32; self.polities.len()];
-        let mut kills = vec![0.0f32; self.polities.len()];
-        let np = self.polities.len().min(MAX_POLITIES);
+        let _ = at_war;
+        let mut dead = [0.0f32; MAX_POLITIES];
+        let mut kills = [0.0f32; MAX_POLITIES];
         let mut kill_points: Vec<(usize, usize, f32)> = Vec::new();
+        let mut army_inv = vec![0.0f32; na];
         for (i, a) in self.armies.iter_mut().enumerate() {
             a.in_combat = army_fight[i];
-            let lost = army_dmg[i].min(a.men_k.max(0.0));
-            a.men_k -= army_dmg[i];
+            let dmg = army_dmg[i];
+            if dmg <= 0.0 && (a.is_mustering() || a.men_k > ARMY_DISSOLVE_K) {
+                continue;
+            }
+            let lost = dmg.min(a.men_k.max(0.0));
+            a.men_k -= dmg;
             let protected_muster = a.is_mustering() && !a.in_combat;
             let dissolve_lost = if !protected_muster && a.men_k <= ARMY_DISSOLVE_K { a.men_k.max(0.0) } else { 0.0 };
             let total_lost = lost + dissolve_lost;
-            if let Some(d) = dead.get_mut(a.owner) {
-                *d += total_lost;
+            if a.owner < n_pol {
+                dead[a.owner] += total_lost;
             }
-            if army_dmg[i] > 1e-6 && total_lost > 0.0 {
-                let inv = total_lost / army_dmg[i];
-                for att in 0..np {
-                    let k = army_dmg_by[i][att] * inv;
-                    if k > 0.0 {
-                        kills[att] += k;
-                        kill_points.push((att, a.owner, k));
-                    }
-                }
+            if dmg > 1e-6 && total_lost > 0.0 {
+                army_inv[i] = total_lost / dmg;
             }
         }
+        for &(i, att, d) in &army_dmg_by {
+            let inv = army_inv[i];
+            if inv > 0.0 && d > 0.0 {
+                let k = d * inv;
+                kills[att] += k;
+                kill_points.push((att, self.armies[i].owner, k));
+            }
+        }
+        let mut fleet_inv = vec![0.0f32; nf];
         for (i, f) in self.fleets.iter_mut().enumerate() {
             f.in_combat = fleet_fight[i];
-            let lost = fleet_dmg[i].min(f.strength.max(0.0));
-            f.strength -= fleet_dmg[i];
+            let dmg = fleet_dmg[i];
+            if dmg <= 0.0 && f.strength > 1.0 {
+                continue;
+            }
+            let lost = dmg.min(f.strength.max(0.0));
+            f.strength -= dmg;
             let sink_lost = if f.strength <= 1.0 { f.strength.max(0.0) } else { 0.0 };
             let total_crew_lost = FLEET_CREW_K * (lost + sink_lost) / 100.0;
-            if let Some(d) = dead.get_mut(f.owner) {
-                *d += total_crew_lost;
+            if f.owner < n_pol {
+                dead[f.owner] += total_crew_lost;
             }
-            if fleet_dmg[i] > 1e-6 && total_crew_lost > 0.0 {
-                let inv = total_crew_lost / fleet_dmg[i];
-                for att in 0..np {
-                    kills[att] += fleet_dmg_by[i][att] * inv;
-                }
+            if dmg > 1e-6 && total_crew_lost > 0.0 {
+                fleet_inv[i] = total_crew_lost / dmg;
             }
         }
-        for ((p, d), k) in self.polities.iter_mut().zip(dead).zip(kills) {
-            p.casualties_k += d;
-            p.stats.kills_k += k;
+        for &(i, att, d) in &fleet_dmg_by {
+            let inv = fleet_inv[i];
+            if inv > 0.0 && d > 0.0 {
+                kills[att] += d * inv;
+            }
+        }
+        for (pid, p) in self.polities.iter_mut().enumerate().take(n_pol) {
+            p.casualties_k += dead[pid];
+            p.stats.kills_k += kills[pid];
         }
         self.pulses.extend(pulses);
         for (att, victim, k) in kill_points {
@@ -12615,40 +13542,87 @@ impl Campaign {
             war_mask[a] = wm;
             friend_mask[a] = fm;
         }
-        let siege_speed: Vec<f32> = (0..n).map(|i| self.polity_effects(i).siege_speed_mult).collect();
-        let land_armies: Vec<(usize, Vec3, f32)> = self
-            .armies
-            .iter()
-            .filter(|a| !a.embarked && !a.is_routing() && a.owner < n)
-            .map(|a| (a.owner, latlon_to_unit(a.lat, a.lon), a.men_k))
-            .collect();
+        let mut siege_speed = [1.0f32; MAX_POLITIES];
+        for (i, sp) in siege_speed.iter_mut().enumerate().take(n) {
+            if war_mask[i] != 0 {
+                *sp = self.polities[i].tech.effects().siege_speed_mult;
+            }
+        }
+        let mut any_war = false;
+        let mut active_army_owners = 0u64;
+        for a in 0..n {
+            if war_mask[a] != 0 {
+                any_war = true;
+                active_army_owners |= friend_mask[a] | war_mask[a];
+            }
+        }
+        // Bucket non-routing land armies by owner so every warring city scans ONLY its enemies and friends.
+        let mut army_cnt = [0usize; MAX_POLITIES];
+        if any_war {
+            for a in &self.armies {
+                if !a.embarked && !a.is_routing() && a.owner < n && (active_army_owners & (1u64 << a.owner)) != 0 {
+                    army_cnt[a.owner] += 1;
+                }
+            }
+        }
+        let mut army_off = [0usize; MAX_POLITIES + 1];
+        for i in 0..n {
+            army_off[i + 1] = army_off[i] + army_cnt[i];
+        }
+        let mut land_armies = vec![(Vec3::ZERO, 0.0f32); army_off[n]];
+        if army_off[n] > 0 {
+            let mut aw = army_off;
+            for a in &self.armies {
+                if !a.embarked && !a.is_routing() && a.owner < n && (active_army_owners & (1u64 << a.owner)) != 0 {
+                    land_armies[aw[a.owner]] = (latlon_to_unit(a.lat, a.lon), a.men_k);
+                    aw[a.owner] += 1;
+                }
+            }
+        }
         let cos_capture = (CAPTURE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
         let mut attackers: Vec<(usize, f32)> = Vec::new();
         let mut besiege = |owner: usize, siege: &mut f32, siege_by: &mut Option<usize>, lat: f32, lon: f32, capture_days: f32| -> Option<usize> {
+            let wm = if owner < n { war_mask[owner] } else { 0 };
+            if wm == 0 {
+                if *siege > 0.0 {
+                    *siege = (*siege - 2.0 * dt).max(0.0);
+                    if *siege == 0.0 {
+                        *siege_by = None;
+                    }
+                }
+                return None;
+            }
             attackers.clear();
-            let mut defenders_mask = 0u64;
-            if owner < n {
-                let wm = war_mask[owner];
-                let fm = friend_mask[owner];
-                if wm != 0 {
-                    let su = latlon_to_unit(lat, lon);
-                    for &(ao, au, men) in &land_armies {
-                        if su.dot(au) <= cos_capture {
-                            continue;
-                        }
-                        let bit = 1u64 << ao;
-                        if (wm & bit) != 0 {
-                            attackers.push((ao, men));
-                        } else if (fm & bit) != 0 {
-                            defenders_mask |= bit;
-                        }
+            let su = latlon_to_unit(lat, lon);
+            let mut m = wm;
+            while m != 0 {
+                let ao = m.trailing_zeros() as usize;
+                m &= m - 1;
+                for &(au, men) in &land_armies[army_off[ao]..army_off[ao + 1]] {
+                    if su.dot(au) > cos_capture {
+                        attackers.push((ao, men));
                     }
                 }
             }
-            // A friendly/allied garrison only contests besiegers it is actually at war with;
-            // truced or peaceful allies cannot act as an untouchable shield blocking a siege.
-            if defenders_mask != 0 && !attackers.is_empty() {
-                attackers.retain(|&(ao, _)| (war_mask[ao] & defenders_mask) == 0);
+            // Only scan friendly garrisons when at least one enemy army is actually besieging.
+            if !attackers.is_empty() {
+                let mut defenders_mask = 0u64;
+                let mut fm = friend_mask[owner];
+                while fm != 0 {
+                    let fo = fm.trailing_zeros() as usize;
+                    fm &= fm - 1;
+                    for &(au, _) in &land_armies[army_off[fo]..army_off[fo + 1]] {
+                        if su.dot(au) > cos_capture {
+                            defenders_mask |= 1u64 << fo;
+                            break;
+                        }
+                    }
+                }
+                // A friendly/allied garrison only contests besiegers it is actually at war with;
+                // truced or peaceful allies cannot act as an untouchable shield blocking a siege.
+                if defenders_mask != 0 {
+                    attackers.retain(|&(ao, _)| (war_mask[ao] & defenders_mask) == 0);
+                }
             }
             if attackers.is_empty() {
                 *siege = (*siege - 2.0 * dt).max(0.0);
@@ -12839,54 +13813,67 @@ impl Campaign {
     }
 
     fn update_budgets(&mut self, dt: f32) {
-        for p in &mut self.polities {
+        let n = self.polities.len();
+        let mut upkeep = vec![0.0f32; n];
+        let mut soldiers = vec![0.0f32; n];
+        let mut sailors = vec![0.0f32; n];
+        let mut market_tax = vec![0.0f32; n];
+
+        for a in &self.armies {
+            if a.owner < n {
+                upkeep[a.owner] += a.upkeep() + REINFORCE_GOLD_PER_K * a.reinforce_k_per_day;
+                soldiers[a.owner] += a.men_k;
+            }
+        }
+        for f in &self.fleets {
+            if f.owner < n {
+                upkeep[f.owner] += f.upkeep();
+                sailors[f.owner] += f.crew_k();
+            }
+        }
+        for s in &self.scouts {
+            if s.owner < n {
+                upkeep[s.owner] += SCOUT_UPKEEP;
+            }
+        }
+        for c in &self.cities {
+            if c.owner < n && !c.is_under_construction() {
+                upkeep[c.owner] += CITY_BASE_UPKEEP + 0.02 * c.size + c.building_upkeep();
+                market_tax[c.owner] += c.market_tax();
+            }
+        }
+        for r in &self.roads {
+            if r.owner < n {
+                upkeep[r.owner] += r.active_upkeep();
+            }
+        }
+
+        for (pid, p) in self.polities.iter_mut().enumerate() {
             if !p.alive {
                 p.net_income = 0.0;
                 continue;
             }
-            let pid = p.id;
-            let mut upkeep = 0.0;
-            let (mut soldiers, mut sailors) = (0.0, 0.0);
-            for a in self.armies.iter().filter(|a| a.owner == pid) {
-                upkeep += a.upkeep() + REINFORCE_GOLD_PER_K * a.reinforce_k_per_day;
-                soldiers += a.men_k;
-            }
-            for f in self.fleets.iter().filter(|f| f.owner == pid) {
-                upkeep += f.upkeep();
-                sailors += f.crew_k();
-            }
-            upkeep += SCOUT_UPKEEP * self.scouts.iter().filter(|s| s.owner == pid).count() as f32;
-            p.soldiers_in_arms_k = soldiers;
-            p.sailors_at_sea_k = sailors;
-            let mut market_tax = 0.0f32;
-            for c in self.cities.iter().filter(|c| c.owner == pid && !c.is_under_construction()) {
-                upkeep += CITY_BASE_UPKEEP + 0.02 * c.size + c.building_upkeep();
-                market_tax += c.market_tax();
-            }
             let eff = p.tech.effects();
-            market_tax *= eff.market_mult;
-            upkeep += self
-                .roads
-                .iter()
-                .filter(|r| r.owner == pid)
-                .map(|r| r.active_upkeep())
-                .sum::<f32>();
+            let mut u = upkeep[pid];
             if p.treasury > 0.0 {
-                upkeep += p.tech.funding.gold_per_day();
+                u += p.tech.funding.gold_per_day();
             }
-            p.upkeep = upkeep;
-            p.gross_income = p.harvest_income + p.trade_income + market_tax + stakes::CROWN_REVENUE;
+            let mtax = market_tax[pid] * eff.market_mult;
+            p.soldiers_in_arms_k = soldiers[pid];
+            p.sailors_at_sea_k = sailors[pid];
+            p.upkeep = u;
+            p.gross_income = p.harvest_income + p.trade_income + mtax + stakes::CROWN_REVENUE;
             p.admin_cost = stakes::administration_cost(p.gross_income, eff.admin_mult);
             p.graft = stakes::GRAFT_RATE * (p.treasury - stakes::hoard_cap(p.gross_income)).max(0.0);
-            p.net_income = p.gross_income - upkeep - p.admin_cost - p.graft;
+            p.net_income = p.gross_income - u - p.admin_cost - p.graft;
             if dt > 0.0 {
                 p.treasury += p.net_income * dt;
                 let sea_trade = (p.trade_income - p.overland_trade_income).max(0.0);
                 p.stats.total_harvest_gold += p.harvest_income.max(0.0) * dt;
                 p.stats.total_sea_trade_gold += sea_trade * dt;
                 p.stats.total_land_trade_gold += p.overland_trade_income.max(0.0) * dt;
-                p.stats.total_market_gold += market_tax.max(0.0) * dt;
-                p.stats.total_upkeep_gold += (upkeep + p.admin_cost + p.graft).max(0.0) * dt;
+                p.stats.total_market_gold += mtax.max(0.0) * dt;
+                p.stats.total_upkeep_gold += (u + p.admin_cost + p.graft).max(0.0) * dt;
                 p.stats.peak_net_income = p.stats.peak_net_income.max(p.net_income);
                 p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
             }
@@ -12926,28 +13913,69 @@ impl Campaign {
         if n == 0 || self.relations.len() != self.polities.len() {
             return;
         }
-        let mut pressure = vec![0.0f32; n * n];
-        let mut site_units: Vec<(usize, Vec3)> = Vec::with_capacity(self.cities.len());
+        let mut friend_mask = [0u64; MAX_POLITIES];
+        let mut peace_mask = [0u64; MAX_POLITIES];
+        for a in 0..n {
+            let mut fm = 0u64;
+            let mut pm = 0u64;
+            for b in 0..n {
+                if a == b || self.dip_state(a, b) == DipState::Alliance {
+                    fm |= 1u64 << b;
+                } else if self.dip_state(a, b) == DipState::Peace {
+                    pm |= 1u64 << b;
+                }
+            }
+            friend_mask[a] = fm;
+            peace_mask[a] = pm;
+        }
+        // Bucket city unit vectors by owner so armies check own/allied sites first and early-exit `at_home`.
+        let mut cnt = [0usize; MAX_POLITIES];
         for c in &self.cities {
             if c.owner < n {
-                site_units.push((c.owner, latlon_to_unit(c.lat, c.lon)));
+                cnt[c.owner] += 1;
             }
         }
+        let mut off = [0usize; MAX_POLITIES + 1];
+        for i in 0..n {
+            off[i + 1] = off[i] + cnt[i];
+        }
+        let mut site_u = vec![Vec3::ZERO; off[n]];
+        let mut sites_by_y: Vec<(f32, usize, Vec3)> = Vec::with_capacity(off[n]);
+        let mut wr = off;
+        for c in &self.cities {
+            if c.owner < n {
+                let u = latlon_to_unit(c.lat, c.lon);
+                site_u[wr[c.owner]] = u;
+                wr[c.owner] += 1;
+                sites_by_y.push((u.y, c.owner, u));
+            }
+        }
+        sites_by_y.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut pressure = vec![0.0f32; n * n];
         let cos_trespass = (TRESPASS_SITE_KM / crate::continuum::EARTH_RADIUS_KM).cos();
+        let dy_trespass = 2.0 * (0.5 * TRESPASS_SITE_KM / crate::continuum::EARTH_RADIUS_KM).sin() + 1e-4;
         for a in self.armies.iter().filter(|a| !a.embarked && a.men_k > 0.2 && a.owner < n) {
             let o = a.owner;
             let au = latlon_to_unit(a.lat, a.lon);
-            let mut hit = [0.0f32; MAX_POLITIES];
-            let mut hit_mask = 0u64;
+            // Fast path: check own sites first, then allied sites.
             let mut at_home = false;
-            for &(owner, su) in &site_units {
+            for &su in &site_u[off[o]..off[o + 1]] {
                 if au.dot(su) > cos_trespass {
-                    if owner == o || self.dip_state(owner, o) == DipState::Alliance {
-                        at_home = true;
-                        break;
-                    } else {
-                        hit[owner] = 1.0;
-                        hit_mask |= 1u64 << owner;
+                    at_home = true;
+                    break;
+                }
+            }
+            if !at_home {
+                let mut fm = friend_mask[o] & !(1u64 << o);
+                'allies: while fm != 0 {
+                    let p = fm.trailing_zeros() as usize;
+                    fm &= fm - 1;
+                    for &su in &site_u[off[p]..off[p + 1]] {
+                        if au.dot(su) > cos_trespass {
+                            at_home = true;
+                            break 'allies;
+                        }
                     }
                 }
             }
@@ -12955,10 +13983,29 @@ impl Campaign {
             if at_home {
                 continue;
             }
+            let pm = peace_mask[o];
+            if pm == 0 {
+                continue;
+            }
+            let mut hit = [0.0f32; MAX_POLITIES];
+            let mut hit_mask = 0u64;
+            let lo_y = au.y - dy_trespass;
+            let hi_y = au.y + dy_trespass;
+            let start_idx = sites_by_y.partition_point(|x| x.0 < lo_y);
+            for &(sy, v, su) in &sites_by_y[start_idx..] {
+                if sy > hi_y {
+                    break;
+                }
+                let bit = 1u64 << v;
+                if (pm & bit) != 0 && (hit_mask & bit) == 0 && au.dot(su) > cos_trespass {
+                    hit[v] = 1.0;
+                    hit_mask |= bit;
+                }
+            }
             let field = snap.sample_land(a.lat, a.lon);
             let theirs = field[o];
             for (v, ours) in field.iter() {
-                if v < n && v != o && (hit_mask & (1u64 << v)) == 0 && ours >= SUPPLIED_LEVEL && ours > theirs {
+                if v < n && (pm & (1u64 << v)) != 0 && (hit_mask & (1u64 << v)) == 0 && ours >= SUPPLIED_LEVEL && ours > theirs {
                     hit[v] = TRESPASS_TERRITORY_MULT;
                     hit_mask |= 1u64 << v;
                 }
@@ -12968,13 +14015,11 @@ impl Campaign {
             }
             let transit = if a.waypoints.is_empty() { 1.0 } else { TRESPASS_TRANSIT_MULT };
             let power = army_power(a);
-            let mut m = hit_mask;
-            while m != 0 {
-                let v = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if self.dip_state(v, o) == DipState::Peace {
-                    pressure[v * n + o] += hit[v] * transit * power;
-                }
+            let mut hm = hit_mask;
+            while hm != 0 {
+                let v = hm.trailing_zeros() as usize;
+                hm &= hm - 1;
+                pressure[v * n + o] += hit[v] * transit * power;
             }
         }
         let player = self.live_player();
@@ -13062,9 +14107,9 @@ impl Campaign {
         }
         // Scale AI thinking slots with polity count (1/tick for <=8 realms, up to 8/tick for 64 realms)
         // so large global campaigns keep AIs responsive without stalling the frame budget.
+        self.refresh_urban_levy_cache();
         let ai_slots = n.div_ceil(8).clamp(1, 8);
         let mut acted = 0usize;
-        let mut outlook_ctx: Option<CityOutlookCtx> = None;
         for k in 0..n {
             let pid = (self.ai_turn_rr + k) % n;
             let p = &self.polities[pid];
@@ -13073,8 +14118,8 @@ impl Campaign {
             }
             self.polities[pid].ai_cooldown = 2.5 + 1.5 * self.rand();
             self.ai_turn_rr = (pid + 1) % n;
-            self.ai_act_with_ctx(world, snap, pid, &mut outlook_ctx);
-            self.ai_scouting(world, snap, pid);
+            let sight_cache = self.ai_act_with_ctx(world, snap, pid);
+            self.ai_scouting(world, snap, pid, sight_cache.as_ref());
             acted += 1;
             if acted >= ai_slots {
                 break;
@@ -13637,7 +14682,6 @@ impl Campaign {
         at_war: bool,
         my_cities: &[(u32, f32, f32)],
         allow_expand: bool,
-        outlook_ctx: &mut Option<CityOutlookCtx>,
     ) -> bool {
         use std::collections::HashSet;
 
@@ -13840,44 +14884,65 @@ impl Campaign {
                         };
                         let mut best_road: Option<(f32, f32, bool, SiteRef, SiteRef)> = None;
 
-                        // Precompute site coordinates & unit vectors once to avoid O(from * all_sites)
-                        // trig and String formatting inside `road_candidates_from`.
+                        // Precompute site coordinates, unit vectors, and overland wealth once to avoid
+                        // O(from * all_sites) linear city scans, trig, and String clones.
                         let max_km = tier.max_length_km();
                         let cos_max_km = (max_km / crate::continuum::EARTH_RADIUS_KM).cos();
                         let cos_55 = (55.0 / crate::continuum::EARTH_RADIUS_KM).cos();
                         let cos_90 = (90.0 / crate::continuum::EARTH_RADIUS_KM).cos();
-                        let all_sites: Vec<(SiteRef, usize, f32, f32, Vec3, bool)> = self
+                        let all_sites: Vec<(SiteRef, usize, f32, f32, Vec3, bool, f32)> = self
                             .cities
                             .iter()
                             .filter(|c| !c.is_under_construction() && !self.are_at_war(pid, c.owner))
-                            .map(|c| (SiteRef::City(c.id), c.owner, c.lat, c.lon, latlon_to_unit(c.lat, c.lon), c.is_port()))
+                            .map(|c| {
+                                (
+                                    SiteRef::City(c.id),
+                                    c.owner,
+                                    c.lat,
+                                    c.lon,
+                                    latlon_to_unit(c.lat, c.lon),
+                                    c.is_port(),
+                                    Self::city_overland_wealth_fast(c, None),
+                                )
+                            })
                             .collect();
-                        let site_pos_u: HashMap<SiteRef, (usize, f32, f32, Vec3, bool)> = all_sites
+                        let site_pos_u: HashMap<SiteRef, (usize, f32, f32, Vec3, bool, f32)> = all_sites
                             .iter()
-                            .map(|&(sr, o, la, lo, u, is_p)| (sr, (o, la, lo, u, is_p)))
+                            .map(|&(sr, o, la, lo, u, is_p, w)| (sr, (o, la, lo, u, is_p, w)))
                             .collect();
                         let mut existing_roads: HashMap<(SiteRef, SiteRef), (RoadTier, f32, bool)> =
                             HashMap::with_capacity(self.roads.len());
                         let mut tier_road_u: Vec<(SiteRef, SiteRef, Vec3, Vec3)> = Vec::new();
+                        let city_u_by_ref: HashMap<SiteRef, Vec3> = self
+                            .cities
+                            .iter()
+                            .filter(|c| !c.is_under_construction())
+                            .map(|c| (SiteRef::City(c.id), latlon_to_unit(c.lat, c.lon)))
+                            .collect();
                         for r in &self.roads {
                             let key = if r.from <= r.to { (r.from, r.to) } else { (r.to, r.from) };
                             existing_roads.insert(key, (r.tier, r.length_km, r.is_complete()));
                             if r.tier >= tier {
-                                if let (Some((_, rla1, rlo1, _)), Some((_, rla2, rlo2, _))) =
-                                    (self.site_info(r.from), self.site_info(r.to))
-                                {
-                                    tier_road_u.push((r.from, r.to, latlon_to_unit(rla1, rlo1), latlon_to_unit(rla2, rlo2)));
+                                if let (Some(&ru1), Some(&ru2)) = (city_u_by_ref.get(&r.from), city_u_by_ref.get(&r.to)) {
+                                    tier_road_u.push((r.from, r.to, ru1, ru2));
                                 }
                             }
                         }
 
+                        let mut near_tier_roads: Vec<(SiteRef, SiteRef, Vec3, Vec3)> = Vec::new();
                         for from in from_sites {
-                            let Some(&(o1, la1, lo1, u1, p1)) = site_pos_u.get(&from) else { continue };
+                            let Some(&(o1, la1, lo1, u1, p1, wa)) = site_pos_u.get(&from) else { continue };
                             let deg_from = degree.get(&from).copied().unwrap_or(0);
                             let (sx, sy) = world.latlon_to_px(la1, lo1);
                             let c1 = world.land_component(sx, sy, self.era);
+                            near_tier_roads.clear();
+                            for &tr in &tier_road_u {
+                                if u1.dot(tr.2) > cos_90 || u1.dot(tr.3) > cos_90 {
+                                    near_tier_roads.push(tr);
+                                }
+                            }
 
-                            for &(to, o2, la2, lo2, u2, p2) in &all_sites {
+                            for &(to, o2, la2, lo2, u2, p2, wb) in &all_sites {
                                 if to == from || (o1 != pid && o2 != pid) {
                                     continue;
                                 }
@@ -13889,6 +14954,7 @@ impl Campaign {
                                 if !seen_pairs.insert(pair) {
                                     continue;
                                 }
+                                let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
                                 let (cost, km, is_upgrade) = if let Some(&(ex_tier, ex_km, ex_done)) = existing_roads.get(&pair) {
                                     if !ex_done || ex_tier >= tier {
                                         continue;
@@ -13899,7 +14965,6 @@ impl Campaign {
                                     if deg_from >= 4 || degree.get(&to).copied().unwrap_or(0) >= 4 {
                                         continue;
                                     }
-                                    let d = dot.clamp(-1.0, 1.0).acos() * crate::continuum::EARTH_RADIUS_KM;
                                     if d < 55.0 || d > max_km {
                                         continue;
                                     }
@@ -13913,7 +14978,7 @@ impl Campaign {
                                 if world.land_component(gx, gy, self.era) != c1 {
                                     continue;
                                 }
-                                let dup_corridor = tier_road_u.iter().any(|&(rf, rt, ru1, ru2)| {
+                                let dup_corridor = near_tier_roads.iter().any(|&(rf, rt, ru1, ru2)| {
                                     if (rf == from && rt == to) || (rf == to && rt == from) {
                                         return false;
                                     }
@@ -13924,7 +14989,19 @@ impl Campaign {
                                     continue;
                                 }
                                 let est_km_for_trade = if is_upgrade { km } else { km * 1.12 };
-                                let est_trade = self.estimate_road_trade_delta(pid, from, to, tier, est_km_for_trade, is_upgrade);
+                                let est_trade = self.estimate_road_trade_delta_fast(
+                                    pid,
+                                    o1,
+                                    la1,
+                                    wa,
+                                    o2,
+                                    la2,
+                                    wb,
+                                    d,
+                                    tier,
+                                    est_km_for_trade,
+                                    is_upgrade,
+                                );
                                 let domestic = o2 == pid;
                                 let allied = !domestic && self.is_friendly(pid, o2);
                                 let connects_new_domestic =
@@ -14159,7 +15236,7 @@ impl Campaign {
             // G. Territorial expansion (new inland & coastal Cities) competing cleanly on ROI.
             if allow_expand && !under_threat && !expanded_this_turn {
                 if treasury >= CITY_COST * price && my_city_count < 28 {
-                    if let Some((la, lo, daily_val)) = self.ai_city_site(world, snap, pid, my_cities, outlook_ctx) {
+                    if let Some((la, lo, daily_val)) = self.ai_city_site(world, snap, pid, my_cities) {
                         if daily_val > 0.08 {
                             cands.push(Cand {
                                 roi: daily_val / (CITY_COST * price),
@@ -14204,7 +15281,7 @@ impl Campaign {
                             let ok = self.found_city(world, snap, pid, la, lo).is_ok();
                             if ok {
                                 expanded_this_turn = true;
-                                *outlook_ctx = None;
+                                self.outlook_cache.0.fingerprint = 0;
                             }
                             ok
                         }
@@ -14240,8 +15317,7 @@ impl Campaign {
 
     #[cfg(test)]
     fn ai_act(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize) {
-        let mut outlook_ctx = None;
-        self.ai_act_with_ctx(world, snap, pid, &mut outlook_ctx);
+        let _ = self.ai_act_with_ctx(world, snap, pid);
     }
 
     fn ai_act_with_ctx(
@@ -14249,8 +15325,7 @@ impl Campaign {
         world: &ContinuumWorld,
         snap: &FieldSnapshot,
         pid: usize,
-        outlook_ctx: &mut Option<CityOutlookCtx>,
-    ) {
+    ) -> Option<PolitySightCache> {
         const AI_ROUTE_BUDGET: usize = 6;
         let my_cities: Vec<(u32, f32, f32)> =
             self.cities.iter().filter(|c| c.owner == pid).map(|c| (c.id, c.lat, c.lon)).collect();
@@ -14261,8 +15336,9 @@ impl Campaign {
             .map(|c| (c.id, c.lat, c.lon, c.siege))
             .collect();
         if my_cities.is_empty() {
-            return;
+            return None;
         }
+        let cities_len_before = self.cities.len();
         // Refresh this realm's own fog-of-war intel (no AI omniscience).
         let sight_cache = self.build_sight_cache(pid);
         self.update_ai_intel_with_cache(snap, pid, &sight_cache);
@@ -14447,7 +15523,7 @@ impl Campaign {
         let min_garrison = if at_war { 2.min(my_cities.len().max(1)) } else { 1 };
         let econ_first = !under_threat && !existential && !war_emergency && my_armies >= min_garrison && !escort;
         if econ_first {
-            holding_for_econ = self.ai_invest_development(world, snap, pid, false, at_war, &my_cities, !at_war || treasury > CITY_COST + 95.0, outlook_ctx);
+            holding_for_econ = self.ai_invest_development(world, snap, pid, false, at_war, &my_cities, !at_war || treasury > CITY_COST + 95.0);
         }
 
         let treasury = self.polities[pid].treasury;
@@ -14482,11 +15558,11 @@ impl Campaign {
         let mut built = false;
         let fleet_first = escort && want_fleet && !existential && !war_emergency && (my_armies > 0 || !under_threat);
         if fleet_first && fleet_funds {
-            if let Some((la, lo)) = self.ai_launch_port(snap, pid) {
+            if let Some((la, lo)) = self.ai_launch_port(snap, pid, Some(&sight_cache)) {
                 built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
             }
         }
-        let want_army = want_army && !(fleet_first && !built && self.ai_launch_port(snap, pid).is_some());
+        let want_army = want_army && !(fleet_first && !built && self.ai_launch_port(snap, pid, Some(&sight_cache)).is_some());
         if !built && want_army {
             let max_raise = if (war_emergency || net >= 2.0 * AI_ARMY_MIN_NET) && treasury > 2.0 * ARMY_COST + 100.0 {
                 2
@@ -14509,7 +15585,7 @@ impl Campaign {
             }
         }
         if !built && want_fleet && fleet_funds && !fleet_first {
-            if let Some((la, lo)) = self.ai_launch_port(snap, pid) {
+            if let Some((la, lo)) = self.ai_launch_port(snap, pid, Some(&sight_cache)) {
                 built = self.try_build_fleet(world, snap, pid, la, lo).is_ok();
             }
         }
@@ -14517,7 +15593,7 @@ impl Campaign {
         if !econ_first {
             let allow_expand = (!built && (!fleet_first || fleet_funds))
                 || self.polities[pid].treasury > CITY_COST + 110.0;
-            let _ = self.ai_invest_development(world, snap, pid, under_threat, at_war, &my_cities, allow_expand, outlook_ctx);
+            let _ = self.ai_invest_development(world, snap, pid, under_threat, at_war, &my_cities, allow_expand);
         }
 
         // ---- 2. Coordinated Theater Army Orders (multi-order per turn!) ----
@@ -14525,7 +15601,7 @@ impl Campaign {
         let mut routes_used: usize = 0;
 
         // 2a-0. Abort unsafe pre-embarkation marches & evade enemy fleets with embarked convoys.
-        let known_hostile_fleets = self.ai_known_hostile_fleets(snap, pid);
+        let known_hostile_fleets = self.ai_known_hostile_fleets_with_cache(snap, pid, Some(&sight_cache));
         let pre_embark_checks: Vec<(u32, (f32, f32), (f32, f32), Vec<(f32, f32)>)> = self
             .armies
             .iter()
@@ -14769,7 +15845,7 @@ impl Campaign {
                 })
                 .min_by(|a, b| a.2.total_cmp(&b.2));
             if let Some((sl, so, _)) = safe_site {
-                if self.ai_order_army(world, snap, aid, sl, so).is_ok() {
+                if self.ai_order_army_cached(world, snap, aid, sl, so, &known_hostile_fleets).is_ok() {
                     self.set_unit_posture(PursuitTarget::Army(aid), UnitPosture::Hold);
                     assigned.push(aid);
                     routes_used += 1;
@@ -14854,9 +15930,9 @@ impl Campaign {
                         && covered_men + cmen > enemy_men * 1.25
                 });
                 let ok = if let Some(eid) = sally {
-                    self.ai_order_army_pursue(world, snap, cid, PursuitTarget::Army(eid)).is_ok()
+                    self.ai_order_army_pursue(world, snap, cid, PursuitTarget::Army(eid), Some(&known_hostile_fleets)).is_ok()
                 } else {
-                    self.ai_order_army(world, snap, cid, tl, to).is_ok()
+                    self.ai_order_army_cached(world, snap, cid, tl, to, &known_hostile_fleets).is_ok()
                 };
                 if ok {
                     covered_men += cmen;
@@ -14920,7 +15996,7 @@ impl Campaign {
                             if routes_used >= AI_ROUTE_BUDGET || engaged_men >= emen * 1.25 {
                                 break;
                             }
-                            if self.ai_order_army_pursue(world, snap, cid, PursuitTarget::Army(eid)).is_ok() {
+                            if self.ai_order_army_pursue(world, snap, cid, PursuitTarget::Army(eid), Some(&known_hostile_fleets)).is_ok() {
                                 engaged_men += cmen;
                                 assigned.push(cid);
                                 routes_used += 1;
@@ -14993,7 +16069,7 @@ impl Campaign {
                     // if it has live sight or recent (< 20d) scout intel of the site! Unscouted
                     // sites in the fog carry a cautious unknown-garrison assumption so AI never
                     // telepathically snipes undefended rear cities or coastal ports.
-                    let site_seen = self.polity_sees_point(snap, pid, sl, so);
+                    let site_seen = self.sight_cache_sees(&sight_cache, snap, sl, so);
                     let guard_men: f32 = if site_seen {
                         self.armies
                             .iter()
@@ -15064,7 +16140,7 @@ impl Campaign {
                     if routes_used >= AI_ROUTE_BUDGET {
                         break;
                     }
-                    if self.ai_order_army(world, snap, id, sl, so).is_ok() {
+                    if self.ai_order_army_cached(world, snap, id, sl, so, &known_hostile_fleets).is_ok() {
                         launched_offensive = true;
                         assigned.push(id);
                         routes_used += 1;
@@ -15086,7 +16162,7 @@ impl Campaign {
                                 if routes_used >= AI_ROUTE_BUDGET || committed >= eff_guard * 1.20 {
                                     break;
                                 }
-                                if self.ai_order_army(world, snap, hid, sl, so).is_ok() {
+                                if self.ai_order_army_cached(world, snap, hid, sl, so, &known_hostile_fleets).is_ok() {
                                     committed += hmen;
                                     assigned.push(hid);
                                     routes_used += 1;
@@ -15121,7 +16197,7 @@ impl Campaign {
                                 if routes_used >= AI_ROUTE_BUDGET {
                                     break;
                                 }
-                                if self.ai_order_army(world, snap, sid, st_l, st_o).is_ok() {
+                                if self.ai_order_army_cached(world, snap, sid, st_l, st_o, &known_hostile_fleets).is_ok() {
                                     assigned.push(sid);
                                     routes_used += 1;
                                 }
@@ -15143,7 +16219,9 @@ impl Campaign {
                             .min_by(|a, b| a.2.total_cmp(&b.2))
                             .map(|(cl, co, _)| (cl, co))
                         {
-                            if great_circle_km(al, ao, fl, fo) > 260.0 && self.ai_order_army(world, snap, id, fl, fo).is_ok() {
+                            if great_circle_km(al, ao, fl, fo) > 260.0
+                                && self.ai_order_army_cached(world, snap, id, fl, fo, &known_hostile_fleets).is_ok()
+                            {
                                 routes_used += 1;
                             }
                         }
@@ -15159,7 +16237,7 @@ impl Campaign {
                     .filter(|x| x.3 > MERGE_RADIUS_KM && x.3 < 650.0)
                     .min_by(|a, b| a.3.total_cmp(&b.3));
                 if let Some((pid_army, pl, po, _)) = partner {
-                    if self.ai_order_army(world, snap, id, pl, po).is_ok() {
+                    if self.ai_order_army_cached(world, snap, id, pl, po, &known_hostile_fleets).is_ok() {
                         if let Some(x) = self.armies.iter_mut().find(|x| x.id == id) {
                             x.merge_into = Some(pid_army);
                             x.merge_repath_cd = PURSUIT_REPATH_DAYS;
@@ -15169,7 +16247,7 @@ impl Campaign {
                 } else if let Some(cap) = self.cities.iter().find(|c| c.owner == pid && c.is_capital) {
                     if great_circle_km(al, ao, cap.lat, cap.lon) > 150.0 {
                         let (cl, co) = (cap.lat, cap.lon);
-                        if self.ai_order_army(world, snap, id, cl, co).is_ok() {
+                        if self.ai_order_army_cached(world, snap, id, cl, co, &known_hostile_fleets).is_ok() {
                             routes_used += 1;
                         }
                     }
@@ -15177,7 +16255,12 @@ impl Campaign {
             }
         }
         let fleet_budget = AI_ROUTE_BUDGET.saturating_sub(routes_used).max(2);
-        self.ai_fleet_order(world, snap, pid, hegemon, fleet_budget);
+        self.ai_fleet_order_with_cache(world, snap, pid, hegemon, fleet_budget, Some(&sight_cache));
+        if self.cities.len() == cities_len_before {
+            Some(sight_cache)
+        } else {
+            None
+        }
     }
 
     /// Merge one battered (< 10k) remnant or pair of undersized (<= 18k) corps
@@ -15293,7 +16376,7 @@ impl Campaign {
     /// A coastal City that can safely launch a squadron now: idle shipyard, lightly
     /// blockaded, >= 4k coastal sailors, and no superior enemy squadron
     /// waiting off the harbour mouth. Prefers ports whose lanes need escorts.
-    fn ai_launch_port(&self, snap: &FieldSnapshot, pid: usize) -> Option<(f32, f32)> {
+    fn ai_launch_port(&self, snap: &FieldSnapshot, pid: usize, sight_cache: Option<&PolitySightCache>) -> Option<(f32, f32)> {
         let mut best: Option<(f32, (f32, f32))> = None;
         for c in self.cities.iter().filter(|c| c.owner == pid && !c.is_under_construction()) {
             let Some(h) = &c.harbour else { continue };
@@ -15306,7 +16389,10 @@ impl Campaign {
                 .filter(|f| {
                     self.are_at_war(pid, f.owner)
                         && great_circle_km(f.lat, f.lon, h.water_lat, h.water_lon) < 220.0
-                        && self.polity_sees_point(snap, pid, f.lat, f.lon)
+                        && match sight_cache {
+                            Some(sc) => self.sight_cache_sees(sc, snap, f.lat, f.lon),
+                            None => self.polity_sees_point(snap, pid, f.lat, f.lon),
+                        }
                 })
                 .map(|f| f.strength)
                 .sum();
@@ -15334,7 +16420,20 @@ impl Campaign {
     /// Multi-fleet naval brain: refits battered squadrons, pursues VISIBLE amphibious convoys,
     /// teams up into 2-fleet wolfpacks against VISIBLE enemy squadrons, escorts
     /// threatened lanes, and blockades rival arteries (prioritizing any hegemon).
+    #[cfg(test)]
     fn ai_fleet_order(&mut self, world: &ContinuumWorld, snap: &FieldSnapshot, pid: usize, hegemon: Option<usize>, budget: usize) {
+        self.ai_fleet_order_with_cache(world, snap, pid, hegemon, budget, None);
+    }
+
+    fn ai_fleet_order_with_cache(
+        &mut self,
+        world: &ContinuumWorld,
+        snap: &FieldSnapshot,
+        pid: usize,
+        hegemon: Option<usize>,
+        budget: usize,
+        sight_cache: Option<&PolitySightCache>,
+    ) {
         let mut used = 0usize;
         let mut assigned: Vec<u32> = Vec::new();
         let my_ports: Vec<(f32, f32)> = self
@@ -15397,7 +16496,14 @@ impl Campaign {
         let convoys: Vec<(u32, f32, f32)> = self
             .armies
             .iter()
-            .filter(|a| self.are_at_war(pid, a.owner) && a.embarked && self.polity_sees_point(snap, pid, a.lat, a.lon))
+            .filter(|a| {
+                self.are_at_war(pid, a.owner)
+                    && a.embarked
+                    && match sight_cache {
+                        Some(sc) => self.sight_cache_sees(sc, snap, a.lat, a.lon),
+                        None => self.polity_sees_point(snap, pid, a.lat, a.lon),
+                    }
+            })
             .map(|a| (a.id, a.lat, a.lon))
             .collect();
         for (cid, cl, co) in convoys {
@@ -15452,7 +16558,10 @@ impl Campaign {
                 .filter(|f| {
                     self.are_at_war(pid, f.owner)
                         && great_circle_km(f.lat, f.lon, la, lo) < 320.0
-                        && self.polity_sees_point(snap, pid, f.lat, f.lon)
+                        && match sight_cache {
+                            Some(sc) => self.sight_cache_sees(sc, snap, f.lat, f.lon),
+                            None => self.polity_sees_point(snap, pid, f.lat, f.lon),
+                        }
                 })
                 .map(|f| (f.id, f.strength))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -15497,7 +16606,13 @@ impl Campaign {
             let enemies: Vec<(u32, f32, f32, f32)> = self
                 .fleets
                 .iter()
-                .filter(|f| self.are_at_war(pid, f.owner) && self.polity_sees_point(snap, pid, f.lat, f.lon))
+                .filter(|f| {
+                    self.are_at_war(pid, f.owner)
+                        && match sight_cache {
+                            Some(sc) => self.sight_cache_sees(sc, snap, f.lat, f.lon),
+                            None => self.polity_sees_point(snap, pid, f.lat, f.lon),
+                        }
+                })
                 .map(|f| (f.id, f.lat, f.lon, f.strength))
                 .collect();
             for (eid, el, eo, estr) in enemies {
@@ -15569,7 +16684,6 @@ impl Campaign {
         snap: &FieldSnapshot,
         pid: usize,
         mine: &[(u32, f32, f32)],
-        outlook_ctx: &mut Option<CityOutlookCtx>,
     ) -> Option<(f32, f32, f32)> {
         if mine.is_empty() {
             return None;
@@ -15594,13 +16708,12 @@ impl Campaign {
                 continue;
             }
             let ar = world.arability_at(la, lo);
-            if ar < 0.30 || self.can_found_city(world, snap, pid, la, lo).is_err() {
+            if ar < 0.30 || !self.can_found_city_fast(world, snap, pid, la, lo) {
                 continue;
             }
-            if outlook_ctx.is_none() {
-                *outlook_ctx = Some(self.build_city_outlook_ctx());
-            }
-            let outlook = self.found_city_outlook_with_ctx(snap, pid, la, lo, outlook_ctx.as_ref().unwrap());
+            self.refresh_city_outlook_cache();
+            let ctx = self.outlook_cache.0.ctx.as_ref().unwrap();
+            let outlook = self.found_city_outlook_with_ctx(snap, pid, la, lo, ctx, false);
             // Skip heavily overshadowed basins where a new settlement would stay a tiny village.
             if outlook.target_size < 1.05 || outlook.local_share < 0.38 {
                 continue;
@@ -15639,7 +16752,10 @@ impl Campaign {
             let (la, lo) = destination(cl, co, b, d);
             let Some((wl, wo)) = world.nearest_water_near(la, lo, self.era, 3) else { continue };
             let Some((sl, so)) = world.nearest_land_near(wl, wo, self.era, 1) else { continue };
-            if self.coastal_water_for(world, sl, so).is_none() || self.can_found_city(world, snap, pid, sl, so).is_err() {
+            if snap.sample_land(sl, so)[pid.min(MAX_POLITIES - 1)] < FOUND_CITY_MIN_INFLUENCE {
+                continue;
+            }
+            if !self.can_found_city_fast(world, snap, pid, sl, so) || self.coastal_water_for(world, sl, so).is_none() {
                 continue;
             }
             // Prefer coasts far from existing friendly ports (a new hinterland basin).
@@ -20003,4 +21119,5 @@ pub(crate) mod tests {
         assert!((a2.men_k - partial).abs() < 1e-4);
         assert!((a2.target_men_k - TARGET_ARMY_LEVY_K).abs() < 1e-4);
     }
+
 }

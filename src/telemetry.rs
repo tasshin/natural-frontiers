@@ -26,6 +26,8 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SAVE_VERSION: u32 = 1;
@@ -402,6 +404,15 @@ pub struct SessionRecorder {
     pub flushed_log_seq: u64,
     /// Last write error (surfaced once in the HUD, then cleared).
     pub last_error: Option<String>,
+    /// Lazily spawned background worker for periodic `state.json` writes (latest-wins slot).
+    live_slot: Option<Arc<(Mutex<(Option<SaveState>, bool)>, Condvar)>>,
+    live_worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SessionRecorder {
+    fn drop(&mut self) {
+        self.flush_live_writer();
+    }
 }
 
 impl SessionRecorder {
@@ -437,6 +448,8 @@ impl SessionRecorder {
             report_seq: 0,
             flushed_log_seq: 0,
             last_error: None,
+            live_slot: None,
+            live_worker: None,
         };
         rec.update_latest_link()?;
         Ok(rec)
@@ -482,16 +495,25 @@ impl SessionRecorder {
         write_atomic(&self.root.join("LATEST"), self.name.as_bytes())
     }
 
-    /// Append one `{"t_unix","day","kind","data"}` line to `events.jsonl`
-    /// (flushed immediately) and remember it for bug reports.
-    pub fn log_event(&mut self, sim_day: f32, kind: &str, data: serde_json::Value) {
+    fn format_event_line(&mut self, sim_day: f32, kind: &str, data: serde_json::Value) -> Option<String> {
         let line = EventLine {
             t_unix: (unix_now_f64() * 1000.0).round() / 1000.0,
             day: if sim_day.is_finite() { sim_day } else { -1.0 },
             kind,
             data: &data,
         };
-        let Ok(json) = serde_json::to_string(&line) else { return };
+        let json = serde_json::to_string(&line).ok()?;
+        if self.recent.len() == RECENT_EVENTS_CAP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(json.clone());
+        Some(json)
+    }
+
+    /// Append one `{"t_unix","day","kind","data"}` line to `events.jsonl`
+    /// (flushed immediately) and remember it for bug reports.
+    pub fn log_event(&mut self, sim_day: f32, kind: &str, data: serde_json::Value) {
+        let Some(json) = self.format_event_line(sim_day, kind, data) else { return };
         if let Some(f) = self.events.as_mut() {
             let res = f.write_all(json.as_bytes()).and_then(|_| f.write_all(b"\n")).and_then(|_| f.flush());
             if let Err(e) = res {
@@ -499,35 +521,47 @@ impl SessionRecorder {
                 self.events = None;
             }
         }
-        if self.recent.len() == RECENT_EVENTS_CAP {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(json);
     }
 
     /// Flush campaign log entries newer than [`Self::flushed_log_seq`] as
-    /// `campaign_event`s; reports evicted entries as a `log_gap`.
+    /// `campaign_event`s in a single batched write; reports evicted entries as a `log_gap`.
     pub fn flush_campaign_log(&mut self, campaign: &Campaign) {
         if campaign.log_seq() <= self.flushed_log_seq {
             return;
         }
         let mut expect = self.flushed_log_seq + 1;
         let fresh: Vec<_> = campaign.log_since(self.flushed_log_seq).cloned().collect();
+        let mut batch = String::with_capacity(fresh.len() * 160);
         for e in fresh {
             if e.seq > expect {
-                self.log_event(
+                if let Some(line) = self.format_event_line(
                     e.day,
                     "log_gap",
                     serde_json::json!({ "missing_from_seq": expect, "missing_to_seq": e.seq - 1 }),
-                );
+                ) {
+                    batch.push_str(&line);
+                    batch.push('\n');
+                }
             }
             let polity = e.polity.map(|p| campaign.polity_name(p).to_string());
-            self.log_event(
+            if let Some(line) = self.format_event_line(
                 e.day,
                 "campaign_event",
                 serde_json::json!({ "seq": e.seq, "polity_id": e.polity, "polity": polity, "text": e.text }),
-            );
+            ) {
+                batch.push_str(&line);
+                batch.push('\n');
+            }
             expect = e.seq + 1;
+        }
+        if !batch.is_empty() {
+            if let Some(f) = self.events.as_mut() {
+                let res = f.write_all(batch.as_bytes()).and_then(|_| f.flush());
+                if let Err(e) = res {
+                    self.last_error = Some(format!("events.jsonl write failed: {e}"));
+                    self.events = None;
+                }
+            }
         }
         self.flushed_log_seq = campaign.log_seq();
     }
@@ -536,9 +570,72 @@ impl SessionRecorder {
         self.recent.iter().cloned().collect()
     }
 
-    /// Atomically replace `state.json` in the session folder.
+    /// Atomically replace `state.json` in the session folder (synchronous).
     pub fn write_live_state(&self, state: &SaveState) -> Result<(), String> {
         write_json_atomic(&self.dir.join("state.json"), state)
+    }
+
+    /// Wait for any in-flight background `state.json` write to finish and stop the worker.
+    pub fn flush_live_writer(&mut self) {
+        if let Some(slot) = self.live_slot.take() {
+            let (lock, cvar) = &*slot;
+            if let Ok(mut g) = lock.lock() {
+                g.1 = true;
+                cvar.notify_one();
+            }
+        }
+        if let Some(h) = self.live_worker.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Non-blocking periodic `state.json` refresh on a dedicated background thread.
+    /// Overwrites any unconsumed queued snapshot so the latest state always wins.
+    pub fn write_live_state_async(&mut self, state: SaveState) {
+        if self.live_slot.is_none() {
+            let slot = Arc::new((Mutex::new((None::<SaveState>, false)), Condvar::new()));
+            let worker_slot = Arc::clone(&slot);
+            let path = self.dir.join("state.json");
+            let handle = thread::Builder::new()
+                .name("nf-live-state".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*worker_slot;
+                    loop {
+                        let next = {
+                            let Ok(mut g) = lock.lock() else { break };
+                            while g.0.is_none() && !g.1 {
+                                g = match cvar.wait(g) {
+                                    Ok(guard) => guard,
+                                    Err(_) => return,
+                                };
+                            }
+                            if let Some(s) = g.0.take() {
+                                s
+                            } else {
+                                break;
+                            }
+                        };
+                        if let Err(e) = write_json_atomic(&path, &next) {
+                            eprintln!("live state: {e}");
+                        }
+                    }
+                })
+                .ok();
+            if let Some(h) = handle {
+                self.live_slot = Some(slot);
+                self.live_worker = Some(h);
+            } else {
+                let _ = self.write_live_state(&state);
+                return;
+            }
+        }
+        if let Some(slot) = &self.live_slot {
+            let (lock, cvar) = &**slot;
+            if let Ok(mut g) = lock.lock() {
+                g.0 = Some(state);
+                cvar.notify_one();
+            }
+        }
     }
 
     /// Create `reports/day_{day:04}_{seq:02}/` and return its path.
@@ -967,5 +1064,21 @@ mod tests {
         let mut back: SaveState = serde_json::from_value(val).unwrap();
         back.campaign.restore_after_load(world());
         assert_eq!(back.campaign.relation_goodwill(0, 1), 0.0);
+    }
+
+    #[test]
+    fn async_live_state_writer_flushes_latest_snapshot() {
+        let tmp = TempDir::new("async_live");
+        let root = tmp.0.join("runs");
+        let mut rec = SessionRecorder::start_in(&root, "Europe & Med").unwrap();
+        let mut s1 = live_state();
+        s1.campaign.sim_days = 10.0;
+        let mut s2 = live_state();
+        s2.campaign.sim_days = 25.0;
+        rec.write_live_state_async(s1);
+        rec.write_live_state_async(s2);
+        rec.flush_live_writer();
+        let (loaded, _) = load_game(&rec.dir().join("state.json")).unwrap();
+        assert_eq!(loaded.campaign.sim_days, 25.0);
     }
 }

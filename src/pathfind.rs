@@ -95,6 +95,27 @@ pub fn find_sea_path(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: 
     })
 }
 
+/// Like [`find_sea_path`], but aborts A* early once no sea route can possibly fit
+/// within `max_km` (using an exact era-aware admissible cost upper bound).
+pub fn find_sea_path_bounded(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    max_km: f32,
+) -> Option<(Vec<(f32, f32)>, f32)> {
+    if !max_km.is_finite() || max_km <= 0.0 {
+        return None;
+    }
+    if great_circle_km(start.0, start.1, goal.0, goal.1) > max_km {
+        return None;
+    }
+    sea_route_bounded(world, era, start, goal, Some(max_km)).and_then(|r| {
+        let km = polyline_km(&r.points);
+        (km <= max_km).then_some((r.points, km))
+    })
+}
+
 /// True when the direct great-circle arc between `a` and `b` stays entirely on
 /// navigable water (used for lag-free close-range naval intercept steering).
 pub fn sea_arc_clear(world: &ContinuumWorld, era: Era, a: (f32, f32), b: (f32, f32)) -> bool {
@@ -363,7 +384,16 @@ pub fn find_army_route_pair(
                 if lb_before_sea >= cap {
                     continue;
                 }
-                let Some(sea) = sea_route(world, era, *water_start, *water_end) else {
+                let max_sea_km = if cap.is_finite() {
+                    let rem_days = cap - embark_days - land_pen - shore_km * min_land_mult / army_speed;
+                    if rem_days <= 0.0 {
+                        continue;
+                    }
+                    Some(rem_days * convoy_speed)
+                } else {
+                    None
+                };
+                let Some(sea) = sea_route_bounded(world, era, *water_start, *water_end, max_sea_km) else {
                     continue;
                 };
                 let sea_km = sea.km;
@@ -716,12 +746,29 @@ impl<'a> CostModel<'a> {
         }
     }
 
-    /// Cheapest possible per-km multiplier (heuristic scale).
+    /// Cheapest possible per-km multiplier (exact lower bound).
     fn min_mult(&self) -> f32 {
         match self.mode {
             Mode::Land => {
                 if self.roads.is_some() {
                     0.65 / self.road_profile.max_mult()
+                } else {
+                    0.65
+                }
+            }
+            Mode::Sea => 1.0,
+        }
+    }
+
+    /// Heuristic multiplier for A*'s `f = g + h`. For railways (`max_mult` up to 7.5x),
+    /// clamping the divisor at `2.0` prevents off-rail searches from degenerating into
+    /// radial Dijkstra while staying 4x-11x below wilderness terrain so routes still
+    /// pull strongly onto nearby rail corridors.
+    fn heuristic_mult(&self) -> f32 {
+        match self.mode {
+            Mode::Land => {
+                if self.roads.is_some() {
+                    0.65 / self.road_profile.max_mult().min(2.0)
                 } else {
                     0.65
                 }
@@ -765,8 +812,9 @@ impl<'a> CostModel<'a> {
 const NEIGH: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
 
 /// Raw A*; returns the pixel chain from start to goal (inclusive) and the
-/// cumulative cost at each pixel.
-fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget: usize) -> Option<RawPath> {
+/// cumulative cost at each pixel. If `max_f` is `Some(cap)`, aborts as soon as
+/// the minimum `f` in the open set exceeds `cap`.
+fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget: usize, max_f: Option<f32>) -> Option<RawPath> {
     let world = model.world;
     let (w, h) = (world.width, world.height);
     let base_mult = model.base_mult;
@@ -781,7 +829,11 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
         let sc = &mut *sc;
         let gen = sc.gen;
         let m = sc.metric.as_ref().unwrap();
-        let hmul = model.min_mult();
+        let hmul = if max_f.is_some() {
+            model.min_mult()
+        } else {
+            model.heuristic_mult()
+        };
         let goal_u = m.unit(goal.0, goal.1);
         let si = (start.1 * w + start.0) as u32;
         let gi = (goal.1 * w + goal.0) as u32;
@@ -805,7 +857,11 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
         let h_i32 = h as i32;
         let w_m1 = w - 1;
 
-        while let Some(HeapItem { node, .. }) = heap.pop() {
+        let f_cap = max_f.unwrap_or(f32::INFINITY);
+        while let Some(HeapItem { f, node }) = heap.pop() {
+            if f > f_cap {
+                break;
+            }
             let ni = node as usize;
             if closed[ni] == gen {
                 continue;
@@ -877,11 +933,13 @@ fn astar(model: &CostModel, start: (usize, usize), goal: (usize, usize), budget:
                 }
                 let g1 = g0 + step_c;
                 if stamp[nn] != gen || g1 < g_arr[nn] {
-                    stamp[nn] = gen;
-                    g_arr[nn] = g1;
-                    parent[nn] = node;
                     let f = g1 + m.chord_km(m.unit(nx, ny), goal_u) * hmul;
-                    heap.push(HeapItem { f, node: nn as u32 });
+                    if f <= f_cap {
+                        stamp[nn] = gen;
+                        g_arr[nn] = g1;
+                        parent[nn] = node;
+                        heap.push(HeapItem { f, node: nn as u32 });
+                    }
                 }
             }
         }
@@ -1173,6 +1231,7 @@ fn route(
     goal: (f32, f32),
     roads: Option<&[u8]>,
     road_profile: RoadSpeedProfile,
+    max_f: Option<f32>,
 ) -> Option<RasterRoute> {
     let model = CostModel::new(world, era, mode, roads, road_profile);
     let snap = |p: (f32, f32), r: i32| -> Option<(f32, f32)> {
@@ -1203,7 +1262,7 @@ fn route(
         Mode::Land => LAND_POP_BUDGET,
         Mode::Sea => SEA_POP_BUDGET,
     };
-    let (chain, cum) = astar(&model, (sx, sy), (gx, gy), budget)?;
+    let (chain, cum) = astar(&model, (sx, sy), (gx, gy), budget, max_f)?;
     let total_cost = *cum.last().unwrap_or(&0.0);
 
     let smoothed = SCRATCH.with(|cell| {
@@ -1237,11 +1296,32 @@ fn land_route(
     roads: Option<&[u8]>,
     road_profile: RoadSpeedProfile,
 ) -> Option<RasterRoute> {
-    route(world, era, Mode::Land, start, goal, roads, road_profile)
+    route(world, era, Mode::Land, start, goal, roads, road_profile, None)
+}
+
+fn sea_max_cost_for_km(era: Era, max_km: f32) -> f32 {
+    // Upper bound on cost_km / true_km for the era's sea_mult_table plus staircase margin.
+    let mult = match era {
+        Era::Ancient => 2.68,
+        Era::Napoleonic | Era::Rail => 1.06,
+        Era::Modern => 1.86,
+    };
+    max_km * mult + 40.0
+}
+
+fn sea_route_bounded(
+    world: &ContinuumWorld,
+    era: Era,
+    start: (f32, f32),
+    goal: (f32, f32),
+    max_km: Option<f32>,
+) -> Option<RasterRoute> {
+    let max_f = max_km.map(|km| sea_max_cost_for_km(era, km));
+    route(world, era, Mode::Sea, start, goal, None, RoadSpeedProfile::foot_base(), max_f)
 }
 
 fn sea_route(world: &ContinuumWorld, era: Era, start: (f32, f32), goal: (f32, f32)) -> Option<RasterRoute> {
-    route(world, era, Mode::Sea, start, goal, None, RoadSpeedProfile::foot_base())
+    sea_route_bounded(world, era, start, goal, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,5 +1510,20 @@ mod tests {
             r_rail_on_rail.est_days,
             r_foot_on_rail.est_days
         );
+    }
+
+    #[test]
+    fn bounded_sea_path_respects_max_km() {
+        let w = world();
+        // London -> Mumbai in Napoleonic era must round the Cape (~19,000+ km), even though
+        // the straight great-circle chord is ~7,200 km.
+        let london = ll(51.2, 1.6);
+        let mumbai = ll(18.9, 72.6);
+        assert!(find_sea_path_bounded(w, Era::Napoleonic, london, mumbai, 10_000.0).is_none());
+        let (pts_unbounded, km_unbounded) = find_sea_path(w, Era::Napoleonic, london, mumbai).unwrap();
+        let (pts_bounded, km_bounded) =
+            find_sea_path_bounded(w, Era::Napoleonic, london, mumbai, km_unbounded + 200.0).unwrap();
+        assert!((km_bounded - km_unbounded).abs() < 1.0, "{km_bounded} vs {km_unbounded}");
+        assert_eq!(pts_bounded.len(), pts_unbounded.len());
     }
 }

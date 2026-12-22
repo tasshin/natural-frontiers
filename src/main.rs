@@ -76,8 +76,13 @@ struct OrderSite {
 
 const PICK_PX: f32 = 18.0;
 const SITE_SNAP_PX: f32 = 24.0;
-/// Write `runs/<session>/state.json` at least this often (simulated days).
+/// Write `runs/<session>/state.json` at least this often (simulated days),
+/// throttled by [`LIVE_STATE_MIN_REAL_SECS`] so high-speed observer runs never thrash disk I/O.
 const LIVE_STATE_PERIOD_DAYS: f64 = 5.0;
+const LIVE_STATE_MIN_REAL_SECS: f32 = 2.0;
+/// Wall-clock CPU budget per frame for `Campaign::tick` loops so input & globe orbiting
+/// stay responsive even during rare multi-AI pathfinding or era-transition spikes.
+const SIM_TICK_FRAME_BUDGET: Duration = Duration::from_millis(9);
 /// Settle sweeps after restoring the fluid from a saved `.field` sidecar.
 const LOAD_SETTLE_SUBSTEPS: u32 = 20;
 /// Give up waiting for a bug-report screenshot after this long (real seconds).
@@ -686,6 +691,8 @@ struct App {
     telemetry_enabled: bool,
     /// Sim day of the last `state.json` write.
     last_state_day: f64,
+    /// Wall time of the last `state.json` write (throttles high-speed observer I/O).
+    last_state_write: Instant,
     prev_paused: bool,
     prev_speed: f32,
     pending_report: Option<PendingReport>,
@@ -986,6 +993,7 @@ impl App {
             recorder: None,
             telemetry_enabled: std::env::var("NF_NO_TELEMETRY").map_or(true, |v| v.is_empty() || v == "0"),
             last_state_day: 0.0,
+            last_state_write: Instant::now(),
             prev_paused: true,
             prev_speed: 1.0,
             pending_report: None,
@@ -1212,6 +1220,7 @@ impl App {
             }
         }
         self.last_state_day = self.campaign.sim_days;
+        self.last_state_write = Instant::now();
     }
 
     fn log_event(&mut self, kind: &str, data: serde_json::Value) {
@@ -1273,17 +1282,35 @@ impl App {
         }
     }
 
-    /// Atomically refresh `runs/<session>/state.json`.
-    fn write_live_state(&mut self) {
+    /// Queue an asynchronous atomic refresh of `runs/<session>/state.json`.
+    fn write_live_state_async(&mut self) {
         self.last_state_day = self.campaign.sim_days;
+        self.last_state_write = Instant::now();
         if self.recorder.is_none() {
             return;
         }
         self.flush_campaign_log();
         let state = self.save_state();
-        if let Some(Err(e)) = self.recorder.as_ref().map(|r| r.write_live_state(&state)) {
-            eprintln!("live state: {e}");
-            self.set_toast(format!("state.json write failed: {e}"), false);
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.write_live_state_async(state);
+        }
+    }
+
+    /// Synchronously flush any background writer and atomically write `runs/<session>/state.json` (on exit).
+    fn write_live_state(&mut self) {
+        self.last_state_day = self.campaign.sim_days;
+        self.last_state_write = Instant::now();
+        if self.recorder.is_none() {
+            return;
+        }
+        self.flush_campaign_log();
+        let state = self.save_state();
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.flush_live_writer();
+            if let Err(e) = rec.write_live_state(&state) {
+                eprintln!("live state: {e}");
+                self.set_toast(format!("state.json write failed: {e}"), false);
+            }
         }
     }
 
@@ -1596,11 +1623,13 @@ impl App {
             let paused = self.paused;
             self.log_event("pause", json!({ "paused": paused }));
             if paused {
-                self.write_live_state();
+                self.write_live_state_async();
             }
         }
-        if self.campaign.sim_days - self.last_state_day >= LIVE_STATE_PERIOD_DAYS {
-            self.write_live_state();
+        if self.campaign.sim_days - self.last_state_day >= LIVE_STATE_PERIOD_DAYS
+            && self.last_state_write.elapsed().as_secs_f32() >= LIVE_STATE_MIN_REAL_SECS
+        {
+            self.write_live_state_async();
         }
     }
 
@@ -2302,13 +2331,19 @@ impl App {
                 }
             }
             let frame_sim_days = real_dt * DAYS_PER_SECOND * self.speed;
-            let ticks = self.sim_clock.consume(frame_sim_days);
+            let ticks = self.sim_clock.prepare(frame_sim_days);
             let step_days = self.sim_clock.step_days();
             let mut executed = 0u32;
+            let sim_start = Instant::now();
             for _ in 0..ticks {
                 self.campaign.tick(step_days, &self.world, &self.snapshot);
+                self.sim_clock.commit_tick();
                 executed += 1;
                 if self.campaign.game_over.is_some() {
+                    self.sim_clock.reset_remainder();
+                    break;
+                }
+                if executed < ticks && sim_start.elapsed() >= SIM_TICK_FRAME_BUDGET {
                     self.sim_clock.reset_remainder();
                     break;
                 }
@@ -4787,7 +4822,7 @@ impl App {
                             self.frame_time * 1000.0,
                             self.gpu_ms
                         )));
-                        let (ls, ss) = self.gpu.lock().map_or((0, 0), |g| g.sim.source_counts());
+                        let (ls, ss) = self.gpu.lock().map(|g| g.sim.source_counts()).unwrap_or((0, 0));
                         ui.label(mono(format!(
                             "PDE substeps/frame {}  sources L{ls} S{ss}  bloom {}",
                             self.last_substeps, self.bloom_left
@@ -8950,9 +8985,11 @@ impl eframe::App for App {
         }
         self.log_event("exit", json!({ "day": self.campaign.sim_days }));
         self.write_live_state();
-        if let (Some(gl), Ok(g)) = (gl, self.gpu.lock()) {
-            g.sim.destroy(gl);
-            g.globe.destroy(gl);
+        if let Some(gl) = gl {
+            if let Ok(g) = self.gpu.lock() {
+                g.sim.destroy(gl);
+                g.globe.destroy(gl);
+            }
         }
     }
 }

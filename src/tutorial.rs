@@ -30,10 +30,10 @@ impl TutorialAct {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::LivingMap => "The Living Map",
-            Self::Growth => "Growth & Infrastructure",
-            Self::SeaAndIntel => "Sea Power & Intelligence",
-            Self::StatecraftAndWar => "Statecraft, War & Victory",
+            Self::LivingMap => "The Map & Time",
+            Self::Growth => "Growing Your Realm",
+            Self::SeaAndIntel => "Ships & Scouting",
+            Self::StatecraftAndWar => "Armies, Diplomacy & War",
         }
     }
 }
@@ -97,96 +97,96 @@ impl TutorialStep {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::SurveyMap => "Survey Your Frontier",
-            Self::UnpauseTime => "Start the Clock",
+            Self::SurveyMap => "Look Around the Map",
+            Self::UnpauseTime => "Start & Pause Time",
             Self::InspectCapital => "Inspect Your Capital",
-            Self::UpgradeCity => "Construct a Building",
+            Self::UpgradeCity => "Build a City Upgrade",
             Self::FoundCity => "Found a New City",
-            Self::BuildRoad => "Build a Highway",
-            Self::StartResearch => "Chart Your Research",
-            Self::SailFleet => "Project Sea Control",
-            Self::BuildFleet => "Lay Down a Squadron",
-            Self::RaiseScout => "Pierce the Fog of War",
-            Self::MarchArmy => "March & Manage Supply",
-            Self::ForgeAlliance => "Forge an Alliance",
+            Self::BuildRoad => "Build a Road",
+            Self::StartResearch => "Start Researching Tech",
+            Self::SailFleet => "Move Your Fleet",
+            Self::BuildFleet => "Build a Second Fleet",
+            Self::RaiseScout => "Scout Through the Fog",
+            Self::MarchArmy => "March Your Army",
+            Self::ForgeAlliance => "Make an Ally",
             Self::WarAndCapture => "Declare War & Take Palermo",
-            Self::PeaceAndVictory => "Peace Terms & Supremacy",
+            Self::PeaceAndVictory => "Make Peace & Win",
         }
     }
 
     pub fn body(self) -> &'static str {
         match self {
             Self::SurveyMap => {
-                "Your crimson borders flow like a fluid across plains and stall against the Alps."
+                "The red shading shows territory Rome controls—there are no fixed borders here. Your control spreads easily across flat plains and down rivers, while mountains like the Alps to the north naturally block it."
             }
             Self::UnpauseTime => {
-                "Campaigns start paused so you can plan calmly before letting time flow."
+                "The game runs in real time, but you can pause anytime with Space to read the map, check cities, or plan orders without being rushed. Hit Play when you want things to happen, and pause again whenever you need a moment to think."
             }
             Self::InspectCapital => {
-                "Cities pump influence into the countryside and anchor your gold and levies."
+                "Cities are what claim and hold the land around them. The farmland inside your territory earns gold each day and provides levies—local recruits from the surrounding region used to raise armies and crew ships."
             }
             Self::UpgradeCity => {
-                "Buildings fill a city's slots—a Granary boosts food and levies; a University speeds research."
+                "Every city has limited upgrade slots (your capital gets an extra one). A Granary increases gold income and local recruits, a University speeds up research, and a Fortress makes a city much harder to capture."
             }
             Self::FoundCity => {
-                "Settle bright-green fertile land where you hold at least 16% influence. Coastal cities become ports."
+                "Founding a new city pushes your territory outward and brings new farmland into your economy. You can settle land where you hold at least 16% control—the glowing outline marks valid sites, bright green is the richest farmland, and coastal cities automatically become ports."
             }
             Self::BuildRoad => {
-                "Highways double march speed and pull your influence along the road between two cities."
+                "Roads link two cities so armies travel twice as fast between them and your territory control holds stronger along the route. Completed roads also earn overland trade income."
             }
             Self::StartResearch => {
-                "Research unlocks stronger fleets, railways, wider vision, and faster orders."
+                "Technology unlocks major advantages across six branches—including railways, stronger ships, wider sight range, and faster orders. Your capital and Universities generate research points daily, and you can add optional gold funding inside the Research window to go faster."
             }
             Self::SailFleet => {
-                "Fleets project blue sea control and protect the shipping lanes linking your ports."
+                "Coastal ports automatically connect into sea trade routes that earn extra gold—unless enemy ships block them. Moving your fleet extends blue sea control over nearby waters to keep trade open and protect armies crossing the sea."
             }
             Self::BuildFleet => {
-                "New squadrons crew coastal sailors and tie up a port's shipyard while building."
+                "Building a new fleet drafts 4,000 sailors from the nearby coast and keeps that port's shipyard busy until the ships launch. Enemy fleets blockading a port will stall construction, so keep home waters guarded."
             }
             Self::RaiseScout => {
-                "Enemy units hide in the fog of war. Fast Scouts reveal distant land and sea."
+                "Enemy armies and fleets stay hidden outside your sight range—you only see fading ghosts where they were last spotted. Fast Scouts ride across land, cross water on their own, and see farther from high ground to reveal threats early."
             }
             Self::MarchArmy => {
-                "Armies carry influence with them. White rim = Supplied (≥25% friendly fluid); red = Cut off."
+                "Armies extend your territory control wherever they march, letting you push borders forward or hold a frontier. Watch the ring around an army: white means well supplied (reinforcing on ≥25% friendly control), amber means low supply, and red means cut off and starving."
             }
             Self::ForgeAlliance => {
-                "Allies share vision, supply, and trade. Greece across the Adriatic is friendly toward Rome."
+                "Allies share live vision, supply lines, and sea trade routes, and can defend each other in war. Greece across the Adriatic is friendly toward Rome, making them a natural partner before you fight Carthage."
             }
             Self::WarAndCapture => {
-                "Declare war on Carthage, then send an army to Palermo—it embarks automatically from a port."
+                "You must declare war before attacking a rival's cities or forces. Once at war, right-click Palermo with your army—it will march to a friendly port and sail across automatically—then hold the city until your local control overwhelms Carthage's."
             }
             Self::PeaceAndVictory => {
-                "Negotiate cities or gold via Diplomacy → Terms, or hold 45% of world power for 240 days after Day 365 to win."
+                "Wars end by total conquest or by negotiating a treaty in Diplomacy → Terms, where your War Score (from captured cities and battles) decides what a rival will give up. You win by defeating all rivals or holding 45% of world power for 240 days after Day 365."
             }
         }
     }
 
     pub fn objective(&self, campaign: &Campaign, player: usize) -> &'static str {
         match self {
-            Self::SurveyMap => "Left-drag to pan the globe, or scroll to zoom.",
-            Self::UnpauseTime => "Press Space (or click Play above) and let 2 days pass.",
-            Self::InspectCapital => "Left-click Rome on the map.",
-            Self::UpgradeCity => "Click Granary or University in Rome's panel (or Cities [B]).",
-            Self::FoundCity => "Click City [2], then click fertile green land in the Po Valley.",
+            Self::SurveyMap => "Drag the map with the left mouse button to pan, or scroll to zoom.",
+            Self::UnpauseTime => "Press Space (or click Play above) and let 2 days pass. Press Space again anytime to pause.",
+            Self::InspectCapital => "Left-click Rome on the map to open its city panel.",
+            Self::UpgradeCity => "Click Granary or University in Rome's panel (or open Cities [B]).",
+            Self::FoundCity => "Click City [2], then click bright-green land inside the white outline (try the Po Valley).",
             Self::BuildRoad => "Click Road [6], click Rome, then click Naples or Ravenna.",
-            Self::StartResearch => "Click Choose research (or press [T]) and pick any technology.",
-            Self::SailFleet => "Left-click Classis Tyrrhena, then right-click water near Sicily.",
-            Self::BuildFleet => "Click Fleet [4], then click a highlighted port (Naples or Ostia).",
-            Self::RaiseScout => "Click Scout [5], then click Naples or Rome.",
-            Self::MarchArmy => "Select Legio I Italica and right-click southern Italy.",
-            Self::ForgeAlliance => "Open Diplomacy [D] and click Alliance next to Greece.",
+            Self::StartResearch => "Click Choose research in the top bar (or press [T]) and pick any technology.",
+            Self::SailFleet => "Left-click Classis Tyrrhena near Naples, then right-click the water near Sicily.",
+            Self::BuildFleet => "Click Fleet [4], then click a highlighted coastal port (Naples or Ostia).",
+            Self::RaiseScout => "Click Scout [5], then click Naples or Rome to recruit scouts.",
+            Self::MarchArmy => "Left-click Legio I Italica, then right-click southern Italy to march it into position.",
+            Self::ForgeAlliance => "Click Diplomacy [D], then click Alliance next to Greece.",
             Self::WarAndCapture => {
                 if !campaign.enemies_of(player).is_empty() {
-                    "Select your army and right-click Palermo in Sicily to capture it."
+                    "Select your army and right-click Palermo in Sicily to invade and capture it."
                 } else {
-                    "Open Diplomacy [D] and click Declare war next to Carthage (twice)."
+                    "Open Diplomacy [D] and click Declare war next to Carthage (click twice to confirm)."
                 }
             }
             Self::PeaceAndVictory => {
                 if !campaign.enemies_of(player).is_empty() {
-                    "Open Diplomacy [D] → Terms, or click Keep playing whenever you're ready."
+                    "Open Diplomacy [D] → Terms to inspect peace options, or click Keep playing whenever you're ready."
                 } else {
-                    "You've learned the basics! Keep playing freely or return to the Start Screen."
+                    "Tutorial complete! Click Keep playing to continue freely, or return to the Start Screen."
                 }
             }
         }
@@ -194,20 +194,20 @@ impl TutorialStep {
 
     pub fn tip(self) -> Option<&'static str> {
         match self {
-            Self::SurveyMap => Some("Press F1 anytime for the full shortcut sheet."),
-            Self::UnpauseTime => Some("Use + / − to change speed, or Space to pause again."),
-            Self::InspectCapital => Some("Hover Treasury and Levies in the top bar for details."),
-            Self::UpgradeCity => Some("Just start one building for now—we'll save gold for later steps."),
-            Self::FoundCity => Some("The bright outline shows land with ≥16% friendly influence."),
-            Self::BuildRoad => Some("Press Esc to leave a build tool and return to Command."),
-            Self::StartResearch => Some("Patronage in the Research window trades gold for faster tech."),
-            Self::SailFleet => Some("Use Sea and Lanes at bottom right to view sea control."),
-            Self::BuildFleet => Some("Fleets repair within 300 km of any friendly port."),
-            Self::RaiseScout => Some("Right-click scouts toward Sicily to spot Carthage's forces."),
-            Self::MarchArmy => Some("You can also raise extra armies anytime with Army [3]."),
-            Self::ForgeAlliance => Some("Press [G] to view the Relations web."),
-            Self::WarAndCapture => Some("Escort embarked armies with your fleet for safety."),
-            Self::PeaceAndVictory => Some("Captured cities start restless until garrisoned or settled."),
+            Self::SurveyMap => Some("Press F1 anytime to see every keyboard and mouse shortcut."),
+            Self::UnpauseTime => Some("Use 1×–8× (or + / −) to speed up quiet stretches, and Space to pause the instant something happens."),
+            Self::InspectCapital => Some("Hover over Gold and Levies in the top bar to see your daily income, upkeep, and available recruits."),
+            Self::UpgradeCity => Some("Start just one upgrade for now so you save gold for the next lessons."),
+            Self::FoundCity => Some("If a site is too far from your cities, wait for borders to grow or march an army there to extend control."),
+            Self::BuildRoad => Some("Press Esc anytime to leave a build tool and return to normal clicking."),
+            Self::StartResearch => Some("New technologies also unlock higher-tier city buildings like Bastions and Grand Markets."),
+            Self::SailFleet => Some("On a Mac, right-click works with two-finger click or Control+click. Toggle Sea and Lanes (bottom right) to inspect ocean control."),
+            Self::BuildFleet => Some("Damaged fleets repair automatically whenever they are within 300 km of one of your ports."),
+            Self::RaiseScout => Some("Select your scouts and right-click toward Sicily or North Africa to spot Carthage's forces."),
+            Self::MarchArmy => Some("You can also recruit extra armies from any city with Army [3], or hold Shift + right-click to march strictly overland."),
+            Self::ForgeAlliance => Some("Click Relations [G] anytime to view a map of alliances, rivalries, and border tensions."),
+            Self::WarAndCapture => Some("Keep your fleet near the crossing to protect your embarked army from enemy ships."),
+            Self::PeaceAndVictory => Some("Captured cities start unstable and earn little at first—keep an army nearby so they settle faster and don't revolt."),
         }
     }
 }
@@ -612,8 +612,8 @@ impl TutorialState {
                     });
                 }
                 out.push(TutorialGlobeBeacon {
-                    lat_rad: 38.85f32.to_radians(),
-                    lon_rad: 14.35f32.to_radians(),
+                    lat_rad: 39.10f32.to_radians(),
+                    lon_rad: 12.10f32.to_radians(),
                     label: "Sail Here".into(),
                     focus_dist: 1.65,
                 });
@@ -977,6 +977,15 @@ mod tests {
         assert!(
             c.polities[0].treasury >= c.fleet_price(0),
             "player must always be able to afford a fleet on BuildFleet step"
+        );
+
+        // Verify Classis Tyrrhena can sail straight to the Tyrrhenian Sea beacon waypoint
+        let fleet_id = c.fleets.iter().find(|f| f.owner == 0).expect("Rome starting fleet").id;
+        c.order_fleet(&w, fleet_id, 39.10f32.to_radians(), 12.10f32.to_radians())
+            .expect("Classis Tyrrhena should find a sea route to the Tyrrhenian Sea waypoint");
+        assert!(
+            !c.fleet(fleet_id).unwrap().waypoints.is_empty(),
+            "ordering fleet should populate sea waypoints"
         );
     }
 }

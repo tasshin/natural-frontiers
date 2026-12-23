@@ -7180,9 +7180,12 @@ impl App {
                 let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 let (modifiers, press_origin, latest_pos) = ui.input(|i| (i.modifiers, i.pointer.press_origin(), i.pointer.latest_pos()));
                 let pointer_pos = response.interact_pointer_pos().or(latest_pos);
+                // On macOS, Ctrl+Click (without Cmd) is standard right-click.
+                let mac_ctrl_secondary = cfg!(target_os = "macos") && modifiers.ctrl && !modifiers.mac_cmd;
                 // Shift (or Cmd/Ctrl) + Primary drag draws a marquee selection box instead of orbiting.
                 if response.drag_started_by(egui::PointerButton::Primary)
                     && self.tool == Tool::Command
+                    && !mac_ctrl_secondary
                     && (modifiers.shift || modifiers.command || modifiers.ctrl)
                 {
                     if let Some(p) = pointer_pos {
@@ -7247,7 +7250,11 @@ impl App {
                             self.mp.ping_label.clear();
                         }
                     } else if let Some(pos) = response.interact_pointer_pos() {
-                        self.primary_click(pos, rect, modifiers.shift);
+                        if mac_ctrl_secondary {
+                            self.secondary_click(Some(pos), rect, modifiers.shift);
+                        } else {
+                            self.primary_click(pos, rect, modifiers.shift);
+                        }
                     }
                 }
                 if response.clicked_by(egui::PointerButton::Secondary) {

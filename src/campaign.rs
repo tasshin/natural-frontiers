@@ -1832,6 +1832,10 @@ pub struct Campaign {
     /// Observer / Watch Bots mode: every realm is commanded by the AI.
     #[serde(default)]
     pub observer: bool,
+    /// While true during the interactive tutorial, war declarations and AI
+    /// diplomatic aggressions/coalitions are locked so the player learns calmly.
+    #[serde(default)]
+    pub tutorial_peace_lock: bool,
     pub game_over: Option<String>,
     /// Structured conclusion state (`Victory`, `Defeat`, `Resigned`).
     #[serde(default)]
@@ -3018,6 +3022,7 @@ impl Campaign {
             awaiting_capital: false,
             placement: PlacementState::default(),
             observer: false,
+            tutorial_peace_lock: false,
             game_over: None,
             outcome: None,
             start_era: Some(era),
@@ -3113,6 +3118,7 @@ impl Campaign {
         }
         c.ensure_relations(DipState::Peace);
         if theater == TUTORIAL_THEATER {
+            c.tutorial_peace_lock = true;
             // Give the player a comfortable treasury for building, founding, roads, fleets, and scouts,
             // and make Greece cordial so proposing an alliance succeeds smoothly.
             if let Some(p) = c.polities.get_mut(chosen) {
@@ -3122,12 +3128,12 @@ impl Campaign {
                 p.tech.active = None;
             }
             if c.polities.len() >= 3 {
-                c.adjust_goodwill(chosen, 2, 30.0);
+                c.adjust_goodwill(chosen, 2, 35.0);
                 c.refresh_opinions();
             }
             c.push_log(
                 Some(chosen),
-                "Interactive Tutorial: follow the advisor card at the top left to learn Natural Frontiers step by step.".into(),
+                "Interactive Tutorial: follow the guide at the top left one step at a time.".into(),
             );
         } else {
             let player = &c.polities[chosen].name;
@@ -6069,9 +6075,25 @@ impl Campaign {
         masks
     }
 
+    /// Top up `pid`'s treasury to at least `min_gold` during the tutorial so a
+    /// spending step can never soft-lock. Returns the amount granted (if any).
+    pub fn ensure_tutorial_treasury(&mut self, pid: usize, min_gold: f32) -> f32 {
+        let Some(p) = self.polities.get_mut(pid) else { return 0.0 };
+        if p.treasury + 0.5 >= min_gold {
+            return 0.0;
+        }
+        let delta = (min_gold - p.treasury).ceil();
+        p.treasury += delta;
+        p.stats.peak_treasury = p.stats.peak_treasury.max(p.treasury);
+        delta
+    }
+
     fn hegemon_from_ctx(&self, alive_realms: usize, total_cities: usize, shares: &[f32]) -> Option<usize> {
         if let Some(claim) = self.supremacy {
             return Some(claim.polity);
+        }
+        if self.tutorial_peace_lock || self.is_tutorial() {
+            return None;
         }
         if self.sim_days < 120.0 || alive_realms < 3 || total_cities < 6 {
             return None;
@@ -6325,6 +6347,9 @@ impl Campaign {
     }
 
     pub fn can_declare_war(&self, a: usize, b: usize) -> Result<(), String> {
+        if self.tutorial_peace_lock {
+            return Err("War is locked until the War step of the tutorial".into());
+        }
         if a == b || a >= self.polities.len() || b >= self.polities.len() {
             return Err("Invalid realm".into());
         }
@@ -14199,6 +14224,9 @@ impl Campaign {
         if let Some(claim) = self.supremacy {
             return Some(claim.polity);
         }
+        if self.tutorial_peace_lock || self.is_tutorial() {
+            return None;
+        }
         if self.sim_days < 120.0 {
             return None;
         }
@@ -14234,6 +14262,9 @@ impl Campaign {
     /// 2. Organic war declarations driven by border friction, ambition, or hegemon pushback.
     /// 3. War-exhaustion peace treaties (sending dispatches to the player for player-facing offers).
     fn ai_diplomacy(&mut self) {
+        if self.tutorial_peace_lock {
+            return;
+        }
         let n = self.polities.len();
         if n < 2 || self.relations.len() != n {
             return;

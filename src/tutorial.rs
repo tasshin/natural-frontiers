@@ -5,8 +5,9 @@
 //! concept and one concrete action at a time inside the calm Central
 //! Mediterranean `Tutorial` theater.
 
-use crate::campaign::Campaign;
+use crate::campaign::{Campaign, SCOUT_COST};
 use crate::continuum::great_circle_km;
+use crate::tech::CityBuilding;
 
 /// Broad chapter grouping for the tutorial's progress header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,77 +117,76 @@ impl TutorialStep {
     pub fn body(self) -> &'static str {
         match self {
             Self::SurveyMap => {
-                "Influence flows like a fluid across plains and rivers, stalling against mountain chains like the Alps. Drag the globe to pan and scroll to zoom."
+                "Your crimson borders flow like a fluid across plains and stall against the Alps."
             }
             Self::UnpauseTime => {
-                "Campaigns start paused so you can plan calmly. Unpause time to watch your crimson borders breathe, harvest income flow in, and sea lanes pulse."
+                "Campaigns start paused so you can plan calmly before letting time flow."
             }
             Self::InspectCapital => {
-                "Cities pump influence into the countryside and anchor your harvest and manpower basin. Click Rome to inspect its stats and building slots."
+                "Cities pump influence into the countryside and anchor your gold and levies."
             }
             Self::UpgradeCity => {
-                "Cities hold limited building slots (capitals get one extra). A Granary boosts harvest and levies; a University accelerates research."
+                "Buildings fill a city's slots—a Granary boosts food and levies; a University speeds research."
             }
             Self::FoundCity => {
-                "You can settle fertile land where you hold at least 16% influence. Selecting City [2] reveals the arability map—bright green marks prime soil, and coastal sites double as ports."
+                "Settle bright-green fertile land where you hold at least 16% influence. Coastal cities become ports."
             }
             Self::BuildRoad => {
-                "Highways double march speed and pull influence along the corridor. Select Road [6], click one of your cities, then click a second city to link them."
+                "Highways double march speed and pull your influence along the road between two cities."
             }
             Self::StartResearch => {
-                "Research unlocks stronger fleets, railways, wider sightlines, and faster orders across six branches. Universities and patronage speed up breakthroughs."
+                "Research unlocks stronger fleets, railways, wider vision, and faster orders."
             }
             Self::SailFleet => {
-                "Ports automatically weave shipping lanes that earn maritime trade—unless rival sea control chokes them. Fleets project blue sea control and guard sea lanes."
+                "Fleets project blue sea control and protect the shipping lanes linking your ports."
             }
             Self::BuildFleet => {
-                "Building a squadron crews 4k coastal sailors and occupies a port's shipyard while under construction. Fleets also escort amphibious convoys and blockade enemy ports."
+                "New squadrons crew coastal sailors and tie up a port's shipyard while building."
             }
             Self::RaiseScout => {
-                "Enemy forces hide outside live vision, leaving fading last-seen ghosts. Fast Scouts ride overland or launch dispatch boats from any coast, seeing farther from high ground."
+                "Enemy units hide in the fog of war. Fast Scouts reveal distant land and sea."
             }
             Self::MarchArmy => {
-                "Armies project mobile influence as they march. Watch their rim: white means Supplied (reinforcing on ≥25% friendly fluid), amber is Strained, and red means Cut off."
+                "Armies carry influence with them. White rim = Supplied (≥25% friendly fluid); red = Cut off."
             }
             Self::ForgeAlliance => {
-                "Allies share live vision, supply lines, and maritime trade lanes. Greece across the Adriatic is cordial toward Rome and ready to sign a pact."
+                "Allies share vision, supply, and trade. Greece across the Adriatic is friendly toward Rome."
             }
             Self::WarAndCapture => {
-                "Declare war in Diplomacy [D] (two clicks confirm), then right-click Palermo in Sicily with an army—it embarks automatically from a friendly port. Overwhelm local influence to capture it."
+                "Declare war on Carthage, then send an army to Palermo—it embarks automatically from a port."
             }
             Self::PeaceAndVictory => {
-                "Captured cities start restless until garrisoned or settled. Open Diplomacy [D] → Terms beside Carthage to negotiate using War Score—or conquer on! After Day 365, holding 45% of world power for 240 days wins by Supremacy."
+                "Negotiate cities or gold via Diplomacy → Terms, or hold 45% of world power for 240 days after Day 365 to win."
             }
         }
     }
 
     pub fn objective(&self, campaign: &Campaign, player: usize) -> &'static str {
         match self {
-            Self::SurveyMap => "Left-drag to turn the globe or scroll to zoom.",
-            Self::UnpauseTime => "Press Space (or click Play above) and let a couple of days pass.",
-            Self::InspectCapital => "Left-click Rome (or any of your cities) on the globe.",
-            Self::UpgradeCity => "Start any building in a city (from the inspector or Cities [B]).",
-            Self::FoundCity => "Select City [2] and click fertile green land (try the Po Valley).",
-            Self::BuildRoad => "Select Road [6], click Rome, then click Naples or Ravenna.",
-            Self::StartResearch => "Open Research [T] and pick any technology to study.",
-            Self::SailFleet => "Select Classis Tyrrhena and right-click water toward Sicily.",
-            Self::BuildFleet => "Select Fleet [4] and click a highlighted coastal port (Naples or Ostia).",
-            Self::RaiseScout => "Select Scout [5] and click Naples or Rome to raise scouts.",
-            Self::MarchArmy => "Select Legio I Italica (or raise a corps with [3]) and right-click southern Italy.",
-            Self::ForgeAlliance => "Open Diplomacy [D] and propose an Alliance with Greece.",
+            Self::SurveyMap => "Left-drag to pan the globe, or scroll to zoom.",
+            Self::UnpauseTime => "Press Space (or click Play above) and let 2 days pass.",
+            Self::InspectCapital => "Left-click Rome on the map.",
+            Self::UpgradeCity => "Click Granary or University in Rome's panel (or Cities [B]).",
+            Self::FoundCity => "Click City [2], then click fertile green land in the Po Valley.",
+            Self::BuildRoad => "Click Road [6], click Rome, then click Naples or Ravenna.",
+            Self::StartResearch => "Click Choose research (or press [T]) and pick any technology.",
+            Self::SailFleet => "Left-click Classis Tyrrhena, then right-click water near Sicily.",
+            Self::BuildFleet => "Click Fleet [4], then click a highlighted port (Naples or Ostia).",
+            Self::RaiseScout => "Click Scout [5], then click Naples or Rome.",
+            Self::MarchArmy => "Select Legio I Italica and right-click southern Italy.",
+            Self::ForgeAlliance => "Open Diplomacy [D] and click Alliance next to Greece.",
             Self::WarAndCapture => {
-                let at_war = !campaign.enemies_of(player).is_empty();
-                if at_war {
-                    "Right-click Palermo in Sicily with your army and capture it."
+                if !campaign.enemies_of(player).is_empty() {
+                    "Select your army and right-click Palermo in Sicily to capture it."
                 } else {
-                    "Open Diplomacy [D] and declare War on Carthage (click twice)."
+                    "Open Diplomacy [D] and click Declare war next to Carthage (twice)."
                 }
             }
             Self::PeaceAndVictory => {
                 if !campaign.enemies_of(player).is_empty() {
-                    "Open Diplomacy [D] → Terms to inspect War Score, or finish the tutorial."
+                    "Open Diplomacy [D] → Terms, or click Keep playing whenever you're ready."
                 } else {
-                    "You are ready to command! Keep playing freely or return to the Start Screen."
+                    "You've learned the basics! Keep playing freely or return to the Start Screen."
                 }
             }
         }
@@ -194,20 +194,63 @@ impl TutorialStep {
 
     pub fn tip(self) -> Option<&'static str> {
         match self {
-            Self::SurveyMap => Some("Tip: Short clicks never spin the globe; press F1 anytime for every shortcut."),
-            Self::UnpauseTime => Some("Tip: Use + and - (or click 1x / 2x / 4x) to change game speed."),
-            Self::InspectCapital => Some("Tip: Hover Treasury and Levies in the top bar for live economic breakdowns."),
-            Self::UpgradeCity => Some("Tip: Press [B] for the Cities ledger to manage upgrades across your whole realm."),
-            Self::FoundCity => Some("Tip: Watch the bright outline—that marks land with ≥16% friendly influence."),
-            Self::BuildRoad => Some("Tip: Press Esc anytime to return from a build tool to Command mode."),
-            Self::StartResearch => Some("Tip: Research patronage in the Research window converts gold into faster tech."),
-            Self::SailFleet => Some("Tip: Toggle the Sea and Lanes buttons in the bottom-right strip to inspect sea control."),
-            Self::BuildFleet => Some("Tip: Fleets only refit within 300 km of a friendly port."),
-            Self::RaiseScout => Some("Tip: Right-click your scouts toward Sicily or Tunisia to uncover Carthage's forces."),
-            Self::MarchArmy => Some("Tip: Hold Shift while right-clicking to force an overland march instead of embarking."),
-            Self::ForgeAlliance => Some("Tip: Press [G] to open the Relations web and view friendships and rivalries at a glance."),
-            Self::WarAndCapture => Some("Tip: Escort embarked convoys with your fleet so enemy ships cannot intercept them."),
-            Self::PeaceAndVictory => Some("Tip: Press [L] for the Ledger to track Great Powers, Trade, and your Chronicle."),
+            Self::SurveyMap => Some("Press F1 anytime for the full shortcut sheet."),
+            Self::UnpauseTime => Some("Use + / − to change speed, or Space to pause again."),
+            Self::InspectCapital => Some("Hover Treasury and Levies in the top bar for details."),
+            Self::UpgradeCity => Some("Just start one building for now—we'll save gold for later steps."),
+            Self::FoundCity => Some("The bright outline shows land with ≥16% friendly influence."),
+            Self::BuildRoad => Some("Press Esc to leave a build tool and return to Command."),
+            Self::StartResearch => Some("Patronage in the Research window trades gold for faster tech."),
+            Self::SailFleet => Some("Use Sea and Lanes at bottom right to view sea control."),
+            Self::BuildFleet => Some("Fleets repair within 300 km of any friendly port."),
+            Self::RaiseScout => Some("Right-click scouts toward Sicily to spot Carthage's forces."),
+            Self::MarchArmy => Some("You can also raise extra armies anytime with Army [3]."),
+            Self::ForgeAlliance => Some("Press [G] to view the Relations web."),
+            Self::WarAndCapture => Some("Escort embarked armies with your fleet for safety."),
+            Self::PeaceAndVictory => Some("Captured cities start restless until garrisoned or settled."),
+        }
+    }
+}
+
+/// Progressive-disclosure guardrails for the active tutorial step.
+/// When no tutorial is active, [`TutorialGates::all_open`] unlocks every control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TutorialGates {
+    /// Pause/resume and speed controls.
+    pub allow_clock: bool,
+    /// Constructing city upgrades inside the inspector or Cities ledger.
+    pub allow_buildings: bool,
+    /// Prevent spamming extra buildings on Step 4 after the player already started one.
+    pub limit_one_building: bool,
+    /// Cities ledger button (`[B]`).
+    pub allow_cities_screen: bool,
+    /// Bottom-center command dock visibility.
+    pub show_dock: bool,
+    /// Per-tile unlock flags `[Command, City, Army, Fleet, Scout, Road]`.
+    pub dock_tools: [bool; 6],
+    /// Research pill & Research window (`[T]`).
+    pub allow_research: bool,
+    /// Bottom-right map layers strip & Forces list (`[O]`).
+    pub show_layers_and_forces: bool,
+    /// Diplomacy (`[D]`), Relations (`[G]`), and Ledger (`[L]`).
+    pub allow_diplomacy: bool,
+    /// Declaring war (syncs to `Campaign::tutorial_peace_lock`).
+    pub allow_war: bool,
+}
+
+impl TutorialGates {
+    pub const fn all_open() -> Self {
+        Self {
+            allow_clock: true,
+            allow_buildings: true,
+            limit_one_building: false,
+            allow_cities_screen: true,
+            show_dock: true,
+            dock_tools: [true; 6],
+            allow_research: true,
+            show_layers_and_forces: true,
+            allow_diplomacy: true,
+            allow_war: true,
         }
     }
 }
@@ -404,6 +447,68 @@ impl TutorialState {
     /// Dismiss the tutorial panel without graduating.
     pub fn dismiss(&mut self) {
         self.active = false;
+    }
+
+    /// Active progressive-disclosure guardrails for the current step.
+    pub fn gates(&self) -> TutorialGates {
+        if !self.active {
+            return TutorialGates::all_open();
+        }
+        let idx = self.step_idx;
+        let at_least = |s: TutorialStep| idx >= s.index();
+        TutorialGates {
+            allow_clock: at_least(TutorialStep::UnpauseTime),
+            allow_buildings: at_least(TutorialStep::UpgradeCity),
+            limit_one_building: self.current_step() == TutorialStep::UpgradeCity
+                && self.is_step_completed(TutorialStep::UpgradeCity),
+            allow_cities_screen: at_least(TutorialStep::UpgradeCity),
+            show_dock: at_least(TutorialStep::FoundCity),
+            dock_tools: [
+                at_least(TutorialStep::FoundCity),
+                at_least(TutorialStep::FoundCity),
+                at_least(TutorialStep::MarchArmy),
+                at_least(TutorialStep::BuildFleet),
+                at_least(TutorialStep::RaiseScout),
+                at_least(TutorialStep::BuildRoad),
+            ],
+            allow_research: at_least(TutorialStep::StartResearch),
+            show_layers_and_forces: at_least(TutorialStep::SailFleet),
+            allow_diplomacy: at_least(TutorialStep::ForgeAlliance),
+            allow_war: at_least(TutorialStep::WarAndCapture),
+        }
+    }
+
+    /// Minimum treasury needed to comfortably complete the current spending step
+    /// without ever getting stuck waiting for gold.
+    pub fn required_gold_for_step(&self, campaign: &Campaign) -> Option<f32> {
+        if !self.active || self.is_step_completed(self.current_step()) {
+            return None;
+        }
+        let me = campaign.player_id();
+        match self.current_step() {
+            TutorialStep::UpgradeCity => {
+                let g = campaign.upgrade_price(me, CityBuilding::Granary);
+                let u = campaign.upgrade_price(me, CityBuilding::University);
+                Some(g.max(u) + 25.0)
+            }
+            TutorialStep::FoundCity => Some(campaign.city_price(me) + 25.0),
+            TutorialStep::BuildRoad => Some(75.0),
+            TutorialStep::BuildFleet => Some(campaign.fleet_price(me) + 25.0),
+            TutorialStep::RaiseScout => Some(SCOUT_COST + 25.0),
+            TutorialStep::MarchArmy => Some(75.0),
+            TutorialStep::WarAndCapture => Some(100.0),
+            _ => None,
+        }
+    }
+
+    /// Ensure the player has enough gold for the current uncompleted spending step.
+    /// Returns the gold granted (`> 0.0`) when a Royal Treasury Grant was issued.
+    pub fn ensure_step_gold(&self, campaign: &mut Campaign) -> f32 {
+        let Some(min_gold) = self.required_gold_for_step(campaign) else {
+            return 0.0;
+        };
+        let me = campaign.player_id();
+        campaign.ensure_tutorial_treasury(me, min_gold)
     }
 
     /// Which HUD control should pulse for the current step.
@@ -816,6 +921,8 @@ mod tests {
 
         // WarAndCapture step switches from DiplomacyButton to Palermo beacon once at war
         tut.jump_to(TutorialStep::WarAndCapture.index());
+        assert!(tut.gates().allow_war, "war unlocks at WarAndCapture");
+        c.tutorial_peace_lock = false;
         assert_eq!(tut.ui_target(&c), TutorialUiTarget::DiplomacyButton);
         c.declare_war(0, 1).expect("declare war on Carthage");
         assert_eq!(tut.ui_target(&c), TutorialUiTarget::None);
@@ -829,5 +936,47 @@ mod tests {
         tut.finish();
         assert!(!tut.active);
         assert!(tut.graduated);
+    }
+
+    #[test]
+    fn tutorial_guardrails_block_early_war_unlock_progressively_and_grant_gold() {
+        let w = load_world();
+        let mut c = Campaign::new_for_player(&w, Era::Napoleonic, TUTORIAL_THEATER, 0);
+        let (lat, lon, dist) = (41.9f32.to_radians(), 12.5f32.to_radians(), 1.85);
+        let mut tut = TutorialState::start(&c, lat, lon, dist);
+
+        // Peace lock blocks wars before Step 13 (even after Day 150)
+        assert!(c.tutorial_peace_lock);
+        assert!(c.can_declare_war(0, 1).is_err());
+        assert!(c.can_declare_war(1, 0).is_err());
+        c.sim_days = 150.0;
+        assert!(c.can_declare_war(1, 0).is_err());
+
+        // Step 1: only globe pan/zoom (dock, clock, buildings, diplomacy all locked)
+        let g1 = tut.gates();
+        assert!(!g1.allow_clock);
+        assert!(!g1.allow_buildings);
+        assert!(!g1.show_dock);
+        assert!(!g1.allow_research);
+        assert!(!g1.allow_diplomacy);
+        assert!(!g1.allow_war);
+
+        // Step 5 (FoundCity): dock appears with Command & City unlocked, Fleet still locked
+        tut.jump_to(TutorialStep::FoundCity.index());
+        let g5 = tut.gates();
+        assert!(g5.show_dock);
+        assert!(g5.dock_tools[1]);
+        assert!(!g5.dock_tools[3]);
+        assert!(!g5.allow_diplomacy);
+
+        // If player ran out of gold before BuildFleet, Royal Grant tops them up automatically
+        tut.jump_to(TutorialStep::BuildFleet.index());
+        c.polities[0].treasury = 5.0;
+        let granted = tut.ensure_step_gold(&mut c);
+        assert!(granted > 50.0, "expected automatic treasury grant, got {granted}");
+        assert!(
+            c.polities[0].treasury >= c.fleet_price(0),
+            "player must always be able to afford a fleet on BuildFleet step"
+        );
     }
 }

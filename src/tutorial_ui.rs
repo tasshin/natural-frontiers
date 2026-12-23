@@ -52,11 +52,36 @@ impl App {
         self.set_toast("Interactive Tutorial started — follow the guide at top left.", true);
     }
 
-    /// Evaluate the active tutorial objective once per frame.
+    /// Evaluate the active tutorial objective once per frame and enforce guardrails.
     pub(super) fn step_tutorial(&mut self, real_dt: f32) {
         if !self.tutorial.active || self.screen != Screen::Playing || self.is_observer() {
+            if self.campaign.tutorial_peace_lock && !self.tutorial.active {
+                self.campaign.tutorial_peace_lock = false;
+            }
             return;
         }
+        let gates = self.tutorial.gates();
+        self.campaign.tutorial_peace_lock = !gates.allow_war;
+        if !gates.allow_clock {
+            self.paused = true;
+        }
+        let cur_tool_idx = match self.tool {
+            Tool::Command => 0,
+            Tool::FoundCity => 1,
+            Tool::RaiseArmy => 2,
+            Tool::BuildFleet => 3,
+            Tool::RaiseScout => 4,
+            Tool::BuildRoad => 5,
+        };
+        if cur_tool_idx > 0 && (!gates.show_dock || !gates.dock_tools[cur_tool_idx]) {
+            self.tool = Tool::Command;
+            self.hud.road_from = None;
+        }
+        let granted = self.tutorial.ensure_step_gold(&mut self.campaign);
+        if granted > 0.0 {
+            self.set_toast(format!("Royal Treasury Grant: +{granted:.0} gold for this step."), true);
+        }
+
         let me = self.player();
         let selected_own_city = matches!(
             self.selection,
@@ -74,7 +99,7 @@ impl App {
         match self.tutorial.evaluate(&self.campaign, &sig) {
             TutorialTick::Idle => {}
             TutorialTick::StepCompleted(step) => {
-                self.set_toast(format!("Step complete: {} — click Next when ready.", step.title()), true);
+                self.set_toast(format!("Step complete: {} — click Next step when ready.", step.title()), true);
             }
         }
     }
@@ -300,13 +325,24 @@ impl App {
         }
         if do_dismiss {
             self.tutorial.dismiss();
-            self.set_toast("Tutorial closed — replay anytime from the Menu.", true);
+            self.campaign.tutorial_peace_lock = false;
+            self.set_toast("Tutorial closed — all controls unlocked. Replay anytime from the Menu.", true);
         }
         if do_back {
             self.tutorial.prev_step();
+            self.tool = Tool::Command;
+            self.hud.road_from = None;
+            self.campaign.tutorial_peace_lock = !self.tutorial.gates().allow_war;
         }
         if do_next {
             self.tutorial.next_step();
+            self.tool = Tool::Command;
+            self.hud.road_from = None;
+            self.campaign.tutorial_peace_lock = self.tutorial.active && !self.tutorial.gates().allow_war;
+            let granted = self.tutorial.ensure_step_gold(&mut self.campaign);
+            if granted > 0.0 {
+                self.set_toast(format!("Royal Treasury Grant: +{granted:.0} gold for this step."), true);
+            }
         }
         if do_show {
             if let Some((la, lo, dist)) = self.tutorial.focus_target(&self.campaign) {
@@ -315,10 +351,12 @@ impl App {
         }
         if do_finish {
             self.tutorial.finish();
+            self.campaign.tutorial_peace_lock = false;
             self.set_toast("Tutorial complete! Command Rome freely or start any scenario.", true);
         }
         if do_start_screen {
             self.tutorial.finish();
+            self.campaign.tutorial_peace_lock = false;
             self.open_start_screen();
         }
     }

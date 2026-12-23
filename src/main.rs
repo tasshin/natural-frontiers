@@ -11,6 +11,7 @@ mod summary_ui;
 mod table_ui;
 mod tech_ui;
 mod theme;
+mod tutorial_ui;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use eframe::glow;
@@ -23,7 +24,7 @@ use natural_frontiers::campaign::{
     ProposalKind, PursuitTarget, ScenarioInfo, SupplyStatus, SupremacyClaim, TradeTrunk, UnitPosture, ARMY_GOLD_PER_K,
     ARMY_MUSTER_START_GOLD, CAPTURE_DAYS, CAPTURE_KM, CITY_BUILD_DAYS, FLEET_CREW_K, INTEL_FADE_DAYS,
     LEVY_RADIUS_KM, MAX_CORPS_MEN_K, MERGE_RADIUS_KM, MIN_ARMY_LEVY_K, SAILOR_RADIUS_KM, SCOUT_COST, SCOUT_MEN_K, SCOUT_UPKEEP,
-    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, WARMUP_DT, WARMUP_SUBSTEPS,
+    SCOUT_VISION_KM, TARGET_ARMY_LEVY_K, THEATERS, TRUNK_MIN_WEALTH, TUTORIAL_THEATER, WARMUP_DT, WARMUP_SUBSTEPS,
 };
 use natural_frontiers::command::{AckPayload, CommandAction, CommandAck, FixedStepClock, PlayerCommand};
 use natural_frontiers::continuum::{
@@ -48,6 +49,7 @@ use natural_frontiers::settings::{
 };
 use natural_frontiers::tech::{CityBuilding, ResearchFunding, RoadTier, SiteRef, TechBranch, TechId};
 use natural_frontiers::telemetry::{self, SaveState, SavedCamera, SessionRecorder};
+use natural_frontiers::tutorial::TutorialState;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -397,6 +399,7 @@ enum MenuSection {
 struct MenuActs {
     open_scenarios: bool,
     restart_same: bool,
+    do_start_tutorial: bool,
     load_path: Option<PathBuf>,
     start_theater: Option<&'static str>,
     next_era: Option<Era>,
@@ -578,6 +581,7 @@ struct HudState {
     rel_show_truces: bool,
     rel_show_tensions: bool,
     rel_show_cordial: bool,
+    tutorial_anchors: tutorial_ui::TutorialUiAnchors,
 }
 
 impl Default for HudState {
@@ -624,6 +628,7 @@ impl Default for HudState {
             rel_show_truces: true,
             rel_show_tensions: true,
             rel_show_cordial: false,
+            tutorial_anchors: tutorial_ui::TutorialUiAnchors::default(),
         }
     }
 }
@@ -710,6 +715,8 @@ struct App {
     music: Option<MusicPlayer>,
     /// Persistent user settings (`saves/settings.json`).
     settings: Settings,
+    /// Active interactive tutorial session (when playing the guided scenario).
+    tutorial: TutorialState,
     /// Last applied typography / UI scale so theme updates fire only when changed.
     applied_ui_font_scale: f32,
     applied_ui_scale: f32,
@@ -1005,6 +1012,7 @@ impl App {
             auto_report: std::env::var("NF_AUTO_REPORT").ok().and_then(|v| v.parse().ok()).map(|t| (t, false)),
             music,
             settings,
+            tutorial: TutorialState::default(),
             applied_ui_font_scale,
             applied_ui_scale,
         })
@@ -1043,7 +1051,9 @@ impl App {
             if env_observer {
                 app.start_menu.observer = true;
             }
+            let env_tutorial = std::env::var("NF_TUTORIAL").is_ok_and(|v| !v.is_empty() && v != "0");
             let direct_play = load.is_some()
+                || env_tutorial
                 || (!force_start_screen
                     && (app.autoshot.is_some()
                         || app.auto_report.is_some()
@@ -1052,7 +1062,12 @@ impl App {
                         || env_observer
                         || std::env::var("NF_DEMO_SUMMARY").is_ok()));
 
-            if direct_play {
+            if env_tutorial {
+                app.start_tutorial();
+                if let Some(step) = std::env::var("NF_TUTORIAL_STEP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+                    app.tutorial.jump_to(step);
+                }
+            } else if direct_play {
                 let t = app.theater.clone();
                 if env_observer {
                     app.start_observer_campaign(&t);
@@ -1340,6 +1355,7 @@ impl App {
         self.theater = state.theater;
         self.player_idx = campaign.player_id();
         self.campaign = campaign;
+        self.tutorial = TutorialState::default();
         self.hud.camera_target = None;
         self.hud.camera_dist_target = None;
         self.hud.menu_section = None;
@@ -1888,6 +1904,7 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         self.campaign = Campaign::new_observer(&self.world, self.era, theater);
+        self.tutorial = TutorialState::default();
         self.player_idx = 0;
         self.speed = 2.0;
         self.paused = self.campaign.awaiting_capital;
@@ -1973,6 +1990,7 @@ impl App {
         self.screen = Screen::Playing;
         self.theater = theater.to_string();
         self.campaign = Campaign::new_for_player(&self.world, self.era, theater, player_idx);
+        self.tutorial = TutorialState::default();
         self.player_idx = self.campaign.player_id();
         self.paused = true;
         self.prev_paused = true;
@@ -2014,6 +2032,7 @@ impl App {
 
     fn open_start_screen(&mut self) {
         self.screen = Screen::Start;
+        self.tutorial = TutorialState::default();
         self.paused = true;
         self.prev_paused = true;
         self.sim_clock.reset();
@@ -4000,6 +4019,7 @@ impl App {
             }
         });
         let tech_resp = research(full_research).show(ui, self.hud.tech_open);
+        self.hud.tutorial_anchors.research_pill = Some(tech_resp.rect);
         if let Some(f) = tech_frac {
             let r = tech_resp.rect;
             let bar = Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 3.5), egui::pos2(r.right() - 6.0, r.bottom() - 1.0));
@@ -4170,8 +4190,14 @@ impl App {
             if nav_button(ui, icon::FLASK, cap("Research"), self.hud.tech_open, None, "Inspect any realm's technology [T]") {
                 self.hud.tech_open = !self.hud.tech_open;
             }
-        } else if nav_button(ui, icon::BUILDINGS, cap("Cities"), on_cities, None, "City upgrades and build queues [B]") {
-            self.toggle_ledger(LedgerTab::Cities);
+        } else {
+            let cities_r = ui.scope(|ui| {
+                nav_button(ui, icon::BUILDINGS, cap("Cities"), on_cities, None, "City upgrades and build queues [B]")
+            });
+            self.hud.tutorial_anchors.cities_btn = Some(cities_r.response.rect);
+            if cities_r.inner {
+                self.toggle_ledger(LedgerTab::Cities);
+            }
         }
         if nav_button(ui, icon::GRAPH, cap("Relations"), on_rel, None, "Map of friendships and feuds [G]") {
             self.toggle_ledger(LedgerTab::Relations);
@@ -4181,7 +4207,9 @@ impl App {
         } else {
             (icon::HANDSHAKE, "Diplomacy", (props_n, WARN), "War, peace, alliances and coalitions [D]")
         };
-        if nav_button(ui, glyph, cap(label), on_dip, Some(badge), tip) {
+        let dip_r = ui.scope(|ui| nav_button(ui, glyph, cap(label), on_dip, Some(badge), tip));
+        self.hud.tutorial_anchors.diplomacy_btn = Some(dip_r.response.rect);
+        if dip_r.inner {
             self.toggle_ledger(LedgerTab::Diplomacy);
         }
         if self.is_mp() {
@@ -4249,6 +4277,7 @@ impl App {
         let vg = votes.map(|t| ui.painter().layout_no_wrap(t, font_bold(10.5 * s), TEXT_HEAD));
         let extra = vg.as_ref().map_or(0.0, |g| g.size().x + 5.0);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0 * s + extra, 25.0 * s), egui::Sense::click());
+        self.hud.tutorial_anchors.play_btn = Some(rect);
         let tint = if voted { GOOD } else { BRASS };
         let hot = resp.hovered();
         // Paused is the state that needs an action, so the play button goes solid.
@@ -4383,6 +4412,14 @@ impl App {
                 .clicked()
             {
                 acts.open_scenarios = true;
+                ui.close_menu();
+            }
+            let tut_lbl = if self.tutorial.active { "Restart interactive tutorial" } else { "Play interactive tutorial" };
+            if menu_row(ui, icon::GRADUATION_CAP, tut_lbl, "", BRASS_BRIGHT)
+                .on_hover_text("Guided 14-step tutorial in the Mediterranean")
+                .clicked()
+            {
+                acts.do_start_tutorial = true;
                 ui.close_menu();
             }
             if menu_row(ui, icon::GLOBE_HEMISPHERE_WEST, &format!("Theater: {}", self.theater), caret(MenuSection::Theater), TEXT_BODY).clicked() {
@@ -4676,6 +4713,7 @@ impl App {
         let MenuActs {
             open_scenarios,
             restart_same,
+            do_start_tutorial,
             load_path,
             start_theater,
             next_era,
@@ -4690,7 +4728,15 @@ impl App {
             self.open_start_screen();
             return;
         }
+        if do_start_tutorial {
+            self.start_tutorial();
+            return;
+        }
         if restart_same {
+            if self.tutorial.active || self.campaign.is_tutorial() {
+                self.start_tutorial();
+                return;
+            }
             let t = self.theater.clone();
             if obs {
                 self.start_observer_campaign(&t);
@@ -5017,7 +5063,7 @@ impl App {
                                 road_tier.is_some(),
                             ),
                         ];
-                        for (tool, key, name, sub, cost, unlocked) in specs {
+                        for (idx, (tool, key, name, sub, cost, unlocked)) in specs.into_iter().enumerate() {
                             let tile = DockTile {
                                 glyph: if tool == Tool::BuildRoad { road_glyph } else { tool.glyph() },
                                 name,
@@ -5038,6 +5084,9 @@ impl App {
                                     ui.label(RichText::new(format!("You need {cost:.0} gold and have {treasury:.0}")).small().color(BAD));
                                 }
                             });
+                            if idx < 6 {
+                                self.hud.tutorial_anchors.dock_tools[idx] = Some(resp.rect);
+                            }
                             if resp.clicked() && unlocked {
                                 self.tool = tool;
                                 if tool != Tool::BuildRoad {
@@ -7819,6 +7868,9 @@ impl App {
             }
         }
 
+        // Pass 3d: Interactive tutorial globe beacons.
+        self.paint_tutorial_globe_beacons(painter, &proj);
+
         // Pass 4: High-visibility siege / contested overlays on top of units so nothing hides attack status.
         for (sp, atk) in active_sites {
             match atk {
@@ -8887,6 +8939,7 @@ impl eframe::App for App {
         self.step_camera_focus(real_dt);
         if self.screen == Screen::Playing {
             self.ingest_alerts(real_dt);
+            self.step_tutorial(real_dt);
         }
 
         self.update_music(real_dt);
@@ -8943,6 +8996,7 @@ impl eframe::App for App {
                 self.ribbons_dirty = true;
             }
         }
+        self.hud.tutorial_anchors.clear();
         self.top_bar(ctx);
         self.central(ctx);
         if !self.hud.summary.open {
@@ -8956,6 +9010,8 @@ impl eframe::App for App {
             self.ledger_window(ctx);
             self.tech_window(ctx);
             self.treaty_window(ctx);
+            self.tutorial_panel(ctx);
+            self.paint_tutorial_ui_callout(ctx);
         }
         self.campaign_banners(ctx);
         self.mp_roster_window(ctx);

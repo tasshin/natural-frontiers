@@ -74,9 +74,8 @@ impl App {
         match self.tutorial.evaluate(&self.campaign, &sig) {
             TutorialTick::Idle => {}
             TutorialTick::StepCompleted(step) => {
-                self.set_toast(format!("Objective complete: {}", step.title()), true);
+                self.set_toast(format!("Step complete: {} — click Next when ready.", step.title()), true);
             }
-            TutorialTick::AdvancedTo(_) => {}
         }
     }
 
@@ -90,8 +89,7 @@ impl App {
         let step_num = step.index() + 1;
         let total = self.tutorial.total_steps();
         let act = step.act();
-        let celebrating = self.tutorial.advance_delay.is_some()
-            || (self.tutorial.is_final_step() && self.tutorial.is_step_completed(step));
+        let completed = self.tutorial.is_step_completed(step);
         let top_y = self.top_bar_h() + 10.0;
         let modal_open = self.hud.ledger_open
             || self.hud.tech_open
@@ -150,7 +148,7 @@ impl App {
         let mut do_collapse = false;
         let mut do_dismiss = false;
         let mut do_back = false;
-        let mut do_skip = false;
+        let mut do_next = false;
         let mut do_show = false;
         let mut do_finish = false;
         let mut do_start_screen = false;
@@ -164,7 +162,7 @@ impl App {
             .fixed_pos(egui::pos2(14.0, top_y))
             .order(order)
             .show(ctx, |ui| {
-                let border = if celebrating { GOOD } else { BRASS };
+                let border = if completed { GOOD } else { BRASS };
                 card_frame(CARD_BG, border, egui::Margin::symmetric(13.0, 10.0)).show(ui, |ui| {
                     ui.set_width(card_w);
 
@@ -187,9 +185,9 @@ impl App {
                     });
 
                     // Progress bar across all 14 steps
-                    let prog = (step.index() as f32 + if celebrating { 1.0 } else { 0.35 }) / total as f32;
+                    let prog = (step.index() as f32 + if completed { 1.0 } else { 0.35 }) / total as f32;
                     let (bar_r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.5), egui::Sense::hover());
-                    paint_meter(ui.painter(), bar_r, prog.clamp(0.0, 1.0), if celebrating { GOOD } else { BRASS });
+                    paint_meter(ui.painter(), bar_r, prog.clamp(0.0, 1.0), if completed { GOOD } else { BRASS });
                     ui.add_space(4.0);
 
                     // Step Title
@@ -207,7 +205,7 @@ impl App {
 
                     // Objective well
                     ui.add_space(5.0);
-                    let well_edge = if celebrating {
+                    let well_edge = if completed {
                         GOOD
                     } else {
                         with_alpha(BRASS, (150.0 + 95.0 * pulse) as u8)
@@ -221,21 +219,16 @@ impl App {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let (glyph, tint) = if celebrating {
+                                let (glyph, tint) = if completed {
                                     (icon::CHECK_CIRCLE, GOOD)
                                 } else {
                                     (icon::TARGET, BRASS_BRIGHT)
                                 };
                                 ui.label(RichText::new(glyph).font(font_icon(14.0 * s)).color(tint));
-                                let text = if celebrating && !self.tutorial.is_final_step() {
-                                    "Well done! Moving to the next step..."
-                                } else {
-                                    objective_text
-                                };
                                 ui.label(
-                                    RichText::new(text)
+                                    RichText::new(objective_text)
                                         .bold()
-                                        .color(if celebrating { GOOD } else { TEXT_HEAD }),
+                                        .color(if completed { GOOD } else { TEXT_HEAD }),
                                 );
                             });
                         });
@@ -266,7 +259,7 @@ impl App {
                         });
                     } else {
                         ui.horizontal(|ui| {
-                            if has_focus {
+                            if has_focus && !completed {
                                 if ui
                                     .add(option_button(iconed(icon::CROSSHAIR_SIMPLE, "Show me"), false))
                                     .on_hover_text("Center the globe on this objective")
@@ -281,12 +274,20 @@ impl App {
                                 }
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
+                                if completed {
+                                    if ui
+                                        .add(tinted_button("Next step →", GOOD))
+                                        .on_hover_text("Continue to the next step")
+                                        .clicked()
+                                    {
+                                        do_next = true;
+                                    }
+                                } else if ui
                                     .add(option_button("Skip", false))
                                     .on_hover_text("Skip to the next step")
                                     .clicked()
                                 {
-                                    do_skip = true;
+                                    do_next = true;
                                 }
                             });
                         });
@@ -304,8 +305,8 @@ impl App {
         if do_back {
             self.tutorial.prev_step();
         }
-        if do_skip {
-            self.tutorial.skip_step();
+        if do_next {
+            self.tutorial.next_step();
         }
         if do_show {
             if let Some((la, lo, dist)) = self.tutorial.focus_target(&self.campaign) {

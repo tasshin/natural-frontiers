@@ -8,9 +8,6 @@
 use crate::campaign::Campaign;
 use crate::continuum::great_circle_km;
 
-/// Seconds to display the green completion checkmark before auto-advancing.
-pub const STEP_ADVANCE_DELAY_SECS: f32 = 0.85;
-
 /// Broad chapter grouping for the tutorial's progress header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TutorialAct {
@@ -253,10 +250,8 @@ pub struct TutorialFrameSignals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TutorialTick {
     Idle,
-    /// Current step just satisfied its objective (play checkmark celebration).
+    /// Current step just satisfied its objective; waits for the player to click Next.
     StepCompleted(TutorialStep),
-    /// Celebratory beat ended and the tutorial advanced to a new step.
-    AdvancedTo(TutorialStep),
 }
 
 /// Persistent session state for the active interactive tutorial.
@@ -266,8 +261,6 @@ pub struct TutorialState {
     pub step_idx: usize,
     pub completed_mask: u32,
     pub collapsed: bool,
-    /// Countdown after an objective completes before auto-advancing.
-    pub advance_delay: Option<f32>,
     /// True once the player explicitly finishes or dismisses the final step.
     pub graduated: bool,
 
@@ -294,7 +287,6 @@ impl Default for TutorialState {
             step_idx: 0,
             completed_mask: 0,
             collapsed: false,
-            advance_delay: None,
             graduated: false,
             init_cam_lat: 0.0,
             init_cam_lon: 0.0,
@@ -335,7 +327,6 @@ impl TutorialState {
             step_idx: 0,
             completed_mask: 0,
             collapsed: false,
-            advance_delay: None,
             graduated: false,
             init_cam_lat: cam_lat,
             init_cam_lon: cam_lon,
@@ -373,12 +364,11 @@ impl TutorialState {
         self.step_idx + 1 >= TutorialStep::ALL.len()
     }
 
-    /// Skip the current step (or graduate on the final step).
-    pub fn skip_step(&mut self) {
+    /// Advance to the next step (or graduate on the final step).
+    pub fn next_step(&mut self) {
         if !self.active {
             return;
         }
-        self.advance_delay = None;
         if self.is_final_step() {
             self.finish();
         } else {
@@ -386,19 +376,22 @@ impl TutorialState {
         }
     }
 
+    /// Skip the current step (or graduate on the final step).
+    pub fn skip_step(&mut self) {
+        self.next_step();
+    }
+
     /// Return to the previous step for review.
     pub fn prev_step(&mut self) {
         if !self.active || self.step_idx == 0 {
             return;
         }
-        self.advance_delay = None;
         self.step_idx -= 1;
     }
 
     /// Jump directly to a given step index (clamped; used by headless captures / tests).
     pub fn jump_to(&mut self, idx: usize) {
         self.step_idx = idx.min(TutorialStep::ALL.len() - 1);
-        self.advance_delay = None;
     }
 
     /// Conclude the tutorial and hand full free play to the user.
@@ -406,18 +399,16 @@ impl TutorialState {
         self.mark_completed(TutorialStep::PeaceAndVictory);
         self.active = false;
         self.graduated = true;
-        self.advance_delay = None;
     }
 
     /// Dismiss the tutorial panel without graduating.
     pub fn dismiss(&mut self) {
         self.active = false;
-        self.advance_delay = None;
     }
 
     /// Which HUD control should pulse for the current step.
     pub fn ui_target(&self, campaign: &Campaign) -> TutorialUiTarget {
-        if !self.active || self.collapsed || self.advance_delay.is_some() {
+        if !self.active || self.collapsed || self.is_step_completed(self.current_step()) {
             return TutorialUiTarget::None;
         }
         let me = campaign.player_id();
@@ -453,7 +444,7 @@ impl TutorialState {
 
     /// Globe beacons for the current step (dynamically tracking live units/cities).
     pub fn globe_beacons(&self, campaign: &Campaign) -> Vec<TutorialGlobeBeacon> {
-        if !self.active || self.collapsed {
+        if !self.active || self.collapsed || self.is_step_completed(self.current_step()) {
             return Vec::new();
         }
         let me = campaign.player_id();
@@ -701,7 +692,8 @@ impl TutorialState {
         }
     }
 
-    /// Advance the tutorial state machine by one frame.
+    /// Evaluate the current step by one frame. Satisfied objectives are marked
+    /// complete without auto-advancing so the player chooses when to proceed.
     pub fn evaluate(&mut self, campaign: &Campaign, sig: &TutorialFrameSignals) -> TutorialTick {
         if !self.active {
             return TutorialTick::Idle;
@@ -710,32 +702,10 @@ impl TutorialState {
             self.saw_treaty_window = true;
         }
         let step = self.current_step();
-
-        // Final step never auto-hides: mark complete when inspected, let the player close it.
-        if self.is_final_step() {
-            if !self.is_step_completed(step) && self.objective_satisfied(campaign, sig) {
-                self.mark_completed(step);
-                return TutorialTick::StepCompleted(step);
-            }
-            return TutorialTick::Idle;
-        }
-
-        if let Some(rem) = self.advance_delay.as_mut() {
-            *rem -= sig.dt_secs.clamp(0.0, 0.1);
-            if *rem <= 0.0 {
-                self.advance_delay = None;
-                self.step_idx = (self.step_idx + 1).min(TutorialStep::ALL.len() - 1);
-                return TutorialTick::AdvancedTo(self.current_step());
-            }
-            return TutorialTick::Idle;
-        }
-
-        if self.objective_satisfied(campaign, sig) {
+        if !self.is_step_completed(step) && self.objective_satisfied(campaign, sig) {
             self.mark_completed(step);
-            self.advance_delay = Some(STEP_ADVANCE_DELAY_SECS);
             return TutorialTick::StepCompleted(step);
         }
-
         TutorialTick::Idle
     }
 }
@@ -794,29 +764,24 @@ mod tests {
         let mut tut = TutorialState::start(&c, lat, lon, dist);
         let mut sig = base_signals(lat, lon, dist);
 
-        // Step 1: SurveyMap
+        // Step 1: SurveyMap completes without auto-advancing until player clicks Next.
         assert_eq!(tut.current_step(), TutorialStep::SurveyMap);
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::Idle);
         sig.camera_lon += 0.10;
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::SurveyMap));
-        // Advance after delay
-        sig.dt_secs = 0.1;
-        let mut advanced = TutorialTick::Idle;
-        for _ in 0..12 {
-            advanced = tut.evaluate(&c, &sig);
-            if advanced != TutorialTick::Idle {
-                break;
-            }
-        }
-        assert_eq!(advanced, TutorialTick::AdvancedTo(TutorialStep::UnpauseTime));
         assert!(tut.is_step_completed(TutorialStep::SurveyMap));
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::Idle);
+        assert_eq!(tut.current_step(), TutorialStep::SurveyMap, "should wait for player to proceed");
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::UnpauseTime);
 
         // Step 2: UnpauseTime
         assert_eq!(tut.ui_target(&c), TutorialUiTarget::PlayButton);
         sig.paused = false;
         c.sim_days = 2.5;
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::UnpauseTime));
-        tut.skip_step();
+        assert_eq!(tut.ui_target(&c), TutorialUiTarget::None, "highlight clears once completed");
+        tut.next_step();
         assert_eq!(tut.current_step(), TutorialStep::InspectCapital);
 
         // Step 3: InspectCapital

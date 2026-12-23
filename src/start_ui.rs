@@ -317,29 +317,19 @@ impl App {
         let thot = tresp.hovered();
         let (tfill, tedge) = if thot { (BRASS_WASH, BRASS_BRIGHT) } else { (PILL_BG, BRASS_DIM) };
         ui.painter().rect(trect, 6.0, tfill, Stroke::new(1.0, tedge));
+        let tlabel = fit_text(ui, "Play Interactive Tutorial", font_bold(12.5 * s), trect.width() - 44.0 * s);
+        let tg = ui.painter().layout_no_wrap(tlabel, font_bold(12.5 * s), TEXT_HEAD);
+        let tw = tg.size().x + 22.0 * s;
+        let tx = trect.center().x - tw * 0.5;
         let cy = trect.center().y;
         ui.painter().text(
-            Pos2::new(trect.left() + 14.0 * s, cy),
+            Pos2::new(tx + 7.0 * s, cy),
             Align2::CENTER_CENTER,
             icon::GRADUATION_CAP,
             font_icon(14.0 * s),
             BRASS_BRIGHT,
         );
-        let tag = ui.painter().text(
-            Pos2::new(trect.right() - 10.0 * s, cy),
-            Align2::RIGHT_CENTER,
-            "14 steps · ~5 min",
-            font(10.0 * s),
-            if thot { BRASS_BRIGHT } else { TEXT_DIM },
-        );
-        let tlabel = fit_text(ui, "Play Interactive Tutorial", font_bold(12.5 * s), tag.left() - trect.left() - 34.0 * s);
-        ui.painter().text(
-            Pos2::new(trect.left() + 28.0 * s, cy),
-            Align2::LEFT_CENTER,
-            tlabel,
-            font_bold(12.5 * s),
-            TEXT_HEAD,
-        );
+        ui.painter().galley(Pos2::new(tx + 22.0 * s, cy - tg.size().y * 0.5), tg, TEXT_HEAD);
         if tresp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Step-by-step guided campaign in the Mediterranean teaching fluid borders, cities, sea lanes, scouts, diplomacy, and war.")

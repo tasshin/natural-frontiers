@@ -10,6 +10,7 @@ pub(super) struct TutorialUiAnchors {
     pub play_btn: Option<Rect>,
     pub research_pill: Option<Rect>,
     pub cities_btn: Option<Rect>,
+    pub ledger_btn: Option<Rect>,
     pub diplomacy_btn: Option<Rect>,
     pub dock_tools: [Option<Rect>; 6],
 }
@@ -25,6 +26,7 @@ impl TutorialUiAnchors {
             TutorialUiTarget::PlayButton => self.play_btn,
             TutorialUiTarget::CitiesButton => self.cities_btn,
             TutorialUiTarget::ResearchPill => self.research_pill,
+            TutorialUiTarget::LedgerButton => self.ledger_btn,
             TutorialUiTarget::DiplomacyButton => self.diplomacy_btn,
             TutorialUiTarget::DockTool(i) => self.dock_tools.get(i).copied().flatten(),
         }
@@ -93,6 +95,9 @@ impl App {
             camera_lon: self.camera.lon,
             camera_dist: self.camera.distance,
             selected_own_city,
+            ledger_open: self.hud.ledger_open
+                && matches!(self.hud.ledger_tab, LedgerTab::Powers | LedgerTab::Trade | LedgerTab::Chronicle),
+            outliner_open: self.hud.outliner_open,
             treaty_window_open: self.hud.treaty_draft.is_some(),
             dt_secs: real_dt,
         };
@@ -379,6 +384,10 @@ impl App {
         let already_open = match target {
             TutorialUiTarget::ResearchPill => self.hud.tech_open,
             TutorialUiTarget::CitiesButton => self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Cities,
+            TutorialUiTarget::LedgerButton => {
+                self.hud.ledger_open
+                    && matches!(self.hud.ledger_tab, LedgerTab::Powers | LedgerTab::Trade | LedgerTab::Chronicle)
+            }
             TutorialUiTarget::DiplomacyButton => {
                 (self.hud.ledger_open && self.hud.ledger_tab == LedgerTab::Diplomacy)
                     || self.hud.treaty_draft.is_some()

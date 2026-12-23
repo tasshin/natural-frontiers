@@ -3824,6 +3824,12 @@ impl App {
         self.log_action(action, at, &r);
         match r {
             Ok(m) => {
+                if matches!(act, UnitAction::SplitArmies(_) | UnitAction::CombineArmies(_) | UnitAction::Merge(_, _)) {
+                    self.tutorial.record_split_or_merge();
+                }
+                if matches!(act, UnitAction::SetPosture(_, _)) {
+                    self.tutorial.record_posture_toggle();
+                }
                 if matches!(act, UnitAction::DisbandArmy(_) | UnitAction::DisbandFleet(_) | UnitAction::DisbandScout(_)) {
                     self.selection = Selection::None;
                 }
@@ -4184,18 +4190,22 @@ impl App {
         let on_dip = tab_on(&[LedgerTab::Diplomacy]);
 
         // Rendered right to left.
-        if (obs || tut_gates.allow_diplomacy)
-            && nav_button(ui, icon::BOOK_OPEN_TEXT, cap("Ledger"), on_ledger, None, "Great powers, trade and chronicle [L]")
-        {
-            if on_ledger {
-                self.hud.ledger_open = false;
-            } else {
-                let tab = match self.hud.ledger_tab {
-                    t @ (LedgerTab::Trade | LedgerTab::Chronicle) => t,
-                    _ => LedgerTab::Powers,
-                };
-                self.hud.ledger_open = false;
-                self.toggle_ledger(tab);
+        if obs || tut_gates.allow_diplomacy {
+            let led_r = ui.scope(|ui| {
+                nav_button(ui, icon::BOOK_OPEN_TEXT, cap("Ledger"), on_ledger, None, "Great powers, trade and chronicle [L]")
+            });
+            self.hud.tutorial_anchors.ledger_btn = Some(led_r.response.rect);
+            if led_r.inner {
+                if on_ledger {
+                    self.hud.ledger_open = false;
+                } else {
+                    let tab = match self.hud.ledger_tab {
+                        t @ (LedgerTab::Trade | LedgerTab::Chronicle) => t,
+                        _ => LedgerTab::Powers,
+                    };
+                    self.hud.ledger_open = false;
+                    self.toggle_ledger(tab);
+                }
             }
         }
         if obs {
@@ -4439,7 +4449,7 @@ impl App {
             }
             let tut_lbl = if self.tutorial.active { "Restart interactive tutorial" } else { "Play interactive tutorial" };
             if menu_row(ui, icon::GRADUATION_CAP, tut_lbl, "", BRASS_BRIGHT)
-                .on_hover_text("Guided 14-step tutorial in the Mediterranean")
+                .on_hover_text("Guided step-by-step tutorial in the Mediterranean")
                 .clicked()
             {
                 acts.do_start_tutorial = true;

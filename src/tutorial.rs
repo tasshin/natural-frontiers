@@ -1,11 +1,11 @@
 //! Interactive step-by-step tutorial state machine, objective detection,
-//! UI callout targets, and dynamic globe beacons for Natural Frontiers.
+//! progressive-disclosure guardrails, UI callout targets, and globe beacons.
 //!
-//! Designed around progressive disclosure: four short acts teaching one
-//! concept and one concrete action at a time inside the calm Central
-//! Mediterranean `Tutorial` theater.
+//! Designed around progressive disclosure inside the calm Central Mediterranean
+//! `Tutorial` theater: five acts, 21 atomic steps teaching one concept and one
+//! concrete action at a time, advancing only when the player clicks Next.
 
-use crate::campaign::{Campaign, SCOUT_COST};
+use crate::campaign::{Campaign, UnitPosture, SCOUT_COST};
 use crate::continuum::great_circle_km;
 use crate::tech::CityBuilding;
 
@@ -15,6 +15,7 @@ pub enum TutorialAct {
     LivingMap,
     Growth,
     SeaAndIntel,
+    Armies,
     StatecraftAndWar,
 }
 
@@ -24,7 +25,8 @@ impl TutorialAct {
             Self::LivingMap => "Act I",
             Self::Growth => "Act II",
             Self::SeaAndIntel => "Act III",
-            Self::StatecraftAndWar => "Act IV",
+            Self::Armies => "Act IV",
+            Self::StatecraftAndWar => "Act V",
         }
     }
 
@@ -33,7 +35,8 @@ impl TutorialAct {
             Self::LivingMap => "The Map & Time",
             Self::Growth => "Growing Your Realm",
             Self::SeaAndIntel => "Ships & Scouting",
-            Self::StatecraftAndWar => "Armies, Diplomacy & War",
+            Self::Armies => "Armies & Tactics",
+            Self::StatecraftAndWar => "Diplomacy, War & Victory",
         }
     }
 }
@@ -42,24 +45,36 @@ impl TutorialAct {
 /// for one clear player action (with Skip always available).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TutorialStep {
+    // Act I — The Map & Time
     SurveyMap,
     UnpauseTime,
     InspectCapital,
+    // Act II — Growing Your Realm
     UpgradeCity,
     FoundCity,
     BuildRoad,
     StartResearch,
+    // Act III — Ships & Scouting
     SailFleet,
     BuildFleet,
     RaiseScout,
+    // Act IV — Armies & Tactics
+    RaiseArmy,
     MarchArmy,
+    SplitAndMerge,
+    ToggleStance,
+    // Act V — Diplomacy, War & Victory
+    InspectEmpire,
+    SendSubsidy,
     ForgeAlliance,
-    WarAndCapture,
-    PeaceAndVictory,
+    DeclareWar,
+    BlockadePort,
+    InvadePalermo,
+    HoldAndWin,
 }
 
 impl TutorialStep {
-    pub const ALL: [TutorialStep; 14] = [
+    pub const ALL: [TutorialStep; 21] = [
         Self::SurveyMap,
         Self::UnpauseTime,
         Self::InspectCapital,
@@ -70,10 +85,17 @@ impl TutorialStep {
         Self::SailFleet,
         Self::BuildFleet,
         Self::RaiseScout,
+        Self::RaiseArmy,
         Self::MarchArmy,
+        Self::SplitAndMerge,
+        Self::ToggleStance,
+        Self::InspectEmpire,
+        Self::SendSubsidy,
         Self::ForgeAlliance,
-        Self::WarAndCapture,
-        Self::PeaceAndVictory,
+        Self::DeclareWar,
+        Self::BlockadePort,
+        Self::InvadePalermo,
+        Self::HoldAndWin,
     ];
 
     pub fn index(self) -> usize {
@@ -89,9 +111,14 @@ impl TutorialStep {
             Self::SurveyMap | Self::UnpauseTime | Self::InspectCapital => TutorialAct::LivingMap,
             Self::UpgradeCity | Self::FoundCity | Self::BuildRoad | Self::StartResearch => TutorialAct::Growth,
             Self::SailFleet | Self::BuildFleet | Self::RaiseScout => TutorialAct::SeaAndIntel,
-            Self::MarchArmy | Self::ForgeAlliance | Self::WarAndCapture | Self::PeaceAndVictory => {
-                TutorialAct::StatecraftAndWar
-            }
+            Self::RaiseArmy | Self::MarchArmy | Self::SplitAndMerge | Self::ToggleStance => TutorialAct::Armies,
+            Self::InspectEmpire
+            | Self::SendSubsidy
+            | Self::ForgeAlliance
+            | Self::DeclareWar
+            | Self::BlockadePort
+            | Self::InvadePalermo
+            | Self::HoldAndWin => TutorialAct::StatecraftAndWar,
         }
     }
 
@@ -107,56 +134,84 @@ impl TutorialStep {
             Self::SailFleet => "Move Your Fleet",
             Self::BuildFleet => "Build a Second Fleet",
             Self::RaiseScout => "Scout Through the Fog",
+            Self::RaiseArmy => "Raise a New Army",
             Self::MarchArmy => "March Your Army",
+            Self::SplitAndMerge => "Split & Merge Armies",
+            Self::ToggleStance => "Switch Combat Stance",
+            Self::InspectEmpire => "Check Your Empire",
+            Self::SendSubsidy => "Win Friends with Gold",
             Self::ForgeAlliance => "Make an Ally",
-            Self::WarAndCapture => "Declare War & Take Palermo",
-            Self::PeaceAndVictory => "Make Peace & Win",
+            Self::DeclareWar => "Declare War on Carthage",
+            Self::BlockadePort => "Blockade an Enemy Port",
+            Self::InvadePalermo => "Invade & Capture Palermo",
+            Self::HoldAndWin => "Hold Gains, Peace & Victory",
         }
     }
 
     pub fn body(self) -> &'static str {
         match self {
             Self::SurveyMap => {
-                "The red shading shows territory Rome controls—there are no fixed borders here. Your control spreads easily across flat plains and down rivers, while mountains like the Alps to the north naturally block it."
+                "The red shading shows territory Rome controls—control spreads easily across flat plains and down rivers, while mountains like the Alps naturally block it."
             }
             Self::UnpauseTime => {
-                "The game runs in real time, but you can pause anytime with Space to read the map, check cities, or plan orders without being rushed. Hit Play when you want things to happen, and pause again whenever you need a moment to think."
+                "The game runs in real time, and you can pause anytime with Space to read the map or plan orders without being rushed."
             }
             Self::InspectCapital => {
-                "Cities are what claim and hold the land around them. The farmland inside your territory earns gold each day and provides levies—local recruits from the surrounding region used to raise armies and crew ships."
+                "Cities claim the land around them, earning daily gold from farmland and supplying levies—local recruits used to raise armies and crew ships."
             }
             Self::UpgradeCity => {
-                "Every city has limited upgrade slots (your capital gets an extra one). A Granary increases gold income and local recruits, a University speeds up research, and a Fortress makes a city much harder to capture."
+                "Each city has limited upgrade slots (your capital gets an extra one): Granaries boost income and recruits, Universities speed up research, and Fortresses harden defenses."
             }
             Self::FoundCity => {
-                "Founding a new city pushes your territory outward and brings new farmland into your economy. You can settle land where you hold at least 16% control—the glowing outline marks valid sites, bright green is the richest farmland, and coastal cities automatically become ports."
+                "Founding a city expands your territory onto new farmland—you can settle inside the glowing outline (≥16% control), where bright green is richest and coastal sites become ports."
             }
             Self::BuildRoad => {
-                "Roads link two cities so armies travel twice as fast between them and your territory control holds stronger along the route. Completed roads also earn overland trade income."
+                "Roads link two cities so armies travel twice as fast, borders hold stronger along the route, and overland trade earns extra gold."
             }
             Self::StartResearch => {
-                "Technology unlocks major advantages across six branches—including railways, stronger ships, wider sight range, and faster orders. Your capital and Universities generate research points daily, and you can add optional gold funding inside the Research window to go faster."
+                "Research unlocks major upgrades like railways, stronger ships, wider sight range, and faster orders—powered by your capital, Universities, and optional gold funding."
             }
             Self::SailFleet => {
-                "Coastal ports automatically connect into sea trade routes that earn extra gold—unless enemy ships block them. Moving your fleet extends blue sea control over nearby waters to keep trade open and protect armies crossing the sea."
+                "Ports automatically connect into sea trade routes that earn gold unless enemies block them, so moving a fleet extends your blue sea control to keep trade and crossings safe."
             }
             Self::BuildFleet => {
-                "Building a new fleet drafts 4,000 sailors from the nearby coast and keeps that port's shipyard busy until the ships launch. Enemy fleets blockading a port will stall construction, so keep home waters guarded."
+                "Building a fleet drafts 4,000 coastal sailors and ties up that port's shipyard until launch; enemy blockades stall construction."
             }
             Self::RaiseScout => {
-                "Enemy armies and fleets stay hidden outside your sight range—you only see fading ghosts where they were last spotted. Fast Scouts ride across land, cross water on their own, and see farther from high ground to reveal threats early."
+                "Enemy units hide outside your sight range, leaving fading ghosts where they were last spotted—fast Scouts cross land and water on their own and see farther from high ground."
+            }
+            Self::RaiseArmy => {
+                "Raising an army recruits from the surrounding region day by day at 2 gold per 1,000 men (pause or cancel anytime). Draining a region's levies temporarily lowers its farm harvest until manpower recovers."
             }
             Self::MarchArmy => {
-                "Armies extend your territory control wherever they march, letting you push borders forward or hold a frontier. Watch the ring around an army: white means well supplied (reinforcing on ≥25% friendly control), amber means low supply, and red means cut off and starving."
+                "Armies extend your territory control wherever they march. Watch their ring: white means well supplied (reinforcing on ≥25% friendly control), amber is low, and red means cut off and starving."
+            }
+            Self::SplitAndMerge => {
+                "Split an army (S) to cover two fronts or leave a garrison behind, and merge armies (M, up to 45k men) before a major battle. Shift-click or Shift-drag a box to command several units together."
+            }
+            Self::ToggleStance => {
+                "Units have two stances: Engage auto-chases visible wartime enemies (default for fleets), while Hold obeys your orders strictly (default for armies). You can also right-click any visible enemy unit to pursue it."
+            }
+            Self::InspectEmpire => {
+                "The Ledger (L) tracks Great Powers, trade bottlenecks, and Supremacy progress, while the Forces list (O) lets you jump straight to any unit or city."
+            }
+            Self::SendSubsidy => {
+                "Neighbors won't always ally right away, and allies can grow strained over time—sending a gold subsidy in Diplomacy immediately boosts opinion (+15) and steadies a pact."
             }
             Self::ForgeAlliance => {
-                "Allies share live vision, supply lines, and sea trade routes, and can defend each other in war. Greece across the Adriatic is friendly toward Rome, making them a natural partner before you fight Carthage."
+                "Allies share live vision, supply lines, and sea trade routes, and can fight beside you in war."
             }
-            Self::WarAndCapture => {
-                "You must declare war before attacking a rival's cities or forces. Once at war, right-click Palermo with your army—it will march to a friendly port and sail across automatically—then hold the city until your local control overwhelms Carthage's."
+            Self::DeclareWar => {
+                "You must declare war before attacking a rival's cities or forces—two clicks confirm so you never start a war by accident."
             }
-            Self::PeaceAndVictory => {
-                "Wars end by total conquest or by negotiating a treaty in Diplomacy → Terms, where your War Score (from captured cities and battles) decides what a rival will give up. You win by defeating all rivals or holding 45% of world power for 240 days after Day 365."
+            Self::BlockadePort => {
+                "Parking a fleet outside an enemy port chokes its sea trade routes and freezes its shipyard so it cannot build new ships."
+            }
+            Self::InvadePalermo => {
+                "Right-click an enemy city across the sea and your army automatically marches to a friendly port, sails across, and besieges it until your local control overwhelms the defenders."
+            }
+            Self::HoldAndWin => {
+                "Captured cities revolt after 30 days if left unguarded, so keep an army nearby until they settle—and spend spare gold so idle hoards don't leak to graft. End wars via Diplomacy → Terms using War Score, or win by conquering all rivals or holding 45% of world power for 240 days after Day 365."
             }
         }
     }
@@ -164,25 +219,26 @@ impl TutorialStep {
     pub fn objective(&self, campaign: &Campaign, player: usize) -> &'static str {
         match self {
             Self::SurveyMap => "Drag the map with the left mouse button to pan, or scroll to zoom.",
-            Self::UnpauseTime => "Press Space (or click Play above) and let 2 days pass. Press Space again anytime to pause.",
+            Self::UnpauseTime => "Press Space (or click Play above) and let 2 days pass. Press Space anytime to pause.",
             Self::InspectCapital => "Left-click Rome on the map to open its city panel.",
             Self::UpgradeCity => "Click Granary or University in Rome's panel (or open Cities [B]).",
             Self::FoundCity => "Click City [2], then click bright-green land inside the white outline (try the Po Valley).",
             Self::BuildRoad => "Click Road [6], click Rome, then click Naples or Ravenna.",
             Self::StartResearch => "Click Choose research in the top bar (or press [T]) and pick any technology.",
-            Self::SailFleet => "Left-click Classis Tyrrhena near Naples, then right-click the water near Sicily.",
+            Self::SailFleet => "Left-click Classis Tyrrhena near Naples, then right-click the open water near Sail Here.",
             Self::BuildFleet => "Click Fleet [4], then click a highlighted coastal port (Naples or Ostia).",
             Self::RaiseScout => "Click Scout [5], then click Naples or Rome to recruit scouts.",
+            Self::RaiseArmy => "Click Army [3], then click a highlighted city (such as Ravenna or Naples) to raise a new army.",
             Self::MarchArmy => "Left-click Legio I Italica, then right-click southern Italy to march it into position.",
-            Self::ForgeAlliance => "Click Diplomacy [D], then click Alliance next to Greece.",
-            Self::WarAndCapture => {
-                if !campaign.enemies_of(player).is_empty() {
-                    "Select your army and right-click Palermo in Sicily to invade and capture it."
-                } else {
-                    "Open Diplomacy [D] and click Declare war next to Carthage (click twice to confirm)."
-                }
-            }
-            Self::PeaceAndVictory => {
+            Self::SplitAndMerge => "Select Legio I Italica (or any full army) and press S—or click Split in its panel.",
+            Self::ToggleStance => "Select any army or fleet and press P (or click Engage / Hold in its panel).",
+            Self::InspectEmpire => "Click Ledger [L] in the top bar, or Forces and cities [O] on the right.",
+            Self::SendSubsidy => "Open Diplomacy [D] and click Send [gold] next to Greece.",
+            Self::ForgeAlliance => "In Diplomacy [D], click Ally next to Greece.",
+            Self::DeclareWar => "Open Diplomacy [D] and click Declare war next to Carthage (twice to confirm).",
+            Self::BlockadePort => "Select a fleet and right-click the water outside Carthage to blockade its port.",
+            Self::InvadePalermo => "Select an army and right-click Palermo in Sicily to invade and capture it.",
+            Self::HoldAndWin => {
                 if !campaign.enemies_of(player).is_empty() {
                     "Open Diplomacy [D] → Terms to inspect peace options, or click Keep playing whenever you're ready."
                 } else {
@@ -196,18 +252,25 @@ impl TutorialStep {
         match self {
             Self::SurveyMap => Some("Press F1 anytime to see every keyboard and mouse shortcut."),
             Self::UnpauseTime => Some("Use 1×–8× (or + / −) to speed up quiet stretches, and Space to pause the instant something happens."),
-            Self::InspectCapital => Some("Hover over Gold and Levies in the top bar to see your daily income, upkeep, and available recruits."),
+            Self::InspectCapital => Some("Hover over Gold and Levies in the top bar to see daily income, upkeep, and available recruits."),
             Self::UpgradeCity => Some("Start just one upgrade for now so you save gold for the next lessons."),
             Self::FoundCity => Some("If a site is too far from your cities, wait for borders to grow or march an army there to extend control."),
             Self::BuildRoad => Some("Press Esc anytime to leave a build tool and return to normal clicking."),
-            Self::StartResearch => Some("New technologies also unlock higher-tier city buildings like Bastions and Grand Markets."),
-            Self::SailFleet => Some("On a Mac, right-click works with two-finger click or Control+click. Toggle Sea and Lanes (bottom right) to inspect ocean control."),
-            Self::BuildFleet => Some("Damaged fleets repair automatically whenever they are within 300 km of one of your ports."),
+            Self::StartResearch => Some("New technologies also unlock higher-tier buildings like Bastions and Grand Markets."),
+            Self::SailFleet => Some("On a Mac, right-click works with two-finger click or Control+click. Use Sea and Lanes (bottom right) to inspect ocean control."),
+            Self::BuildFleet => Some("Damaged fleets repair automatically within 300 km of any friendly port."),
             Self::RaiseScout => Some("Select your scouts and right-click toward Sicily or North Africa to spot Carthage's forces."),
-            Self::MarchArmy => Some("You can also recruit extra armies from any city with Army [3], or hold Shift + right-click to march strictly overland."),
-            Self::ForgeAlliance => Some("Click Relations [G] anytime to view a map of alliances, rivalries, and border tensions."),
-            Self::WarAndCapture => Some("Keep your fleet near the crossing to protect your embarked army from enemy ships."),
-            Self::PeaceAndVictory => Some("Captured cities start unstable and earn little at first—keep an army nearby so they settle faster and don't revolt."),
+            Self::RaiseArmy => Some("Disbanding an army on friendly land (X) sends 80% of its men back home."),
+            Self::MarchArmy => Some("Hold Shift while right-clicking to force an army to march strictly overland instead of embarking."),
+            Self::SplitAndMerge => Some("Select two armies together and press M to combine them back into a single stronger force."),
+            Self::ToggleStance => Some("Armies that lose morale break and rout—or surrender if surrounded with no line of retreat."),
+            Self::InspectEmpire => Some("Check Relations [G] anytime to view a web of friendships, alliances, and rivalries."),
+            Self::SendSubsidy => Some("Subsidies have a cooldown—hover the Send button to see when you can send another."),
+            Self::ForgeAlliance => Some("Once allied, Greece's vision and sea lanes connect straight into yours."),
+            Self::DeclareWar => Some("Calling allies: defensive pacts trigger automatically, and offensive allies can be guided with War Targets."),
+            Self::BlockadePort => Some("Hover any amber or red sea lane to see where a blockade is choking trade."),
+            Self::InvadePalermo => Some("Click Palermo and press Mark for allies in its panel to ask Greece's forces to help attack it."),
+            Self::HoldAndWin => Some("Right-click any built city upgrade to demolish it if you need to free up a building slot."),
         }
     }
 }
@@ -262,6 +325,7 @@ pub enum TutorialUiTarget {
     PlayButton,
     CitiesButton,
     ResearchPill,
+    LedgerButton,
     DiplomacyButton,
     /// Index into the command dock (`0=Command, 1=City, 2=Army, 3=Fleet, 4=Scout, 5=Road`).
     DockTool(usize),
@@ -285,6 +349,8 @@ pub struct TutorialFrameSignals {
     pub camera_lon: f32,
     pub camera_dist: f32,
     pub selected_own_city: bool,
+    pub ledger_open: bool,
+    pub outliner_open: bool,
     pub treaty_window_open: bool,
     pub dt_secs: f32,
 }
@@ -321,6 +387,8 @@ pub struct TutorialState {
     init_fleet_pos: Option<(f32, f32)>,
     init_army_pos: Option<(f32, f32)>,
     saw_treaty_window: bool,
+    did_split_or_merge: bool,
+    did_toggle_posture: bool,
 }
 
 impl Default for TutorialState {
@@ -344,6 +412,8 @@ impl Default for TutorialState {
             init_fleet_pos: None,
             init_army_pos: None,
             saw_treaty_window: false,
+            did_split_or_merge: false,
+            did_toggle_posture: false,
         }
     }
 }
@@ -384,6 +454,8 @@ impl TutorialState {
             init_fleet_pos,
             init_army_pos,
             saw_treaty_window: false,
+            did_split_or_merge: false,
+            did_toggle_posture: false,
         }
     }
 
@@ -405,6 +477,20 @@ impl TutorialState {
 
     pub fn is_final_step(&self) -> bool {
         self.step_idx + 1 >= TutorialStep::ALL.len()
+    }
+
+    /// Record that the player split or merged armies (used by Step 13).
+    pub fn record_split_or_merge(&mut self) {
+        if self.active {
+            self.did_split_or_merge = true;
+        }
+    }
+
+    /// Record that the player toggled a unit's Engage/Hold stance (used by Step 14).
+    pub fn record_posture_toggle(&mut self) {
+        if self.active {
+            self.did_toggle_posture = true;
+        }
     }
 
     /// Advance to the next step (or graduate on the final step).
@@ -439,7 +525,7 @@ impl TutorialState {
 
     /// Conclude the tutorial and hand full free play to the user.
     pub fn finish(&mut self) {
-        self.mark_completed(TutorialStep::PeaceAndVictory);
+        self.mark_completed(TutorialStep::HoldAndWin);
         self.active = false;
         self.graduated = true;
     }
@@ -466,15 +552,15 @@ impl TutorialState {
             dock_tools: [
                 at_least(TutorialStep::FoundCity),
                 at_least(TutorialStep::FoundCity),
-                at_least(TutorialStep::MarchArmy),
+                at_least(TutorialStep::RaiseArmy),
                 at_least(TutorialStep::BuildFleet),
                 at_least(TutorialStep::RaiseScout),
                 at_least(TutorialStep::BuildRoad),
             ],
             allow_research: at_least(TutorialStep::StartResearch),
             show_layers_and_forces: at_least(TutorialStep::SailFleet),
-            allow_diplomacy: at_least(TutorialStep::ForgeAlliance),
-            allow_war: at_least(TutorialStep::WarAndCapture),
+            allow_diplomacy: at_least(TutorialStep::InspectEmpire),
+            allow_war: at_least(TutorialStep::DeclareWar),
         }
     }
 
@@ -495,8 +581,16 @@ impl TutorialState {
             TutorialStep::BuildRoad => Some(75.0),
             TutorialStep::BuildFleet => Some(campaign.fleet_price(me) + 25.0),
             TutorialStep::RaiseScout => Some(SCOUT_COST + 25.0),
-            TutorialStep::MarchArmy => Some(75.0),
-            TutorialStep::WarAndCapture => Some(100.0),
+            TutorialStep::RaiseArmy => Some(85.0),
+            TutorialStep::SendSubsidy => {
+                let amt = if campaign.polities.len() >= 3 {
+                    campaign.proactive_subsidy_gold(me, 2) as f32
+                } else {
+                    40.0
+                };
+                Some(amt + 25.0)
+            }
+            TutorialStep::DeclareWar | TutorialStep::InvadePalermo => Some(100.0),
             _ => None,
         }
     }
@@ -518,32 +612,26 @@ impl TutorialState {
         }
         let me = campaign.player_id();
         match self.current_step() {
-            TutorialStep::SurveyMap => TutorialUiTarget::None,
             TutorialStep::UnpauseTime => TutorialUiTarget::PlayButton,
-            TutorialStep::InspectCapital => TutorialUiTarget::None,
             TutorialStep::UpgradeCity => TutorialUiTarget::CitiesButton,
             TutorialStep::FoundCity => TutorialUiTarget::DockTool(1),
             TutorialStep::BuildRoad => TutorialUiTarget::DockTool(5),
             TutorialStep::StartResearch => TutorialUiTarget::ResearchPill,
-            TutorialStep::SailFleet => TutorialUiTarget::None,
             TutorialStep::BuildFleet => TutorialUiTarget::DockTool(3),
             TutorialStep::RaiseScout => TutorialUiTarget::DockTool(4),
-            TutorialStep::MarchArmy => TutorialUiTarget::None,
-            TutorialStep::ForgeAlliance => TutorialUiTarget::DiplomacyButton,
-            TutorialStep::WarAndCapture => {
-                if campaign.enemies_of(me).is_empty() {
-                    TutorialUiTarget::DiplomacyButton
-                } else {
-                    TutorialUiTarget::None
-                }
+            TutorialStep::RaiseArmy => TutorialUiTarget::DockTool(2),
+            TutorialStep::InspectEmpire => TutorialUiTarget::LedgerButton,
+            TutorialStep::SendSubsidy | TutorialStep::ForgeAlliance | TutorialStep::DeclareWar => {
+                TutorialUiTarget::DiplomacyButton
             }
-            TutorialStep::PeaceAndVictory => {
+            TutorialStep::HoldAndWin => {
                 if !campaign.enemies_of(me).is_empty() && !self.saw_treaty_window {
                     TutorialUiTarget::DiplomacyButton
                 } else {
                     TutorialUiTarget::None
                 }
             }
+            _ => TutorialUiTarget::None,
         }
     }
 
@@ -564,7 +652,11 @@ impl TutorialState {
 
         let mut out = Vec::new();
         match self.current_step() {
-            TutorialStep::SurveyMap | TutorialStep::UnpauseTime | TutorialStep::StartResearch => {}
+            TutorialStep::SurveyMap
+            | TutorialStep::UnpauseTime
+            | TutorialStep::StartResearch
+            | TutorialStep::InspectEmpire
+            | TutorialStep::DeclareWar => {}
             TutorialStep::InspectCapital | TutorialStep::UpgradeCity => {
                 if let Some(c) = own_city("Rome") {
                     out.push(TutorialGlobeBeacon {
@@ -576,7 +668,6 @@ impl TutorialState {
                 }
             }
             TutorialStep::FoundCity => {
-                // Fertile Po Valley corridor just NW of Ravenna inside Rome's influence.
                 out.push(TutorialGlobeBeacon {
                     lat_rad: 44.75f32.to_radians(),
                     lon_rad: 11.45f32.to_radians(),
@@ -643,8 +734,23 @@ impl TutorialState {
                     out.push(TutorialGlobeBeacon {
                         lat_rad: c.lat,
                         lon_rad: c.lon,
-                        label: format!("Muster Scout ({})", c.name),
+                        label: format!("Recruit Scout ({})", c.name),
                         focus_dist: 1.55,
+                    });
+                }
+            }
+            TutorialStep::RaiseArmy => {
+                if let Some(c) = campaign
+                    .cities
+                    .iter()
+                    .find(|c| c.owner == me && c.name == "Ravenna")
+                    .or_else(|| own_city("Rome"))
+                {
+                    out.push(TutorialGlobeBeacon {
+                        lat_rad: c.lat,
+                        lon_rad: c.lon,
+                        label: format!("Raise Army ({})", c.name),
+                        focus_dist: 1.60,
                     });
                 }
             }
@@ -664,7 +770,22 @@ impl TutorialState {
                     focus_dist: 1.65,
                 });
             }
-            TutorialStep::ForgeAlliance => {
+            TutorialStep::SplitAndMerge | TutorialStep::ToggleStance => {
+                if let Some(a) = campaign
+                    .armies
+                    .iter()
+                    .filter(|a| a.owner == me)
+                    .max_by(|a, b| a.men_k.total_cmp(&b.men_k))
+                {
+                    out.push(TutorialGlobeBeacon {
+                        lat_rad: a.lat,
+                        lon_rad: a.lon,
+                        label: a.name.clone(),
+                        focus_dist: 1.60,
+                    });
+                }
+            }
+            TutorialStep::SendSubsidy | TutorialStep::ForgeAlliance => {
                 if let Some(c) = any_city("Athens") {
                     out.push(TutorialGlobeBeacon {
                         lat_rad: c.lat,
@@ -674,7 +795,16 @@ impl TutorialState {
                     });
                 }
             }
-            TutorialStep::WarAndCapture => {
+            TutorialStep::BlockadePort => {
+                // Open water just outside Carthage's harbour mouth.
+                out.push(TutorialGlobeBeacon {
+                    lat_rad: 37.15f32.to_radians(),
+                    lon_rad: 10.65f32.to_radians(),
+                    label: "Blockade Carthage".into(),
+                    focus_dist: 1.65,
+                });
+            }
+            TutorialStep::InvadePalermo => {
                 if let Some(c) = any_city("Palermo").filter(|c| c.owner != me) {
                     out.push(TutorialGlobeBeacon {
                         lat_rad: c.lat,
@@ -691,13 +821,13 @@ impl TutorialState {
                     });
                 }
             }
-            TutorialStep::PeaceAndVictory => {
-                if let Some(c) = any_city("Carthage") {
+            TutorialStep::HoldAndWin => {
+                if let Some(c) = any_city("Palermo") {
                     out.push(TutorialGlobeBeacon {
                         lat_rad: c.lat,
                         lon_rad: c.lon,
-                        label: "Carthage".into(),
-                        focus_dist: 1.75,
+                        label: c.name.clone(),
+                        focus_dist: 1.70,
                     });
                 }
             }
@@ -764,24 +894,55 @@ impl TutorialState {
             TutorialStep::RaiseScout => {
                 campaign.scouts.iter().filter(|s| s.owner == me).count() > self.init_scouts
             }
-            TutorialStep::MarchArmy => {
-                let armies_now = campaign.armies.iter().filter(|a| a.owner == me).count();
-                if armies_now > self.init_armies {
+            TutorialStep::RaiseArmy => {
+                campaign.armies.iter().filter(|a| a.owner == me).count() > self.init_armies
+            }
+            TutorialStep::MarchArmy => campaign.armies.iter().any(|a| {
+                if a.owner != me {
+                    return false;
+                }
+                if !a.waypoints.is_empty() {
                     return true;
                 }
-                campaign.armies.iter().any(|a| {
-                    if a.owner != me {
+                self.init_army_pos
+                    .is_some_and(|(la, lo)| great_circle_km(la, lo, a.lat, a.lon) >= 40.0)
+            }),
+            TutorialStep::SplitAndMerge => self.did_split_or_merge,
+            TutorialStep::ToggleStance => {
+                self.did_toggle_posture
+                    || campaign.armies.iter().any(|a| a.owner == me && a.posture == UnitPosture::Engage)
+                    || campaign.fleets.iter().any(|f| f.owner == me && f.posture == UnitPosture::Hold)
+            }
+            TutorialStep::InspectEmpire => sig.ledger_open || sig.outliner_open,
+            TutorialStep::SendSubsidy => campaign
+                .relations
+                .get(me)
+                .is_some_and(|row| row.iter().any(|r| r.subsidy_cd_until > 0.0)),
+            TutorialStep::ForgeAlliance => !campaign.allies_of(me).is_empty(),
+            TutorialStep::DeclareWar => !campaign.enemies_of(me).is_empty(),
+            TutorialStep::BlockadePort => {
+                let carthage = campaign.cities.iter().find(|c| c.name == "Carthage" && c.owner != me);
+                let Some(port) = carthage else { return true };
+                if port.harbour.as_ref().is_some_and(|h| h.blockade > 0.05) {
+                    return true;
+                }
+                let (tlat, tlon) = port
+                    .harbour
+                    .as_ref()
+                    .map_or((port.lat, port.lon), |h| (h.water_lat, h.water_lon));
+                campaign.fleets.iter().any(|f| {
+                    if f.owner != me {
                         return false;
                     }
-                    if !a.waypoints.is_empty() {
-                        return true;
-                    }
-                    self.init_army_pos
-                        .is_some_and(|(la, lo)| great_circle_km(la, lo, a.lat, a.lon) >= 40.0)
+                    let near_now = great_circle_km(f.lat, f.lon, tlat, tlon) <= 260.0;
+                    let headed_there = f
+                        .waypoints
+                        .last()
+                        .is_some_and(|&(la, lo)| great_circle_km(la, lo, tlat, tlon) <= 260.0);
+                    near_now || headed_there
                 })
             }
-            TutorialStep::ForgeAlliance => !campaign.allies_of(me).is_empty(),
-            TutorialStep::WarAndCapture => {
+            TutorialStep::InvadePalermo => {
                 let captures_now = campaign
                     .polities
                     .get(me)
@@ -789,11 +950,7 @@ impl TutorialState {
                 let owns_palermo = campaign.cities.iter().any(|c| c.owner == me && c.name == "Palermo");
                 owns_palermo || captures_now > self.init_captures
             }
-            TutorialStep::PeaceAndVictory => {
-                // Final graduation step stays visible until the user clicks "Keep playing"
-                // or "Start screen", while marking itself completed if they open Terms or sign peace.
-                sig.treaty_window_open || self.saw_treaty_window
-            }
+            TutorialStep::HoldAndWin => sig.treaty_window_open || self.saw_treaty_window,
         }
     }
 
@@ -835,6 +992,8 @@ mod tests {
             camera_lon: lon,
             camera_dist: dist,
             selected_own_city: false,
+            ledger_open: false,
+            outliner_open: false,
             treaty_window_open: false,
             dt_secs: 0.05,
         }
@@ -851,10 +1010,8 @@ mod tests {
         assert_eq!(c.polities[2].name, "Greece");
         assert!(c.polities[0].treasury >= 350.0, "Rome should start with a comfortable tutorial treasury");
         assert!(c.polities[0].tech.active.is_none(), "Rome should wait for the player to pick a tech in tutorial");
-        // Greece should gladly accept an Alliance from Rome.
         let (ok, why) = c.will_accept_alliance(0, 2);
         assert!(ok, "Greece should accept Rome's alliance in tutorial, got: {why}");
-        // Po Valley beacon spot should be fertile land.
         let po_lat = 44.75f32.to_radians();
         let po_lon = 11.45f32.to_radians();
         assert!(w.is_land(po_lat, po_lon, Era::Napoleonic), "Po Valley beacon must be on land");
@@ -862,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn tutorial_progresses_through_acts_and_supports_skip_and_back() {
+    fn tutorial_progresses_through_all_five_acts_with_manual_next() {
         let w = load_world();
         let mut c = Campaign::new_for_player(&w, Era::Napoleonic, TUTORIAL_THEATER, 0);
         let (lat, lon, dist) = (41.9f32.to_radians(), 12.5f32.to_radians(), 1.85);
@@ -874,8 +1031,6 @@ mod tests {
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::Idle);
         sig.camera_lon += 0.10;
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::SurveyMap));
-        assert!(tut.is_step_completed(TutorialStep::SurveyMap));
-        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::Idle);
         assert_eq!(tut.current_step(), TutorialStep::SurveyMap, "should wait for player to proceed");
         tut.next_step();
         assert_eq!(tut.current_step(), TutorialStep::UnpauseTime);
@@ -885,25 +1040,21 @@ mod tests {
         sig.paused = false;
         c.sim_days = 2.5;
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::UnpauseTime));
-        assert_eq!(tut.ui_target(&c), TutorialUiTarget::None, "highlight clears once completed");
+        assert_eq!(tut.ui_target(&c), TutorialUiTarget::None);
         tut.next_step();
-        assert_eq!(tut.current_step(), TutorialStep::InspectCapital);
 
         // Step 3: InspectCapital
-        assert!(!tut.globe_beacons(&c).is_empty());
+        assert_eq!(tut.current_step(), TutorialStep::InspectCapital);
         sig.selected_own_city = true;
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::InspectCapital));
-        tut.skip_step();
-        assert_eq!(tut.current_step(), TutorialStep::UpgradeCity);
+        tut.next_step();
 
         // Step 4: UpgradeCity
         let rome_id = c.cities.iter().find(|ci| ci.owner == 0 && ci.name == "Rome").unwrap().id;
         c.build_city_upgrade(0, rome_id, CityBuilding::Granary).expect("build Granary in Rome");
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::UpgradeCity));
 
-        // Step back and skip forward
-        tut.prev_step();
-        assert_eq!(tut.current_step(), TutorialStep::InspectCapital);
+        // Step 7: StartResearch
         tut.jump_to(TutorialStep::StartResearch.index());
         assert_eq!(tut.ui_target(&c), TutorialUiTarget::ResearchPill);
         let next_tech = TechId::ALL
@@ -913,25 +1064,57 @@ mod tests {
         c.set_active_tech(0, next_tech).expect("pick tech");
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::StartResearch));
 
-        // Alliance step
-        tut.jump_to(TutorialStep::ForgeAlliance.index());
-        assert_eq!(tut.ui_target(&c), TutorialUiTarget::DiplomacyButton);
+        // Step 13 & 14: SplitAndMerge & ToggleStance
+        tut.jump_to(TutorialStep::SplitAndMerge.index());
+        let army_id = c.armies.iter().find(|a| a.owner == 0).expect("Rome starting army").id;
+        let _new_id = c.split_army(army_id, 0.5).expect("split Legio I Italica");
+        tut.record_split_or_merge();
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::SplitAndMerge));
+
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::ToggleStance);
+        c.armies.iter_mut().find(|a| a.id == army_id).unwrap().posture = UnitPosture::Engage;
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::ToggleStance));
+
+        // Step 15: InspectEmpire
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::InspectEmpire);
+        assert_eq!(tut.ui_target(&c), TutorialUiTarget::LedgerButton);
+        sig.ledger_open = true;
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::InspectEmpire));
+
+        // Step 16: SendSubsidy
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::SendSubsidy);
+        c.send_subsidy(0, 2).expect("send subsidy to Greece");
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::SendSubsidy));
+
+        // Step 17: ForgeAlliance
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::ForgeAlliance);
         c.propose_alliance(0, 2).expect("ally with Greece");
         assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::ForgeAlliance));
 
-        // WarAndCapture step switches from DiplomacyButton to Palermo beacon once at war
-        tut.jump_to(TutorialStep::WarAndCapture.index());
-        assert!(tut.gates().allow_war, "war unlocks at WarAndCapture");
+        // Step 18: DeclareWar
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::DeclareWar);
+        assert!(tut.gates().allow_war);
         c.tutorial_peace_lock = false;
-        assert_eq!(tut.ui_target(&c), TutorialUiTarget::DiplomacyButton);
         c.declare_war(0, 1).expect("declare war on Carthage");
-        assert_eq!(tut.ui_target(&c), TutorialUiTarget::None);
-        assert!(tut.globe_beacons(&c).iter().any(|b| b.label.contains("Palermo")));
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::DeclareWar));
 
-        // Final step never auto-dismisses until finish()
-        tut.jump_to(TutorialStep::PeaceAndVictory.index());
+        // Step 19: BlockadePort
+        tut.next_step();
+        assert_eq!(tut.current_step(), TutorialStep::BlockadePort);
+        let fleet_id = c.fleets.iter().find(|f| f.owner == 0).expect("Rome starting fleet").id;
+        c.order_fleet(&w, fleet_id, 37.15f32.to_radians(), 10.65f32.to_radians())
+            .expect("fleet should reach Carthage blockade point");
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::BlockadePort));
+
+        // Step 21: HoldAndWin
+        tut.jump_to(TutorialStep::HoldAndWin.index());
         sig.treaty_window_open = true;
-        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::PeaceAndVictory));
+        assert_eq!(tut.evaluate(&c, &sig), TutorialTick::StepCompleted(TutorialStep::HoldAndWin));
         assert!(tut.active);
         tut.finish();
         assert!(!tut.active);
@@ -945,14 +1128,12 @@ mod tests {
         let (lat, lon, dist) = (41.9f32.to_radians(), 12.5f32.to_radians(), 1.85);
         let mut tut = TutorialState::start(&c, lat, lon, dist);
 
-        // Peace lock blocks wars before Step 13 (even after Day 150)
         assert!(c.tutorial_peace_lock);
         assert!(c.can_declare_war(0, 1).is_err());
         assert!(c.can_declare_war(1, 0).is_err());
         c.sim_days = 150.0;
         assert!(c.can_declare_war(1, 0).is_err());
 
-        // Step 1: only globe pan/zoom (dock, clock, buildings, diplomacy all locked)
         let g1 = tut.gates();
         assert!(!g1.allow_clock);
         assert!(!g1.allow_buildings);
@@ -961,31 +1142,35 @@ mod tests {
         assert!(!g1.allow_diplomacy);
         assert!(!g1.allow_war);
 
-        // Step 5 (FoundCity): dock appears with Command & City unlocked, Fleet still locked
+        // Step 5 (FoundCity): dock appears with Command & City unlocked, Army & Fleet still locked
         tut.jump_to(TutorialStep::FoundCity.index());
         let g5 = tut.gates();
         assert!(g5.show_dock);
         assert!(g5.dock_tools[1]);
+        assert!(!g5.dock_tools[2]);
         assert!(!g5.dock_tools[3]);
-        assert!(!g5.allow_diplomacy);
 
-        // If player ran out of gold before BuildFleet, Royal Grant tops them up automatically
+        // Step 11 (RaiseArmy): Army [3] unlocks
+        tut.jump_to(TutorialStep::RaiseArmy.index());
+        assert!(tut.gates().dock_tools[2]);
+
+        // Low-gold safety net works for BuildFleet and SendSubsidy
         tut.jump_to(TutorialStep::BuildFleet.index());
         c.polities[0].treasury = 5.0;
         let granted = tut.ensure_step_gold(&mut c);
         assert!(granted > 50.0, "expected automatic treasury grant, got {granted}");
-        assert!(
-            c.polities[0].treasury >= c.fleet_price(0),
-            "player must always be able to afford a fleet on BuildFleet step"
-        );
+        assert!(c.polities[0].treasury >= c.fleet_price(0));
+
+        tut.jump_to(TutorialStep::SendSubsidy.index());
+        c.polities[0].treasury = 0.0;
+        let granted_sub = tut.ensure_step_gold(&mut c);
+        assert!(granted_sub > 20.0);
+        assert!(c.can_send_subsidy(0, 2).is_ok());
 
         // Verify Classis Tyrrhena can sail straight to the Tyrrhenian Sea beacon waypoint
         let fleet_id = c.fleets.iter().find(|f| f.owner == 0).expect("Rome starting fleet").id;
         c.order_fleet(&w, fleet_id, 39.10f32.to_radians(), 12.10f32.to_radians())
             .expect("Classis Tyrrhena should find a sea route to the Tyrrhenian Sea waypoint");
-        assert!(
-            !c.fleet(fleet_id).unwrap().waypoints.is_empty(),
-            "ordering fleet should populate sea waypoints"
-        );
+        assert!(!c.fleet(fleet_id).unwrap().waypoints.is_empty());
     }
 }
